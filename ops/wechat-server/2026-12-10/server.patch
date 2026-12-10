@@ -32,7 +32,7 @@ index 0000000000000000000000000000000000000000..03c9c92010b67bdf5a01fd5a8dea8f46
 +}
 diff --git a/next/.build/legacy/agent-api/duration-selection.js b/next/.build/legacy/agent-api/duration-selection.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..0fb6f43bf521817d64772fc9903cc808566782cc
+index 0000000000000000000000000000000000000000..2ef0436e3605a79be2c5b3958c00b8c1ab431c19
 --- /dev/null
 +++ b/next/.build/legacy/agent-api/duration-selection.js
 @@ -0,0 +1,210 @@
@@ -55,7 +55,7 @@ index 0000000000000000000000000000000000000000..0fb6f43bf521817d64772fc9903cc808
 +const nonMeeting = /午饭|午餐|晚餐|吃饭|健身|锻炼|通勤|航班|写作|专注|休假|\b(?:lunch|dinner|breakfast|focus|gym|flight|commute|vacation)\b/iu;
 +const uncertainty = '我没能核实所有候选的类型或起止时间，还不能确定哪场符合。';
 +const unsupported = '你想比较哪一天、哪类日程？我还没能核实你说的筛选条件。';
-+const speak = /(?:开(?:得|的)|持续(?:的)?|耗了|花了|总共|大概|到底|分别|之中|那|请(?:问|你)?|麻烦(?:你)?|帮我|给我|我想知道|我想看看|查(?:一下|查)?|看(?:一下|看)?|告诉我|帮忙|能不能|能否|能|把|将|哪(?:一)?[个场次项条]|哪场|什么|几[点时]|什么时候|有多长|多长时间|多久|开始|结束|占用|占了|占|用时|时长|时间|耗时|持续|的|我(?:的)?|我们|那(?:一)?[场个次项条]|这(?:一)?[场个次项条]|一[场个次项条]|了|是|里(?:面)?|中|啊|呀|吧|吗|呢)|\b(?:please|me|just|you|check|look|up|happens|happened|actually|exactly|among|out|all|can|could|would|you|tell|show|check|find|identify|which|what|when|how|long|is|was|are|does|did|do|my|our|the|i|have|has|of|on|for|in|at|one|take|last|start|end|takes|lasts|took|calendar|by|time|duration|scheduled|it|s)\b|[\s,，。.!！?？'’]/giu;
++const speak = /(?:开(?:得|的)|持续(?:的)?|耗了|花了|总共|大概|到底|分别|之中|那(?:一)?[场个次项条]?|请(?:问|你)?|麻烦(?:你)?|帮我|给我|我想知道|我想看看|查(?:一下|查)?|看(?:一下|看)?|告诉我|帮忙|能不能|能否|能|把|将|哪(?:一)?[个场次项条]|哪场|什么|几[点时]|什么时候|有多长|多长时间|多久|开始|结束|占用|占了|占|用时|时长|时间|耗时|持续|的|我(?:的)?|我们|那(?:一)?[场个次项条]|这(?:一)?[场个次项条]|一[场个次项条]|了|是|里(?:面)?|中|啊|呀|吧|吗|呢)|\b(?:please|me|just|you|check|look|up|happens|happened|actually|exactly|among|out|all|can|could|would|you|tell|show|check|find|identify|which|what|when|how|long|is|was|are|does|did|do|my|our|the|i|have|has|of|on|for|in|at|one|take|last|start|end|takes|lasts|took|calendar|by|time|duration|scheduled|it|s)\b|[\s,，。.!！?？'’]/giu;
 +const modify = /推迟|延后|提前|往[前后]|(?:移|挪|改|调)(?:到|至|成|为)|\b(?:move|shift|push|reschedule|postpone|delay|advance)\b/iu;
 +const clockTime = /^(?:(?:凌晨|清晨|上午|早上|中午|下午|晚上|傍晚)?\s*(?:\d{1,2}:\d{2}|(?:\d{1,2}|[零一二两三四五六七八九十]+)点(?:半|一刻|三刻|(?:\d{1,2}|[零一二两三四五六七八九十]+)分?)?)|\d{1,2}(?::\d{2})?\s*(?:am|pm))$/iu;
 +
@@ -247,7 +247,7 @@ index 0000000000000000000000000000000000000000..0fb6f43bf521817d64772fc9903cc808
 +    return {ok:true,reply:answer+(request.patch?'\n你想改哪一场？':''),ids:listed.map(event=>event.id)};
 +}
 diff --git a/next/.build/legacy/agent-api/index.js b/next/.build/legacy/agent-api/index.js
-index 1b230d4550a23644d19f0f4ba20c98b87c0f484d..ad88c30e40020f1588797d21905cb8e38009f4df 100644
+index 1b230d4550a23644d19f0f4ba20c98b87c0f484d..8af148ceebc7d865b1bbf93bdf49c6eac2007909 100644
 --- a/next/.build/legacy/agent-api/index.js
 +++ b/next/.build/legacy/agent-api/index.js
 @@ -1,3 +1,5 @@
@@ -287,7 +287,16 @@ index 1b230d4550a23644d19f0f4ba20c98b87c0f484d..ad88c30e40020f1588797d21905cb8e3
      // 先暂存决策所需状态；拒绝时不写 Seed 分组或挂起上下文。
      const copyClock = {now:input.now,timezone:input.timezone};
      const reuse = reuseSlotForDecision(protectedInput.message.text,input.state.snapshot(),copyClock);
-@@ -196,6 +206,39 @@ async function handleCalendarAgentRequestCore(input, requestId, trace, recovered
+@@ -193,9 +203,53 @@ async function handleCalendarAgentRequestCore(input, requestId, trace, recovered
+         trace.cleanupSourceId=cleanup.sourceId;
+         trace.cleanupWindow=cleanup.window;
+     }
++    if (input.messageId && (!loopResult.ok || loopResult.action.type==='scope_decline')) {
++        // 模型未能给出动作时仍保留用户的原始筛选条件，下一轮不能绕开它直接选一场。
++        const text=protectedInput.message.text;
++        if (durationRequest(text,input,loopResult.action)?.edit && !input.state.snapshot().pending_duration_selection)
++            input.state.update({pending_duration_selection:{text,now:input.now,timezone:input.timezone || 'Asia/Shanghai'}});
++    }
      if (!loopResult.ok) {
          return { ok: false, reply: loopResult.message, actionType: "rejected", requestId };
      }
@@ -296,6 +305,11 @@ index 1b230d4550a23644d19f0f4ba20c98b87c0f484d..ad88c30e40020f1588797d21905cb8e3
 +        const text = protectedInput.message.text;
 +        let duration = durationRequest(text,input,loopResult.action);
 +        const hold = input.state.snapshot().pending_duration_selection;
++        if (hold && duration?.patch) {
++            const old = durationRequest(hold.text,{...input,now:hold.now,timezone:hold.timezone},loopResult.action);
++            if (old?.held) duration = {...old,edit:true};
++            else if (old?.participant && !duration.participant) duration = {...duration,participant:old.participant};
++        }
 +        const continuation = !duration && durationContinuation(hold,text,loopResult.action);
 +        if (continuation?.dismiss || continuation?.independent) input.state.update({pending_duration_selection:undefined});
 +        if (continuation?.dismiss) {
@@ -327,7 +341,7 @@ index 1b230d4550a23644d19f0f4ba20c98b87c0f484d..ad88c30e40020f1588797d21905cb8e3
      if (loopResult.action.type === 'calendar_copy_event') {
          if (!copy || trace.imageSourceText)
              return {ok:false,actionType:'copy_needs_source',requestId,reply:'我还没核对到复制的原日程和新日期。'};
-@@ -283,7 +326,7 @@ async function handleCalendarAgentRequestCore(input, requestId, trace, recovered
+@@ -283,7 +337,7 @@ async function handleCalendarAgentRequestCore(input, requestId, trace, recovered
          return { ok: true, reply: compareSharedAvailability(loopResult.action), actionType: "compare_availability", requestId };
      }
      trace.readPurpose = ["list_events", "review_agenda", "analyze_schedule"].includes(loopResult.action.type) ? "answer" : loopResult.action.type === "plan_range" ? "support" : "validation";
@@ -336,7 +350,7 @@ index 1b230d4550a23644d19f0f4ba20c98b87c0f484d..ad88c30e40020f1588797d21905cb8e3
      trace.timeEvidence = loopResult.timeEvidence;
      trace.evidenceSourceText = loopResult.evidenceSourceText;
      deferred.commit();
-@@ -412,6 +455,9 @@ async function handleCalendarAgentRequestCore(input, requestId, trace, recovered
+@@ -412,6 +466,9 @@ async function handleCalendarAgentRequestCore(input, requestId, trace, recovered
          return { ok: resolved.ok, reply: resolved.reply, actionType: "clarify", requestId };
      }
      if (loopResult.action.type === "clarify") {
@@ -346,7 +360,7 @@ index 1b230d4550a23644d19f0f4ba20c98b87c0f484d..ad88c30e40020f1588797d21905cb8e3
          if (loopResult.action.responseMode === 'hold' && trace.continuationId) {
              const previous = input.state.snapshot().conversation_context?.pending.find(item => item.id === trace.continuationId);
              const comparable = (draft) => Object.entries(draft || {}).sort(([a], [b]) => a.localeCompare(b));
-@@ -795,13 +841,13 @@ async function executeCalendarAgentAction(input) {
+@@ -795,13 +852,13 @@ async function executeCalendarAgentAction(input) {
      if (input.action.type === 'update_event') {
          const previous = input.input.state.snapshot().conversation_context?.turns.at(-1);
          const title = input.action.target.kind === 'event_query' ? input.action.target.title : undefined;
