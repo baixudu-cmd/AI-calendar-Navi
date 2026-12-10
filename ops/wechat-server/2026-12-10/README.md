@@ -1,0 +1,5 @@
+# 微信服务端候选版本
+
+这份源码补丁对应 2026 年 12 月 9 日的微信服务端候选版本。它保存多事项续办和按时长选择日程的改动。当前提交用于隔离验收。
+
+在包含 next 和 calendar-connectors 的服务端副本中应用。先运行 `git apply --check /path/to/server.patch`，成功后再运行 `git apply /path/to/server.patch`。manifest.json 记录每个文件修改前后的 SHA-256，新文件的 before 为 null。仓库根目录的 TypeScript 应用和微信服务端副本使用不同的目录结构。
