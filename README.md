@@ -2,6 +2,8 @@
 
 简体中文 | [English](README.en.md)
 
+[2026 年 12 月 10 日微信服务端更新](ops/wechat-server/2026-12-10/README.md)包含多事项续办、按会议时长查询和隔离测试。当前版本正在验收。
+
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen)](#测试)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue)](https://www.typescriptlang.org/)
 [![Runtime](https://img.shields.io/badge/runtime-Node.js%2020%2B-339933)](https://nodejs.org/)
