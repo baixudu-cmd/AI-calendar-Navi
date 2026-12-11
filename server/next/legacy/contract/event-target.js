@@ -1,6 +1,13 @@
-// 只接收明确地点和封闭顺序值，非法新字段不能被静默忽略后扩大匹配。
+// 工具请求和恢复的日程动作共用原场次的查询条件。
+import {minuteClock} from '../../../calendar-connectors/time.mjs';
+
+// 时间、地点和顺序必须各自有效，不能丢掉无效的筛选条件后扩大匹配。
 export function normalizeEventTargetSelection(value) {
     const selection = {};
+    if (value.startTime !== undefined) {
+        selection.startTime = minuteClock(value.startTime);
+        if (!selection.startTime) return null;
+    }
     if (value.location !== undefined) {
         if (typeof value.location !== 'string' || !value.location.trim() || value.location.length > 2000 || /[\u0000-\u001f\u007f]/.test(value.location))
             return null;

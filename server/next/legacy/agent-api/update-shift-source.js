@@ -4,14 +4,17 @@ const chineseNumbers = '零一二三四五六七八九';
 const enNumber = String.raw`(?:\d{1,4}|(?:${Object.keys(englishNumbers).join('|')})(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?)`;
 const enAmount = String.raw`(?:(?:a half|half an|half one) hour|${enNumber} (?:hours?|minutes?|mins?))`;
 const enQuantity = new RegExp(String.raw`^(?:(back|later|earlier|forward) )?(?:by )?(${enAmount})(?: (earlier|later))?$`,'u');
-const zhAmount = String.raw`(?:半(?:个)?小时|(?:\d{1,4}|[一二两三四五六七八九十]{1,3})\s*(?:个?小时|分钟))`;
-const zhDirection = String.raw`(?:推迟|延后|顺延|提前|往后[移挪放调]?|往前[移挪放调]?)`;
+const zhAmount = String.raw`(?:[一两二三]刻(?:钟)?|半(?:个)?小时|(?:\d{1,4}|[一二两三四五六七八九十]{1,3})\s*(?:个?小时|分钟))`;
+// 数量、方向和尾句共用同一语法，避免把“向前提”误识别成向后挪。
+export const zhDirection = String.raw`(?:推迟|延后|推后|延迟|顺延|提前|提早|(?:往|向)后(?:移动?|挪动?|放|调|推|顺延)?|(?:往|向)前(?:移动?|挪动?|放|调|提)?|后移|前移|后挪|前挪)`;
 const zhQuantity = new RegExp(String.raw`^(${zhDirection})\s*(${zhAmount})$`,'u');
 
 // 英中文数量仅在完整数字和受支持的时间单位同时出现时换算。
 function durationMinutes(text) {
     if (/^(?:a half|half an|half one) hour$|^半(?:个)?小时$/u.test(text))
         return 30;
+    const quarter=/^([一两二三])刻(?:钟)?$/u.exec(text);
+    if (quarter) return ('一二三'.indexOf(quarter[1].replace('两','二'))+1)*15;
     const en = /^(.+?)\s+(hours?|minutes?|mins?)$/u.exec(text);
     if (en) {
         const words = en[1].split(/[- ]/u);
@@ -45,6 +48,13 @@ export function shiftFromSource(text, verb) {
     if (zh) {
         const minutes = durationMinutes(zh[2]);
         if (Number.isSafeInteger(minutes) && minutes > 0)
-            return minutes * (/^(?:提前|往前)/u.test(zh[1]) ? -1 : 1);
+            return minutes * (shiftSign(zh[1]));
     }
+}
+
+// 只解析完整方向词。没有数量时仅供核实跟随方向，不能单独生成平移幅度。
+const directionOnly=new RegExp('^'+zhDirection+'$','u');
+export function shiftSign(text) {
+    if (!directionOnly.test(text)) return;
+    return /^(?:提前|提早|(?:往|向)?前)/u.test(text) ? -1 : 1;
 }

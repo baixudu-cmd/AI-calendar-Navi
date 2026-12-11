@@ -1,5 +1,5 @@
 // 旧 CalendarAdapter 与现有外部连接器之间只转换业务字段，保留时区、全天和提醒含义。
-import {instant,zonedParts} from '../../calendar-connectors/time.mjs';
+import {instant,minuteClock,zonedParts} from '../../calendar-connectors/time.mjs';
 import {participantFacts} from './participant-facts.mjs';
 import {ConnectorError,requireEvent} from './contracts.mjs';
 
@@ -11,9 +11,9 @@ export function legacyEvent(event,timezone,id){requireEvent(event);const start=l
 function recurrenceValue(value){if(value===undefined)return undefined;if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['frequency','interval','count','byWeekday'].includes(k))||!['daily','weekly'].includes(value.frequency))throw new ConnectorError('UNSUPPORTED_RECURRENCE','此重复规则需要原日历业务处理。');if(value.interval!==undefined&&(!Number.isSafeInteger(value.interval)||value.interval<1)||value.count!==undefined&&(!Number.isSafeInteger(value.count)||value.count<1))throw new ConnectorError('UNSUPPORTED_RECURRENCE','重复间隔或次数无效。');const parts=[`FREQ=${value.frequency.toUpperCase()}`];if(value.interval)parts.push('INTERVAL='+value.interval);if(value.count)parts.push('COUNT='+value.count);if(value.frequency==='weekly'){if(!Array.isArray(value.byWeekday)||!value.byWeekday.length||value.byWeekday.some(v=>!['MO','TU','WE','TH','FR','SA','SU'].includes(v)))throw new ConnectorError('UNSUPPORTED_RECURRENCE','每周重复需要明确星期。');parts.push('BYDAY='+value.byWeekday.join(','));}return {rule:parts.join(';')};}
 // 工具可以返回带零秒的时间。分钟精度的连接器只接受无损转换，不截断有效秒数。
 export function connectorClock(value) {
-  const match = typeof value === 'string' && /^((?:[01]\d|2[0-3]):[0-5]\d)(?::00)?$/.exec(value);
-  if (!match) throw new ConnectorError('INVALID_EVENT','请把时间写到分钟，例如 14:30。');
-  return match[1];
+  const clock = minuteClock(value);
+  if (!clock) throw new ConnectorError('INVALID_EVENT','请把时间写到分钟，例如 14:30。');
+  return clock;
 }
 
 // 创建沿用旧一小时默认，保留用户给出的结束日期、用时与提前提醒。

@@ -3,6 +3,7 @@ import { readContextEventCandidates } from "../state/business-resolution.js";
 import { hasCompleteCalendarList } from "../calendar/read-completeness.js";
 import { DIALOGUE_LIMITS } from "../dialogue/budget.js";
 import { calendarEventInterval } from "../calendar/time-interval.js";
+import { minuteClock } from '../../../calendar-connectors/time.mjs';
 // 结构化目标先读取真实日历，已有上下文只提供回读日期，不能代替当前事实。
 export async function findEventsByStructuredQuery(target, state, calendar, clock = {}) {
     const scoped = targetQueryScope(target, state, clock);
@@ -64,8 +65,12 @@ function eventMatchesStructuredQuery(event, target) {
         return false;
     if (target.range && (!parsed.date || parsed.date < target.range.startDate || parsed.date > target.range.endDate))
         return false;
-    if (target.startTime && parsed.startTime !== target.startTime)
-        return false;
+    if (target.startTime !== undefined) {
+        // 保存过的草案可能仍带零秒。不能把同一分钟不同秒数的场次当成同一场。
+        const requested = minuteClock(target.startTime);
+        if (!requested || !parsed.startTime || minuteClock(event.start.slice(11)) !== requested)
+            return false;
+    }
     if (target.timeWindow && !timeBelongsToWindow(parsed.startTime, target.timeWindow))
         return false;
     if (target.location && (typeof event.location !== 'string' || normalizeMatchText(event.location) !== normalizeMatchText(target.location)))

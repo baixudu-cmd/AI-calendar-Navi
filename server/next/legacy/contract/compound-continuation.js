@@ -29,6 +29,30 @@ export function compoundIntents(text) {
     if (kinds.includes('update') && (!kinds.includes('create') || kinds.some(k=>k!=='create' && k!=='update'))) return [];
     return kinds.length >= 2 && kinds.length <= 4 ? kinds : [];
 }
+// 只从当前草案识别称呼。省略类别后缀时仍需完整主名称，起始动词必须紧跟具体钟点。
+function pendingLabel(text,title) {
+    if (!title) return;
+    const name=title.trim().normalize('NFKC').toLowerCase();
+    const opening=/(?:点(?:半|一刻|三刻|整|[零一二两三四五六七八九十\d]{1,3}分?)?|:\d{2})\s*开([\p{Script=Han}]{1,12}?)[吧啊哈。.!！]*$/u.exec(text);
+    // 句首已经点名时保留那个名称，让原来的“开课、开场”结尾按时间标记处理。
+    if (opening && name.includes(opening[1]) && !text.slice(0,opening.index).includes(name)) return '开'+opening[1];
+    if (name.length>=2 && text.includes(name)) return name;
+    const short=name.replace(/(?:会议|课程|活动|预约|课|会)$/u,'');
+    if (short!==name && /^[\p{Script=Han}]{2,}$/u.test(short) && text.includes(short)) return short;
+}
+
+// 整组重放前核对原话。简称或起始关键词出现在多处时，不猜它指向哪一项。
+function continuesDraft(text,title,source) {
+    const clean=text.trim().normalize('NFKC').toLowerCase();
+    const label=pendingLabel(clean,title);
+    if (label) {
+        const original=source.normalize('NFKC').toLowerCase();
+        const key=label.startsWith('开') && !title.normalize('NFKC').toLowerCase().includes(label) ? label.slice(1) : label;
+        if (!key || original.indexOf(key)<0 || original.indexOf(key)!==original.lastIndexOf(key)) return false;
+    }
+    return temporalReply(clean,label);
+}
+
 // 用户只补时间时才恢复上一轮完整请求；任意新的动词、取消或问题都会中断自动承接。
 function temporalReply(text,title) {
     let raw=text.normalize('NFKC').trim().toLowerCase();
@@ -47,17 +71,25 @@ function temporalReply(text,title) {
 // 只读取最新一次尚未写入的追问，过日、拒绝、查询打断和多个待补对象都不借用旧授权。
 export function compoundContinuation(text, state, now, timezone='Asia/Shanghai') {
     const context=state.conversation_context, last=context?.turns?.at(-1), items=context?.pending || [];
-    if (!last || last.status!=='complete' || last.actionType!=='clarify' || items.length!==1 || last.changes?.length || last.operations?.some(op=>op.calendarChanged) || state.pending_conflict || state.pending_resolution || state.pending_delete) return;
+    if (!last || items.length!==1 || state.pending_conflict || state.pending_resolution || state.pending_delete || state.pending_plan || state.pending_schedule?.options?.length) return;
     const item=items[0], time=new Date(now || Date.now()), opened=new Date(last.time);
     if (!item || item.status || item.confirmationExpired || ['hold','review'].includes(item.responseMode) || !item.missing?.every(m=>['date','startTime','endTime','timePeriod'].includes(m)) || !item.missing.length || !Number.isFinite(opened.getTime()) || time<opened) return;
     const local=new Intl.DateTimeFormat('en-CA',{timeZone:timezone,year:'numeric',month:'2-digit',day:'2-digit'});
-    if (local.format(time)!==local.format(opened)) return;
+    if (!Number.isFinite(time.getTime()) || local.format(time)!==local.format(opened)) return;
     const origin=context.turns.find(turn=>'ctx:'+turn.id===item.id);
     if (!origin || origin.actionType!=='clarify' || origin.status!=='complete') return;
-    const title=item.draft?.title && origin.text.includes(item.draft.title) ? item.draft.title : undefined;
-    if (!temporalReply(text,title)) return;
+    if (['hold','review'].includes(state.pending_clarification?.responseMode)) return;
+    const current=state.pending_clarification?.createDraft;
+    if (current && ['title','date','startTime'].some(field=>current[field]!==undefined && current[field]!==item.draft?.[field])) return;
+    const title=item.draft?.title;
+    if (!continuesDraft(text,title,origin.text)) return;
     const turns=context.turns.slice(context.turns.indexOf(origin));
-    if (turns.some(turn=>turn.actionType!=='clarify' || turn.status!=='complete' || turn!==origin && !temporalReply(turn.text,title))) return;
+    // 只要中途有一步可能已执行，就不能把整段原话当作新的未办事项。
+    if (turns.some(turn=>turn.actionType!=='clarify' || turn.status!=='complete' || turn.changes?.length ||
+        turn.operations?.some(op=>op.calendarChanged || op.ok===false || op.type!=='clarify') ||
+        !Number.isFinite(Date.parse(turn.time)) || Date.parse(turn.time)>time.getTime() ||
+        local.format(new Date(turn.time))!==local.format(time) ||
+        turn!==origin && !continuesDraft(turn.text,title,origin.text))) return;
     const kinds=compoundIntents(origin.text);
     const source=[origin.text,...turns.slice(1).map(turn=>turn.text),text].join('\n');
     // 旧追问可能只有原话和缺项；分句明确时也能保留全文，让模型理解没有固定动词的事项。
@@ -102,10 +134,7 @@ export function openGroupReply(text,state,now,timezone='Asia/Shanghai') {
     if (!rows.length || rows.length!==pending.length || rows.length>4) return;
     const clean=text.trim().normalize('NFKC').toLowerCase();
     const named=rows.flatMap(row=>{
-        const title=row.draft.title.trim().normalize('NFKC').toLowerCase();
-        const short=title.replace(/(?:会议|课程|活动|预约|课|会)$/u,'');
-        const label=clean.includes(title) ? title :
-            short!==title && /^[\p{Script=Han}]{2,}$/u.test(short) && clean.includes(short) ? short : undefined;
+        const label=pendingLabel(clean,row.draft.title);
         return label ? [{row,label,i:clean.indexOf(label)}] : [];
     }).sort((a,b)=>a.i-b.i);
     let requested;

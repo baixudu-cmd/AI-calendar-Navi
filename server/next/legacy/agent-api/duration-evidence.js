@@ -1,6 +1,7 @@
 // 区分日程筛选条件和改期要求。只消去服务端本来就会保证的动作约束。
+import {shiftFromSource,shiftSign} from './update-shift-source.js';
 const scope = /^(?:(?:其[余他]|其它|别的|剩下的)(?:的)?(?:会(?:议)?|行程|活动|安排|日程|场次|事项)?(?:一律|都|也)?(?:照[常旧]|别(?:改动?|动|调整)|不要(?:改动?|动|调整)|不(?:改动?|动|变|调整)|保持(?:原样|不变))|只(?:要|需)?(?:改|动|调整|挪|移动)(?:这|那)(?:一)?(?:场|次|个|项)(?:会议|会|日程|安排)?)$/u;
-const duration = /^(?:(?:保持|保留|维持|按照?|照|沿用|用)?(?:原(?:来|有|先)?的?)?(?:会议)?(?:时长|持续时间|长度)(?:保持)?(?:不变|照旧|一样|来|不改|别改|不调整|跟原来一样)?|(?:仍然?|还是|照常|继续)(?:开|用|占用)?(?:原来|原先|之前)(?:那么|一样)(?:久|长)|(?:结束时间|结束时刻|结束|散会时间)(?:也)?(?:一起|跟着|相应|同步)(?:往[后前])?(?:挪|移动?|调整|推迟|提前|顺延))$/u;
+const duration = /^(?:(?:保持|保留|维持|按照?|照|沿用|用)?(?:原(?:来|有|先)?的?)?(?:会议)?(?:时长|持续时间|长度)(?:保持)?(?:不变|照旧|一样|来|不改|别改|不调整|跟原来一样)?|(?:仍然?|还是|照常|继续)(?:开|用|占用)?(?:原来|原先|之前)(?:那么|一样)(?:久|长))$/u;
 const unchanged = /^(?:leave (?:all )?(?:the )?other (?:events|meetings|appointments) (?:alone|unchanged)|(?:keep|retain|preserve|maintain)(?:ing)? (?:its |the )?(?:original |same )?(?:duration|length)(?: unchanged)?)$/iu;
 const separators=/[，,。.;；!！?？\n]/u;
 const softEnd=/(?:就好|就行|即可|一下|吧|哦|哈|吗|呢|呀|啊)$/u;
@@ -22,12 +23,39 @@ export function displayRequest(source) {
 
 // 整场平移必须同时改变两个端点。单独提及开始或结束时，让用户明确变更范围。
 const bothEnds=/(?:起止|开始(?:时间|时刻)?(?:和|与|及|、)结束|开场(?:和|与|及|、)散场)(?:时间|时刻)?(?:都|也)?(?:一起|同时|同步|一并)?$/u;
-export function wholeEventSubject(prefix) {
-    const base=prefix.trim().replace(bothEnds,'').trim();
-    if (/(?:开始|结束|散会|开场|散场|起始|截止)(?:时间|时刻)?(?:都|也)?(?:只|要|需要|一起|同时|同步|一并)?$/u.test(base) ||
+export function wholeEventSubject(prefix,endFollows=false) {
+    let base=prefix.trim().replace(/(?:整体|整场|整个|一并|一起|同步|统一)(?:都)?$/u,'').trim().replace(bothEnds,'').trim();
+    if (endFollows && !/(?:只|仅|单独|光)(?:把|将|改|调)?(?:开始|开场|起始)/u.test(base))
+        base=base.replace(/(?:开始|开场|起始)(?:时间|时刻|点)?$/u,'').trim();
+    if (/(?:开始|结束|散会|开场|散场|起始|截止|开头|结尾)(?:时间|时刻|点)?(?:都|也|只|要|需要|一起|同时|同步|一并|先|稍微|再|请|帮我|麻烦你?|给我|想|请你|一下|大概|稍稍|就|就把|整体|整场|往|向|[\s,]){0,6}$/u.test(base) ||
+        /(?:开始|结束|散会|开场|散场|起始|截止)(?:时间|时刻|点)/u.test(base) ||
         /(?:别|不|先别|暂缓|暂停|取消|无需|禁止|放弃)(?:再|把|将)?$/u.test(base) ||
         /\b(?:start|end|finish)(?:ing)?(?: time)?(?: by| to)?$/iu.test(base)) return;
     return base;
+}
+
+// 用户若指定结束如何跟随，保留方向和幅度，到选中场次后再对照实际起止时间。
+export function endMovement(source) {
+    const part=source.trim().replace(/[。.!！?？]+$/u,'').replace(softEnd,'').trim();
+    const hit=/^(?:(?:开始|开场)(?:时间|时刻)?(?:和|与|及|、))?(?:结束|散会|散场|结束点)(?:时间|时刻)?(?:也|都)?(一起|跟着|相应|同步|一并|同时|随之)?\s*(.+)$/u.exec(part);
+    if (!hit) return;
+    if (hit[1] && /^(?:挪动?|移动?|调整|变动|平移|推)$/u.test(hit[2])) return {sign:0};
+    const minutes=shiftFromSource(hit[2]);
+    if (Number.isInteger(minutes)) return {sign:Math.sign(minutes),minutes};
+    const sign=shiftSign(hit[2]);
+    if (sign) return {sign};
+}
+
+// 从末尾逐句读取保留要求，未识别的限定条件仍由完整的原句校验处理。
+export function endConstraints(source) {
+    const parts=source.normalize('NFKC').trim().replace(/[。.!！?？]+$/u,'').split(separators);
+    const constraints=[];
+    while (parts.length>1) {
+        const part=parts.pop(),end=endMovement(part);
+        if (end) constraints.push(end);
+        else if (!unchangedClause(part)) break;
+    }
+    return constraints;
 }
 
 // “时长”本身没说明要保留还是修改，只有明确说沿用原时长才可跳过。
@@ -42,7 +70,7 @@ export function unchangedClause(source) {
 export function durationActionSource(source) {
     let text=source.trim().replace(/[。.!！?？]+$/u,'').trim();
     const parts=text.split(separators);
-    while (parts.length>1 && unchangedClause(parts.at(-1))) {
+    while (parts.length>1 && (unchangedClause(parts.at(-1)) || endMovement(parts.at(-1)))) {
         text=text.slice(0,-(parts.pop().length+1)).trim();
     }
     return text.replace(softEnd,'').trim();

@@ -1,6 +1,12 @@
 // 在明确的 IANA 时区中转换日历时间，避免服务器本机时区影响结果。
 import { CalendarError } from './http.mjs';
 
+// 查找和写入共用分钟精度。只消去零秒，拒绝截断真实秒数和时区偏移。
+export function minuteClock(value) {
+  if (typeof value !== 'string') return;
+  return /^((?:[01]\d|2[0-3]):[0-5]\d)(?::00)?$/u.exec(value)?.[1];
+}
+
 // 读取某个时间点在指定时区的年月日与时分秒。
 export function zonedParts(timestamp, timezone) {
   try { return Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(timestamp)).filter(p => p.type !== 'literal').map(p => [p.type, Number(p.value)])); }

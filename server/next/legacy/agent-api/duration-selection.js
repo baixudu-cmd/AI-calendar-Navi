@@ -1,4 +1,4 @@
-import { displayRequest, durationActionSource, durationTitleKind, unchangedClause, exactReplacementName, replacementInstruction, wholeEventSubject } from './duration-evidence.js';
+import { endConstraints, endMovement, displayRequest, durationActionSource, durationTitleKind, unchangedClause, exactReplacementName, replacementInstruction, wholeEventSubject } from './duration-evidence.js';
 import { likelyDuration } from '../contract/duration-tool.js';
 // 日程时长比较根据当前账号的实际场次筛选，查询和改期共用相同的范围、分类和时长计算。
 import { participantFacts } from '../../connectors/participant-facts.mjs';
@@ -9,7 +9,7 @@ import { contextCandidate, recordBusinessResolution } from '../state/business-re
 import { briefingItemStateFromCalendarEvent } from '../state/calendar-event.js';
 import { hasStartTimeEvidence } from '../tool-contract/time-evidence.js';
 import { copySourceKind } from './calendar-copy.js';
-import { shiftFromSource } from './update-shift-source.js';
+import { shiftFromSource, zhDirection } from './update-shift-source.js';
 
 const orderWord = /最长|最久|最短|(?:耗时|花(?:的)?时间|用(?:的)?时间|占(?:用)?(?:的)?时间)最(?:多|少)|\b(?:longest|shortest)\b/giu;
 const categoryWord = /会议|开会|例会|会(?!员)|日程|安排|活动|\b(?:meetings?|calls?|events?|appointments?|sessions?|calendar entr(?:y|ies))\b/giu;
@@ -19,7 +19,8 @@ const uncertainty = '我没能核实所有候选的类型或起止时间，还�
 const unsupported = '你想比较哪一天、哪类日程？我还没能核实你说的筛选条件。';
 const speak = /(?:开(?:得|的)|持续(?:的)?|耗了|花了|总共|大概|到底|分别|之中|那(?:一)?[场个次项条]?|请(?:问|你)?|麻烦(?:你)?|帮我|给我|我想知道|我想看看|查(?:一下|查)?|看(?:一下|看)?|告诉我|帮忙|能不能|能否|能|把|将|哪(?:一)?[个场次项条]|哪场|什么|几[点时]|什么时候|有多长|多长时间|多久|开始|结束|占用|占了|占|用时|时长|时间|耗时|持续|的|我(?:的)?|我们|那(?:一)?[场个次项条]|这(?:一)?[场个次项条]|一[场个次项条]|了|是|里(?:面)?|中|啊|呀|吧|吗|呢)|\b(?:please|me|just|you|check|look|up|happens|happened|actually|exactly|among|out|all|can|could|would|you|tell|show|check|find|identify|which|what|when|how|long|is|was|are|does|did|do|my|our|the|i|have|has|of|on|for|in|at|one|take|last|start|end|takes|lasts|took|calendar|by|time|duration|scheduled|it|s)\b|[\s,，。.!！?？'’]/giu;
 const noEdit = /先不|不(?:要|用|必|想|能|可以)|无需|先别|别(?:动|改|挪|调|把|将|移|顺延|提前|延后|推迟)|只(?:查|看|问|需知道)|假(?:如|设)|要是|会怎样|会怎么样|会如何|如果|除非|倘若|don['’]?t|do not|hold off|just (?:tell|check|show)|read[- ]only|what would|hypothetically|unless|\bif\b/iu;
-const modify = /推迟|延后|顺延|提前|往[前后]|(?:移|挪|改|调整?)(?:到|至|成|为)|\b(?:move|shift|push|reschedule|postpone|delay|advance)\b/iu;
+const modify = new RegExp(zhDirection+'|'+/(?:移|挪|改|调整?)(?:到|至|成|为)|\b(?:move|shift|push|reschedule|postpone|delay|advance)\b/.source,'iu');
+const relativeMove = new RegExp('(?:'+zhDirection+'|'+/\b(?:back|earlier|later|by)\s+/.source+').+$','iu');
 const clockTime = /^(?:(?:凌晨|清晨|上午|早上|中午|下午|晚上|傍晚)?\s*(?:\d{1,2}:\d{2}|(?:\d{1,2}|[零一二两三四五六七八九十]+)点(?:半|一刻|三刻|(?:\d{1,2}|[零一二两三四五六七八九十]+)分?)?)|\d{1,2}(?::\d{2})?\s*(?:am|pm))$/iu;
 
 // 末尾只要求核实可行性时先列出候选，不把询问当作同意写入。
@@ -47,13 +48,13 @@ function queryRange(token, clock, context) {
 }
 
 // 只接收完整的改期分句，剩余人名、地点、否定或其他操作不能在清理语气词时消失。
-function updateClause(text, modelAction, clock) {
+function updateClause(text, modelAction, clock, endFollows=false) {
     text=durationActionSource(text);
     const moves=[...text.matchAll(new RegExp(modify.source,'giu'))];
     if (moves.length>1) return;
     const absolute = /(?:(?:改|调整?)[到为至成]|[挪移][到至]|\bto\s+)\s*(.+)$/iu.exec(text);
     if (absolute) {
-        const base=wholeEventSubject(text.slice(0,absolute.index));
+        const base=wholeEventSubject(text.slice(0,absolute.index),endFollows);
         if (base===undefined) return;
         let value = absolute[1].trim().replace(/(?:开始|开场|开会)$/u,'').trim();
         const dates = [...value.matchAll(singleDate)];
@@ -71,17 +72,37 @@ function updateClause(text, modelAction, clock) {
             return {base,evidence:value, patch:{startTime:time,...(date && {date})}};
         return;
     }
-    const relative = /(?:推迟|延后|顺延|提前|往[前后]|\b(?:back|earlier|later|by)\s+).+$/iu.exec(text);
+    const relative=relativeMove.exec(text);
     const verb = text.match(/\b(?:move|shift|push|reschedule|postpone|delay|advance)\b/iu)?.[0];
     const minutes = relative && shiftFromSource(relative[0].trim(), verb);
     if (Number.isInteger(minutes) && Math.abs(minutes) <= 1440) {
-        const base=wholeEventSubject(text.slice(0,relative.index));
+        const base=wholeEventSubject(text.slice(0,relative.index),endFollows);
         if (base!==undefined) return {base, patch:{}, adjustment:{kind:'shift',minutes}};
     }
 }
 
 // 仅当一句话只含一个可核实的比较条件时才接管。动作来源与时间片段分别核对。
-export function durationRequest(source, input, modelAction) {
+export function durationRequest(source,input,modelAction) {
+    const request=parseDurationRequest(source,input,modelAction);
+    return request?.patch ? requireCompatibleEnds(request,source) : request;
+}
+
+// 相对位移可以直接核对，明确的新钟点需等到选定原场次后才能核实实际移动方向。
+function requireCompatibleEnds(request,source) {
+    const ends=endConstraints(source);
+    if (!ends.length) return request;
+    if (request.adjustment && !matchesMovement(ends,request.adjustment.minutes))
+        return {edit:true,held:'开始和结束时间的改法不一致。你想整场挪动，还是只改结束时间？'};
+    return {...request,ends};
+}
+
+// 只接受同向、同量的平移，未给出的幅度不凭空补作另一项操作。
+function matchesMovement(ends,delta) {
+    return ends.every(({sign,minutes})=>(!sign || Math.sign(delta)===sign) && (minutes===undefined || minutes===delta));
+}
+
+// 先判断来源和筛选条件，再交给统一的起止校验。
+function parseDurationRequest(source, input, modelAction) {
     if (modelAction?.type==='calendar_duration_selection') {
         const structured = groundedDurationSelector(source,input,modelAction.selector);
         if (structured) return structured;
@@ -97,7 +118,7 @@ export function durationRequest(source, input, modelAction) {
     const edit = modify.test(text);
     const positive = edit && !noEdit.test(text);
     if (edit && !positive) return {held:'我先保留原时间。',edit:false};
-    const change = edit && updateClause(text,modelAction,input);
+    const change = edit && updateClause(text,modelAction,input,endConstraints(original).length>0);
     if (edit && !change) return {held:unsupported,edit:positive};
     let subject = (change ? change.base : text).replace(/\b(?:move|shift|push|reschedule|postpone|delay|advance)\b/giu,'');
     const dates = [...subject.matchAll(singleDate)], period = [...subject.matchAll(periods)];
@@ -149,19 +170,20 @@ function groundedDurationSelector(source,input,selector) {
     if ([selector.dayText,selector.throughText,selector.participant,selector.location,selector.titleContains,selector.extraConstraint,selector.changeText]
         .some(value=>value&&!raw.includes(literal(value)))) return hold('有一项筛选条件没能核实。你想用什么条件选这场？');
     const constraint=literal(selector.extraConstraint)?.replace(/[。.!！?？]+$/u,'').trim();
-    if (selector.extraConstraint && !(edit && unchangedClause(constraint)) &&
+    if (selector.extraConstraint && !(edit && (unchangedClause(constraint) || endMovement(constraint) && endConstraints(raw).length)) &&
         !(constraint && display?.clause === constraint)) return hold('我还不能从日历核实“'+selector.extraConstraint+'”这个条件。');
     const changeText=literal(selector.changeText);
     let change;
     if (edit) {
         if (!sourceEdit) return hold('我先保留原时间。');
         // 先解析整句，再比对模型摘录。不可借短摘录抹去其他条件、时段或第二个动作。
-        change=updateClause(text,{patch:{startTime:selector.newTime}},input);
+        const follows=endConstraints(raw).length>0;
+        change=updateClause(text,{patch:{startTime:selector.newTime}},input,follows);
         const spoken=durationActionSource(changeText.replace(feasibility,''));
         if (change && selector.operation==='shift' && !change.adjustment) change=undefined;
         if (change?.adjustment) {
             const verb=text.match(/\b(?:move|shift|push|reschedule|postpone|delay|advance)\b/iu)?.[0];
-            const amount=shiftFromSource(spoken,verb) ?? updateClause(spoken,undefined,input)?.adjustment?.minutes;
+            const amount=shiftFromSource(spoken,verb) ?? updateClause(spoken,undefined,input,follows)?.adjustment?.minutes;
             if (amount!==change.adjustment.minutes || selector.operation!=='shift') change=undefined;
         } else if (change && !spoken.includes(change.evidence)) change=undefined;
         if (!change) return hold('我还没核实新时间。你想把这场改到几点？');
@@ -234,7 +256,7 @@ export function replacementDurationRequest(hold,source,input,modelAction) {
     const query=dates.length===0 ? original.query : dates.length===1 && queryRange(dates[0][0],input);
     const exactTitle=exactReplacementName(action.base.replace(singleDate,'').trim());
     if (!query || !exactTitle) return stop;
-    return {query,edit:true,exactTitle,category:'all',patch:action.patch,adjustment:action.adjustment};
+    return requireCompatibleEnds({query,edit:true,exactTitle,category:'all',patch:action.patch,adjustment:action.adjustment},source);
 }
 
 // 无明示类型时只用标题中可辨认的会议或个人活动，分类不明且有可能影响排名时保留不确定性。
@@ -344,6 +366,15 @@ export async function prepareDurationSelection(request,input) {
         if (events[0].readonly || events[0].readOnly || events[0].writable===false || events[0].allDay ||
             events[0].recurrence && !events[0].recurrenceId || !candidates[0] || !candidates[0].endTime)
             return {ok:false,reply:'我找到了这场安排，但当前日历不能调整它的时间。'};
+        if (request.ends && !request.adjustment) {
+            const zone=input.timezone || 'Asia/Shanghai';
+            try {
+                const target=(request.patch.date || candidates[0].date)+' '+request.patch.startTime;
+                const delta=(instant(target,zone)-instant(events[0].start,zone))/60000;
+                if (!matchesMovement(request.ends,delta))
+                    return {ok:false,reply:'新开始时间和你说的结束时间方向不一致。要保留原时长吗？'};
+            } catch { return {ok:false,reply:'我还不能核实这场的起止时间，先不改。'}; }
+        }
         return {action:{type:'update_event',target:{kind:'context_event',ref:candidates[0].ref},patch:request.patch,
             ...(request.adjustment && {adjustment:request.adjustment})},candidate:candidates[0]};
     }

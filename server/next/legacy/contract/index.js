@@ -599,8 +599,6 @@ function normalizeEventQueryReference(value) {
         isValidDate(value.range.endDate)) {
         query.range = { startDate: value.range.startDate, endDate: value.range.endDate };
     }
-    if (isNonEmptyString(value.startTime) && isValidTime(value.startTime))
-        query.startTime = value.startTime;
     if (value.timeWindow === "morning" || value.timeWindow === "afternoon" || value.timeWindow === "evening") {
         query.timeWindow = value.timeWindow;
     }

@@ -705,11 +705,6 @@ function normalizeEventQueryTarget(value) {
             return null;
         target.range = { startDate: value.range.startDate, endDate: value.range.endDate };
     }
-    if (isNonEmptyString(value.startTime)) {
-        if (!isValidTime(value.startTime))
-            return null;
-        target.startTime = value.startTime;
-    }
     if (value.timeWindow === "morning" || value.timeWindow === "afternoon" || value.timeWindow === "evening") {
         target.timeWindow = value.timeWindow;
     }
