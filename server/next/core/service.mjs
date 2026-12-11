@@ -196,7 +196,11 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         }));
       };
       const upstreamComplete = completionFor ? await timing.measure('model.authorize', () => completionFor(scope)) : complete;
-      const turnComplete = upstreamComplete ? (...args) => timing.measure('model', () => upstreamComplete(...args)) : upstreamComplete;
+      // 缓存分组由已授权的租户、个人和会话决定，请求正文不能自选归属。
+      const cacheKey = upstreamComplete?.modelRequest?.promptCacheKey === true
+        ? key(['navi-prompt-cache-v1', scope.tenantId, scope.userId, conversationId]) : undefined;
+      const turnComplete = upstreamComplete ? (payload, options) => timing.measure('model', () =>
+        upstreamComplete(cacheKey ? { ...payload, prompt_cache_key: cacheKey } : payload, options)) : upstreamComplete;
       const inputOrigin = { type: input.inputMode || 'text', captureRequested: input.captureRequested === true };
       // 在执行时读个人默认档，已接收的消息仍沿用原指纹，重投不会被误判成新交代。
       const mode = input.mode && input.mode !== 'auto' ? input.mode : upstreamComplete?.decisionMode || 'auto';

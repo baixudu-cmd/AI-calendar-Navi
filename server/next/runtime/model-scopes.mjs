@@ -44,7 +44,7 @@ export function createModelScopeRouter({ grantsFile, complete, sourceIds = [], c
     const initial = await assignment(scope);
     // 已启动的轮次不能把旧来源专用选项提交给刚换绑的账户。
     const assertRequestSource = (sourceId, payload) => {
-      if (sourceId !== initial.sourceId && (payload?.reasoning_effort !== undefined || payload?.response_format !== undefined)) denied();
+      if (sourceId !== initial.sourceId && (payload?.reasoning_effort !== undefined || payload?.response_format !== undefined || payload?.prompt_cache_key !== undefined)) denied();
     };
     const authorized = async (...args) => {
       const selected = await assignment(scope);

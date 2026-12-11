@@ -52,15 +52,17 @@ export function createCloudMediaClient(config, kind, fetchImpl = globalThis.fetc
   const vision = kind === 'vision';
   const target = mediaEndpoint(config.url, vision ? '/chat/completions' : '/audio/transcriptions');
   if (!path.isAbsolute(config.tokenFile || '') || /[\x00-\x1f\x7f]/.test(config.tokenFile) ||
-    typeof config.model !== 'string' || !/^[A-Za-z0-9._:/-]{1,120}$/.test(config.model)) throw Error('云端媒体配置无效');
+    typeof config.model !== 'string' || !/^[A-Za-z0-9._:/-]{1,120}$/.test(config.model) ||
+    config.reasoningEffort !== undefined && (!vision || !['low', 'minimal'].includes(config.reasoningEffort))) throw Error('云端媒体配置无效');
   return async (media, signal) => {
     const headers = { authorization: 'Bearer ' + await mediaToken(config.tokenFile) };
     let body;
     if (vision) {
       headers['content-type'] = 'application/json';
-      body = JSON.stringify({ model: config.model, stream: false, messages: [
+      body = JSON.stringify({ model: config.model, stream: false,
+        ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}), messages: [
         { role: 'system', content: IMAGE_PROMPT },
-        { role: 'user', content: [{ type: 'image_url', image_url: { url: `data:${media.mimeType};base64,${media.bytes.toString('base64')}`, detail: 'high' } }] },
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: `data:${media.mimeType};base64,${media.bytes.toString('base64')}`, detail: 'auto' } }] },
       ] });
     } else {
       body = new FormData();

@@ -55,6 +55,8 @@ node next/deployment/owner-host.mjs --config "$NAVI_CONFIG" --host-config "$NAVI
 
 微信桥接器可用现有 ChatGPT 网关识图，私有 `media.vision` 填 `url`、`model` 和 `tokenFile`。符合大小和尺寸限制的 JPG、PNG 直接发给模型。微信附带的语音转写交给日程模型，缺少转写时可选配 `media.speech` 和支持 `/audio/transcriptions` 的语音服务。`silkModule` 可指定兼容的微信语音解码模块。只有明确开启 `localOcrFallback` 才调用本机 OCR。
 
+需要按会话隔离模型缓存统计时，在该模型来源配置 `requestOptions.promptCacheKey: true`。Navi 为已授权的同一租户、个人和会话使用同一个不可读摘要。启用前应先更新模型网关和工作区服务，旧入口可能拒绝或忽略新字段。
+
 微信连发默认等 2.5 秒，再合并同一会话内连续收到的纯文字。语音、图片、命令和确认分别处理。可以在运行配置的 `queue.wechatDebounceMs` 填 `0` 关闭。分开运行 API 和聊天工作进程时，这两处用相同配置。更新后重启 Navi 服务和加载微信入口的 OpenClaw 进程，让两边都读取新版代码。
 
 ## 源码位置

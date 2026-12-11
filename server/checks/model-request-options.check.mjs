@@ -49,7 +49,7 @@ test('不同模型来源分别启用选项，换绑不会把旧选项提交给�
   const grantsFile = join(directory, 'grants.json');
   const scope = { tenantId: 'fixture-team', userId: 'fixture-a' };
   const otherScope = { tenantId: 'fixture-team', userId: 'fixture-b' };
-  const requestOptions = { replyJsonObject: true, reasoningEffort: { fast: 'low', thinking: 'high' } };
+  const requestOptions = { replyJsonObject: true, reasoningEffort: { fast: 'low', thinking: 'high' }, promptCacheKey: true };
   const shape = {
     version: 1, role: 'chat-worker', http: { host: '127.0.0.1', port: 0 }, repository: { type: 'file', directory },
     secretsDirectory: directory, legacyDirectory: directory,
@@ -58,7 +58,7 @@ test('不同模型来源分别启用选项，换绑不会把旧选项提交给�
   const config = validateConfig(shape);
   assert.deepEqual(config.model.requestOptions, requestOptions);
   assert.equal(config.model.sources[0].requestOptions, undefined);
-  for (const invalid of [{ replyJsonObject: 'true' }, { reasoningEffort: true }, { reasoningEffort: { auto: 'low' } }, { reasoningEffort: { fast: 'invalid' } }]) {
+  for (const invalid of [{ replyJsonObject: 'true' }, { promptCacheKey: 'true' }, { reasoningEffort: true }, { reasoningEffort: { auto: 'low' } }, { reasoningEffort: { fast: 'invalid' } }]) {
     assert.throws(() => validateConfig({ ...shape, model: { ...shape.model, requestOptions: invalid } }), { code: 'INVALID_RUNTIME_CONFIG' });
   }
   // 写入隔离授权文件，模拟同一人的来源切换和另一人的单独授权。
@@ -79,6 +79,7 @@ test('不同模型来源分别启用选项，换绑不会把旧选项提交给�
   await selected(advanced);
   await assign('alternate');
   await assert.rejects(selected(advanced), { code: 'MODEL_ACCOUNT_REQUIRED' });
+  await assert.rejects(selected({ model: 'navi-fast', prompt_cache_key: 'a'.repeat(64) }), { code: 'MODEL_ACCOUNT_REQUIRED' });
   await assert.rejects((await selected.prepare()).complete(advanced), { code: 'MODEL_ACCOUNT_REQUIRED' });
   await selected({ model: 'navi-fast' });
   assert.deepEqual(calls, [['default', advanced], ['alternate', { model: 'navi-fast' }]]);

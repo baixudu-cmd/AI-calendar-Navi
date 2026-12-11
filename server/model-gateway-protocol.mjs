@@ -1,6 +1,7 @@
 // Chat Completions 与 Responses 的协议转换；保留客户端工具调用和结果，不执行工具、不补写丢失参数。
 import { randomUUID } from 'node:crypto';
-import { reasoningEffortForModel } from './model-request-options.mjs';
+import { reasoningEffortForModel, validPromptCacheKey } from './model-request-options.mjs';
+import { MAX_INLINE_IMAGE_CHARS } from './model-image-request.mjs';
 
 // 可公开的协议错误只使用本模块定义的文案，不把模型和客户端原文放入响应。
 export class GatewayError extends Error {
@@ -37,7 +38,8 @@ function content(value, role) {
     if (part.type === 'text') { only(part, ['type', 'text']); return { type: 'input_text', text: string(part.text) }; }
     if (part.type === 'image_url' && ['user', 'tool'].includes(role)) {
       only(part, ['type', 'image_url']); only(part.image_url, ['url', 'detail']);
-      const url = string(part.image_url.url, '图片地址');
+      const inline = typeof part.image_url.url === 'string' && part.image_url.url.startsWith('data:image/');
+      const url = string(part.image_url.url, '图片地址', inline ? MAX_INLINE_IMAGE_CHARS : undefined);
       if (!/^https:\/\//i.test(url) && !/^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/i.test(url)) throw new GatewayError(400, 'unsupported_content', '图片需要 HTTPS 地址或图片数据');
       const detail = part.image_url.detail;
       if (detail !== undefined && !['auto', 'low', 'high'].includes(detail)) throw new GatewayError(400, 'unsupported_content', '图片精度格式无效');
@@ -102,11 +104,11 @@ function convertTools(tools) {
 
 // 只接收能够真实传递或在网关实现的生成选项。
 export function toResponses(request, requestOptions = {}) {
-  const allowed = ['model', 'messages', 'stream', 'tools', 'tool_choice', 'parallel_tool_calls', 'stream_options', 'n'];
+  const allowed = ['model', 'messages', 'stream', 'tools', 'tool_choice', 'parallel_tool_calls', 'stream_options', 'n', 'prompt_cache_key'];
   const effort = reasoningEffortForModel(request?.model, requestOptions.reasoningEffort);
   if (effort !== undefined) allowed.push('reasoning_effort');
   if (requestOptions.replyJsonObject === true) allowed.push('response_format');
-  const refused = ['max_tokens', 'max_completion_tokens', 'temperature', 'top_p', 'store', 'reasoning_effort', 'response_format', 'stop', 'user', 'metadata', 'prompt_cache_key', 'prompt_cache_retention']
+  const refused = ['max_tokens', 'max_completion_tokens', 'temperature', 'top_p', 'store', 'reasoning_effort', 'response_format', 'stop', 'user', 'metadata', 'prompt_cache_retention']
     .filter(key => Object.hasOwn(request || {}, key) && !allowed.includes(key));
   if (refused.length) console.error(JSON.stringify({ event: 'gateway_unsupported_parameters', fields: refused }));
   only(request, allowed);
@@ -114,6 +116,10 @@ export function toResponses(request, requestOptions = {}) {
   if (request.stream !== undefined && typeof request.stream !== 'boolean') throw new GatewayError(400, 'invalid_stream', '流式选项无效');
   if (request.n !== undefined && request.n !== 1) throw new GatewayError(400, 'unsupported_parameter', '每次只支持一个模型结果');
   const input = { messages: convertMessages(request.messages), mode: request.model === 'navi-auto' ? 'auto' : request.model === 'navi-thinking' ? 'thinking' : 'fast' };
+  if (request.prompt_cache_key !== undefined) {
+    if (!validPromptCacheKey(request.prompt_cache_key)) throw new GatewayError(400, 'invalid_cache_key', '模型缓存键格式无效');
+    input.promptCacheKey = request.prompt_cache_key;
+  }
   if (request.reasoning_effort !== undefined) {
     if (request.reasoning_effort !== effort) throw new GatewayError(400, 'unsupported_parameter', '当前模型档位未配置此推理级别');
     input.reasoningEffort = effort;

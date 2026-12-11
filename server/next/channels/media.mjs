@@ -14,6 +14,8 @@ const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 const IMAGE_FORMAT_REPLY = '可以发一张小一点的 JPG 或 PNG 截图，或者把日程文字发给我。';
 const VISION_TIMEOUT_MS = 35_000;
 const SPEECH_TIMEOUT_MS = 15_000;
+const MAX_MEDIA_WAITING = 2;
+const MEDIA_WAIT_TIMEOUT_MS = 2 * VISION_TIMEOUT_MS;
 const READ_FAILED = '这张图里的字没读清。换张清楚点的截图，或把时间和事项发成文字。';
 const VISION_TIMEOUT_REPLY = '识图服务刚才没及时回我。可以稍后重发截图，或者把时间和事项发成文字。';
 const PATH_FAILED = '我没能打开这张图。可以重发图片，或直接发文字。';
@@ -22,7 +24,40 @@ const VOICE_FAILED = '这条语音没转成文字。你可以重发一遍，或�
 const UNSUPPORTED = '我打不开这个附件。把要安排的事发成文字就行。';
 const AUDIO_TOO_LONG = '这条语音超过一分钟。分短一点发，或把时间和事项发成文字。';
 const MEDIA_BUSY = '我还在处理上一条附件。等一会儿再发，或者直接发文字。';
-let mediaBusy = false;
+const waitingMedia = [];
+let mediaActive = false;
+
+// 在两项任务之间交接唯一处理名额，队列中不预读附件。
+function releaseMediaSlot() {
+  const next = waitingMedia.shift();
+  if (next) next();
+  else mediaActive = false;
+}
+
+// 排队最多两条。调用方取消或等待过久时，及时移除该任务。
+function acquireMediaSlot(signal) {
+  if (signal?.aborted) return;
+  if (!mediaActive) {
+    mediaActive = true;
+    return releaseMediaSlot;
+  }
+  if (waitingMedia.length >= MAX_MEDIA_WAITING) return;
+  const timeout = AbortSignal.timeout(MEDIA_WAIT_TIMEOUT_MS);
+  const waitSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  return new Promise(resolve => {
+    const enter = () => {
+      waitSignal.removeEventListener('abort', cancel);
+      resolve(releaseMediaSlot);
+    };
+    const cancel = () => {
+      const index = waitingMedia.indexOf(enter);
+      if (index >= 0) waitingMedia.splice(index, 1);
+      resolve(undefined);
+    };
+    waitingMedia.push(enter);
+    waitSignal.addEventListener('abort', cancel, { once: true });
+  });
+}
 
 // 这里仅识别通道类型和占位符，不判断用户的日程意图。
 function mediaKind(type) {
@@ -115,7 +150,8 @@ export function validateMediaSettings(value) {
     !['envFile', 'mediaDirectories', 'vision', 'speech', 'ffmpegFile', 'silkModule', 'localOcrFallback'].includes(key))) throw Error('媒体读取配置无效');
   for (const name of ['vision', 'speech']) {
     const port = value[name];
-    if (port !== undefined && (!port || typeof port !== 'object' || Array.isArray(port) || Object.keys(port).some(key => !['url', 'tokenFile', 'model'].includes(key)))) throw Error('云端媒体配置无效');
+    const fields = name === 'vision' ? ['url', 'tokenFile', 'model', 'reasoningEffort'] : ['url', 'tokenFile', 'model'];
+    if (port !== undefined && (!port || typeof port !== 'object' || Array.isArray(port) || Object.keys(port).some(key => !fields.includes(key)))) throw Error('云端媒体配置无效');
   }
   const absolute = name => typeof value[name] === 'string' && path.isAbsolute(value[name]) && !/[\x00-\x1f\x7f]/.test(value[name]);
   if (!Array.isArray(value.mediaDirectories) || value.mediaDirectories.length > 32 ||
@@ -147,8 +183,8 @@ export async function createTrustedMediaResolver({ legacyDirectory, envFile, med
     const kind = mediaKind(input.mediaType), failure = unavailableMediaReply(input.mediaType);
     if (kind === 'voice' ? !readSpeech : kind !== 'image' || !readVision && !parser) return { ok: false, reply: failure };
     if (kind === 'voice' && input.durationMs > MAX_AUDIO_DURATION_MS) return { ok: false, reply: AUDIO_TOO_LONG };
-    if (mediaBusy) return { ok: false, reply: MEDIA_BUSY };
-    mediaBusy = true;
+    const release = await acquireMediaSlot(input.signal);
+    if (!release) return { ok: false, reply: input.signal?.aborted ? failure : MEDIA_BUSY };
     const timeout = AbortSignal.timeout(kind === 'image' ? VISION_TIMEOUT_MS : SPEECH_TIMEOUT_MS);
     const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
     try {
@@ -184,6 +220,6 @@ export async function createTrustedMediaResolver({ legacyDirectory, envFile, med
     } catch {
       return { ok: false, reply: kind === 'image' && timeout.aborted && !input.signal?.aborted ? VISION_TIMEOUT_REPLY : failure };
     }
-    finally { mediaBusy = false; }
+    finally { release(); }
   };
 }

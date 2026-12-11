@@ -8,8 +8,8 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { GatewayError, toResponses, toCompletion, completionEvents } from './model-gateway-protocol.mjs';
 import { validModelRequestOptions } from './model-request-options.mjs';
+import { isBoundedVisionRequest, MODEL_REQUEST_BYTES, VISION_REQUEST_BYTES } from './model-image-request.mjs';
 
-const MAX_REQUEST = 1024 * 1024;
 const MAX_OUTPUT = 4 * 1024 * 1024;
 const LOOPBACK = new Set(['127.0.0.1', '::1']);
 
@@ -33,13 +33,18 @@ function json(response, status, value) {
   response.end(JSON.stringify(value));
 }
 // 请求体有字节上限，UTF-8或JSON错误不会回显原始请求。
-async function body(request) {
+async function body(request, maximum) {
   const declared = Number(request.headers['content-length']);
-  if (Number.isFinite(declared) && declared > MAX_REQUEST) throw new GatewayError(413, 'request_too_large', '请求内容超过网关限制');
+  if (declared > maximum) { request.resume(); throw new GatewayError(413, 'request_too_large', '请求内容超过网关限制'); }
   const chunks = []; let bytes = 0;
-  for await (const chunk of request) { bytes += chunk.length; if (bytes > MAX_REQUEST) throw new GatewayError(413, 'request_too_large', '请求内容超过网关限制'); chunks.push(chunk); }
-  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); }
+  for await (const chunk of request) { bytes += chunk.length; if (bytes > maximum) throw new GatewayError(413, 'request_too_large', '请求内容超过网关限制'); chunks.push(chunk); }
+  let input;
+  try { input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); }
   catch { throw new GatewayError(400, 'invalid_json', '请求需要有效的 UTF-8 JSON'); }
+  if (bytes > MODEL_REQUEST_BYTES && !isBoundedVisionRequest(input)) {
+    throw new GatewayError(413, 'request_too_large', '请求内容超过网关限制');
+  }
+  return input;
 }
 // 提供商授权和配额状态保留HTTP语义；其他错误统一隐藏原始诊断。
 function upstreamResult(result) {
@@ -67,7 +72,9 @@ export function createModelGateway({ host = '127.0.0.1', port = 0, token, invoke
   if (typeof invoke !== 'function') throw new Error('模型网关缺少独立服务调用器');
   if (!validModelRequestOptions(requestOptions)) throw new Error('模型网关请求选项配置无效');
   const enabledOptions = structuredClone(requestOptions);
+  let largeRequestActive = false;
   const server = http.createServer(async (request, response) => {
+    let ownsLargeRequest = false;
     try {
       if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress) || !authorized(request.headers.authorization, token)) {
         request.resume(); json(response, 401, { error: { type: 'authentication_error', code: 'unauthorized', message: '需要有效的网关访问令牌' } }); return;
@@ -82,7 +89,13 @@ export function createModelGateway({ host = '127.0.0.1', port = 0, token, invoke
       if (request.url !== '/v1/chat/completions') { request.resume(); throw new GatewayError(404, 'not_found', '接口不存在'); }
       if (request.method !== 'POST') { request.resume(); throw new GatewayError(405, 'method_not_allowed', '这个接口需要POST请求'); }
       if (!/^application\/json(?:\s*;|$)/i.test(request.headers['content-type'] || '')) throw new GatewayError(415, 'unsupported_media_type', '请求需要 application/json');
-      const converted = toResponses(await body(request), enabledOptions);
+      const declared = Number(request.headers['content-length']);
+      const large = declared > MODEL_REQUEST_BYTES && declared <= VISION_REQUEST_BYTES;
+      if (large) {
+        if (largeRequestActive) { request.resume(); throw new GatewayError(429, 'vision_busy', '图片正在处理，请稍后再试'); }
+        ownsLargeRequest = largeRequestActive = true;
+      }
+      const converted = toResponses(await body(request, large ? VISION_REQUEST_BYTES : MODEL_REQUEST_BYTES), enabledOptions);
       const upstream = upstreamResult(await invoke('chatgpt_complete', converted.input));
       const completion = toCompletion(upstream, converted.model, converted.input);
       const payload = converted.stream ? completionEvents(completion, converted.includeUsage) : JSON.stringify(completion);
@@ -99,6 +112,8 @@ export function createModelGateway({ host = '127.0.0.1', port = 0, token, invoke
       const known = error instanceof GatewayError;
       const type = known && error.status === 401 ? 'authentication_error' : known && error.status === 403 ? 'permission_error' : known && error.status === 429 ? 'rate_limit_error' : known && error.status < 500 ? 'invalid_request_error' : 'server_error';
       json(response, known ? error.status : 502, { error: { type, code: known ? error.code : 'upstream_unavailable', message: known ? error.message : '统一模型服务暂时不可用，请稍后再试' } });
+    } finally {
+      if (ownsLargeRequest) largeRequestActive = false;
     }
   });
   server.requestTimeout = 15000; server.headersTimeout = 10000; server.keepAliveTimeout = 5000;
@@ -122,7 +137,8 @@ export function createStdioInvoker(config, { spawnImpl = spawn } = {}) {
   return (action, input = {}) => new Promise((resolve, reject) => {
     if (!['chatgpt_complete', 'chatgpt_status'].includes(action)) { reject(new Error('不支持的模型服务操作')); return; }
     const envelope = JSON.stringify({ action: 'workspace_v2', request: { action, input } });
-    if (Buffer.byteLength(envelope) > MAX_REQUEST) { reject(new Error('模型请求超过限制')); return; }
+    const maximum = action === 'chatgpt_complete' && isBoundedVisionRequest(input) ? VISION_REQUEST_BYTES : MODEL_REQUEST_BYTES;
+    if (Buffer.byteLength(envelope) > maximum) { reject(new Error('模型请求超过限制')); return; }
     let child;
     try { child = spawnImpl('/usr/bin/flock', ['-w', '55', config.lockFile, '/usr/bin/node', config.entryPath, '--stdio'], { env: { ...process.env, NAVI_V2_CONFIG: config.workspaceConfig }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }); }
     catch { reject(new Error('独立模型入口无法启动')); return; }

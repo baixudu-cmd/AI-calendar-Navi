@@ -135,6 +135,24 @@ test('畸形工具和未实现的消息格式明确拒绝，工具参数不会�
   assert.equal(calls, 0);
 });
 
+test('网关按请求隔离缓存键，拒绝原始租户标识和格式错误', async t => {
+  const calls = [];
+  const f = await gateway(t, async (_, input) => { calls.push(input); return textOutput('收到'); });
+  const base = { model: 'navi-fast', messages: [{ role: 'user', content: '相同提示词' }] };
+  const first = 'a'.repeat(64), second = 'b'.repeat(64);
+  for (const prompt_cache_key of [first, first, second, undefined]) {
+    const response = await f.request('/v1/chat/completions', { ...base, prompt_cache_key });
+    assert.equal(response.status, 200);
+    assert.ok(!(await response.text()).includes(prompt_cache_key ?? 'promptCacheKey'));
+  }
+  for (const prompt_cache_key of ['tenant-private-id', null, 'a'.repeat(65), { value: first }]) {
+    const response = await f.request('/v1/chat/completions', { ...base, prompt_cache_key });
+    assert.equal(response.status, 400);
+    assert.doesNotMatch(await response.text(), /tenant-private-id/);
+  }
+  assert.deepEqual(calls.map(input => input.promptCacheKey), [first, first, second, undefined]);
+});
+
 test('回环地址、Bearer长度和listen覆盖都不能意外开放公网', async t => {
   for (const host of ['0.0.0.0', 'localhost', '::', '192.168.1.1']) assert.throws(() => createModelGateway({ host, port: 0, token: TOKEN, invoke: async () => ({}) }), /回环/);
   assert.throws(() => createModelGateway({ token: 'short', invoke: async () => ({}) }), /24/);

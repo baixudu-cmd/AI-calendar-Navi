@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isBoundedVisionRequest, MODEL_REQUEST_BYTES, VISION_REQUEST_BYTES } from './model-image-request.mjs';
 
 // 地址和身份由管理员配置，调用方只能提交业务内容，不能指定服务器或路径。
 export function createRuntimeInvoker(config, { fetchImpl = fetch } = {}) {
@@ -10,7 +11,9 @@ export function createRuntimeInvoker(config, { fetchImpl = fetch } = {}) {
   if (typeof config.token !== 'string' || config.token.length < 24) throw new Error('常驻服务缺少专用身份');
   return async (action, input = {}) => {
     const body = JSON.stringify({ action, input });
-    if (Buffer.byteLength(body) > 1024 * 1024) throw new Error('请求内容超过限制');
+    const maximum = url.pathname === '/model' && action === 'chatgpt_complete' && isBoundedVisionRequest(input)
+      ? VISION_REQUEST_BYTES : MODEL_REQUEST_BYTES;
+    if (Buffer.byteLength(body) > maximum) throw new Error('请求内容超过限制');
     const response = await fetchImpl(url, { method: 'POST', headers: { authorization: `Bearer ${config.token}`, 'content-type': 'application/json' }, body, redirect: 'error', signal: AbortSignal.timeout(50000) });
     if (!response.ok) throw new Error('常驻服务暂时无法处理请求');
     const chunks = []; let size = 0;
@@ -22,7 +25,7 @@ export function createRuntimeInvoker(config, { fetchImpl = fetch } = {}) {
 // 固定 SSH 命令只解析一个有大小限制的信封，不接受任意命令或模型底层调用。
 export async function proxyStdio(config, input, output) {
   const chunks = []; let size = 0;
-  for await (const chunk of input) { size += chunk.length; if (size > 1024 * 1024) throw new Error('请求过大'); chunks.push(chunk); }
+  for await (const chunk of input) { size += chunk.length; if (size > MODEL_REQUEST_BYTES) throw new Error('请求过大'); chunks.push(chunk); }
   const envelope = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   if (envelope.action !== 'workspace_v2' || !envelope.request || typeof envelope.request.action !== 'string') throw new Error('业务信封无效');
   const request = envelope.request;

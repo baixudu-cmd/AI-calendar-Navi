@@ -5,6 +5,10 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, realpath, rm, writeFile, readFile } from 'node:fs/promises';
+import { createModelGateway } from '../model-gateway.mjs';
+import { createRuntimeInvoker } from '../runtime-rpc.mjs';
+import { start as startWorkspace } from '../workspace-server.mjs';
+import { MODEL_REQUEST_BYTES } from '../model-image-request.mjs';
 import { createTrustedMediaResolver } from '../next/channels/media.mjs';
 import { createMediaCodec } from '../next/channels/media-codec.mjs';
 import { prepareCloudImage, MAX_IMAGE_UPLOAD_BYTES } from '../next/channels/image-upload.mjs';
@@ -100,6 +104,8 @@ test('JPG 和 PNG 按原格式发送，去掉元数据，不接收超限和截�
   const app = Buffer.from('ffe10008457869660000', 'hex');
   const withExif = Buffer.concat([photo.subarray(0, 2), app, photo.subarray(2, -2), app, photo.subarray(-2)]);
   assert.deepEqual(prepareCloudImage(withExif), { bytes: photo, mimeType: 'image/jpeg' });
+  const withTrailingBytes = Buffer.concat([withExif, Buffer.from([0xff, 0, 0x20]), Buffer.from('手机保存的额外数据')]);
+  assert.deepEqual(prepareCloudImage(withTrailingBytes), { bytes: photo, mimeType: 'image/jpeg' });
   const note = Buffer.from('00000004744558747072697600000000', 'hex');
   const withComment = Buffer.concat([png.subarray(0, 33), note, png.subarray(33)]);
   assert.deepEqual(prepareCloudImage(withComment), { bytes: png, mimeType: 'image/png' });
@@ -110,17 +116,71 @@ test('JPG 和 PNG 按原格式发送，去掉元数据，不接收超限和截�
   assert.equal(prepareCloudImage(png.subarray(0, 40)), undefined);
 });
 
-test('媒体操作同一时间只运行一个', async t => {
+test('媒体按到达顺序串行执行，只排两条并移除取消的附件', async t => {
   const f = await fixture(t);
   const started = Promise.withResolvers(), finished = Promise.withResolvers();
+  const loads = [];
   const resolver = await createTrustedMediaResolver({ mediaDirectories: [], vision: f.vision,
     fetch: async () => { started.resolve(); await finished.promise; return Response.json({ choices: [{ message: { content: imageText } }] }); } });
-  const request = { mediaType: 'image/jpeg', loadMedia: async () => jpeg(), text: '帮我记录' };
-  const processing = resolver(request);
+  // 下载函数只在拿到处理槽位时调用。
+  const submit = (id, signal) => resolver({ mediaType: 'image/jpeg', loadMedia: async () => { loads.push(id); return jpeg(); },
+    text: '帮我记录', signal });
+  const processing = submit(1);
   await started.promise;
-  assert.match((await resolver(request)).reply, /上一条附件/);
+  const cancelled = new AbortController();
+  const second = submit(2, cancelled.signal);
+  const third = submit(3);
+  assert.match((await submit(4)).reply, /上一条附件/);
+  assert.deepEqual(loads, [1]);
+  cancelled.abort();
+  assert.equal((await second).ok, false);
+  const fourth = submit(4);
   finished.resolve();
-  assert.equal((await processing).captureRequested, true);
+  assert.ok((await Promise.all([processing, third, fourth])).every(item => item.captureRequested));
+  assert.deepEqual(loads, [1, 3, 4]);
+});
+
+test('2 MiB 截图可以通过两个回环入口，普通文字和带工具的请求仍限制为 1 MiB', async t => {
+  const f = await fixture(t);
+  const modelToken = 'fixture-private-model-runtime-token';
+  const calls = [];
+  const workspace = await startWorkspace({ host: '127.0.0.1', port: 0 }, {
+    workspaceToken: 'fixture-private-workspace-token',
+    modelToken,
+    adminToken: 'fixture-private-admin-token',
+    runtime: { async request(request) {
+      calls.push(request);
+      return { ok: true, text: imageText };
+    } },
+  });
+  t.after(() => new Promise(resolve => workspace.close(resolve)));
+  const invoke = createRuntimeInvoker({ url: `http://127.0.0.1:${workspace.address().port}/model`, token: modelToken });
+  const gateway = createModelGateway({ token, invoke, requestOptions: { reasoningEffort: { fast: 'low' } } });
+  await new Promise(resolve => gateway.listen(resolve));
+  t.after(() => new Promise(resolve => gateway.close(resolve)));
+  const url = `http://127.0.0.1:${gateway.address().port}/v1/chat/completions`;
+  const resolver = await createTrustedMediaResolver({ mediaDirectories: [], vision: { ...f.vision, url, reasoningEffort: 'low' } });
+  const photo = jpeg();
+  const large = Buffer.concat([photo.subarray(0, -2), Buffer.alloc(MAX_IMAGE_UPLOAD_BYTES - photo.length), photo.subarray(-2)]);
+  const result = await resolver({ text: '[图片]', mediaType: 'image/jpeg', loadMedia: async () => large });
+  assert.equal(result.captureRequested, true);
+  assert.match(result.text, /图纸核对/u);
+  assert.equal(calls.length, 1);
+  const request = calls[0].input;
+  assert.equal(request.reasoningEffort, 'low');
+  const image = request.messages[1].content[0];
+  assert.equal(image.detail, 'auto');
+  assert.equal(Buffer.from(image.image_url.split(',')[1], 'base64').length, MAX_IMAGE_UPLOAD_BYTES);
+  const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
+  const plain = [{ role: 'user', content: 'x'.repeat(MODEL_REQUEST_BYTES) }];
+  const wrongShape = [{ role: 'user', content: [{ type: 'image_url', image_url: { url: image.image_url } }] }];
+  for (const input of [{ messages: plain }, { messages: wrongShape, tools: [] }]) {
+    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ model: 'navi-fast', ...input }) });
+    assert.equal(response.status, 413);
+    await response.json();
+  }
+  await assert.rejects(invoke('chatgpt_complete', { messages: plain }), /请求内容超过限制/u);
+  assert.equal(calls.length, 1);
 });
 
 test('图片转发有独立等待上限，云端超时和图片读不清使用不同提示', async t => {

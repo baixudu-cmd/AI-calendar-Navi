@@ -6,6 +6,7 @@ import {beginSignIn,createChatGPTProvider} from './index.mjs';
 import {verifyIdentity} from './identity.mjs';
 import {consumeResponseStream} from './stream.mjs';
 import {defaults} from './http.mjs';
+import { MAX_IMAGE_UPLOAD_BYTES, MODEL_REQUEST_BYTES } from '../model-image-request.mjs';
 const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048}),jwk={...publicKey.export({format:'jwk'}),kid:'fixture-key',alg:'RS256',use:'sig'};
 const issuer='https://auth.openai.com',resource='https://api.openai.com/v1',scope='openid profile email offline_access resource.invoke chatgpt.tokens.use.direct';
 // 生成只供本文件测试的 ID JWT。
@@ -71,6 +72,21 @@ test('SSE识别 UTF-8 跨块并保留完成事件中的正式文本',async()=>{c
 for(const type of ['response.failed','response.incomplete','response.cancelled'])test(`SSE ${type} 明确失败`,async()=>{await assert.rejects(consumeResponseStream(stream([{type:'response.output_text.delta',delta:'不完整'},{type,response:{status:'failed'}}])),error=>error.code==='inference_failed');});
 test('SSE只有片段或DONE不算成功',async()=>{await assert.rejects(consumeResponseStream(stream([{type:'response.output_text.delta',delta:'半句'}])),error=>error.code==='stream_incomplete');});
 test('SSE缺失正式完成状态时失败，并保留真实服务错误代码',async()=>{await assert.rejects(consumeResponseStream(stream([{type:'response.output_text.delta',delta:'半句'},{type:'response.completed'}])),error=>error.code==='inference_failed');await assert.rejects(consumeResponseStream(stream([{type:'response.failed',response:{error:{code:'subscription_sharing_user_not_eligible',param:'model'}}}])),error=>error.code==='subscription_sharing_user_not_eligible'&&error.details.param==='model');});
+test('缓存键只随当次授权 Responses 请求传递，不继承到其他请求', async () => {
+  const f = fixture(url => url.endsWith('/responses') ? success('已收到') : undefined);
+  const provider = createChatGPTProvider({ secretStore: store(), hostId: 'fixture-cache-key', fetch: f.fetch });
+  await provider.importCredentials(credential());
+  const messages = [{ role: 'user', content: '相同问题' }];
+  const first = 'a'.repeat(64), second = 'b'.repeat(64);
+  for (const promptCacheKey of [first, first, second, undefined]) {
+    await provider.completeProtocol({ messages, promptCacheKey });
+  }
+  await assert.rejects(provider.completeProtocol({ messages, promptCacheKey: 'raw-tenant-id' }), { code: 'invalid_input' });
+  const responses = f.calls.filter(call => call.url.endsWith('/responses')).map(call => JSON.parse(call.body));
+  assert.deepEqual(responses.map(body => body.prompt_cache_key), [first, first, second, undefined]);
+  assert.doesNotMatch(JSON.stringify(await provider.status()), new RegExp(first + '|' + second));
+});
+
 test('HTTP配额或地区拒绝保留诊断且只发一次请求',async()=>{const secretStore=store(),f=fixture(url=>url.endsWith('/responses')?Response.json({detail:'fixture-access should not leak'},{status:403,headers:{'x-request-id':'request-fixture'}}):undefined),provider=createChatGPTProvider({secretStore,hostId:'vm-host-fixture',fetch:f.fetch});await provider.importCredentials(credential());await assert.rejects(provider.complete([{role:'user',content:'hi'}]),error=>error.status===403&&error.requestId==='request-fixture'&&error.details.bodyType==='detail'&&!error.message.includes('fixture-access'));assert.equal(f.calls.filter(call=>call.url.endsWith('/responses')).length,1);});
 
 test('服务器原生工具使用namespace并保留调用编号和参数，不要求返回文字',async()=>{const secretStore=store(),f=fixture(url=>url.endsWith('/responses')?stream([{type:'response.completed',response:{id:'resp_tools',status:'completed',model:'gpt-6-luna',output:[{type:'function_call',namespace:'functions',name:'exec',call_id:'call_one',arguments:'{"command":"fixture"}'}]}}]):undefined),provider=createChatGPTProvider({secretStore,hostId:'vm-tools-fixture',fetch:f.fetch});await provider.importCredentials(credential());const result=await provider.completeProtocol({messages:[{role:'user',content:'查看测试文件'}],tools:[{type:'function',name:'exec',description:'fixture',parameters:{type:'object',properties:{command:{type:'string'}}},strict:false}],toolChoice:{type:'function',name:'exec'},parallelToolCalls:false});assert.equal(result.text,'');assert.equal(result.output[0].call_id,'call_one');assert.equal(result.output[0].arguments,'{"command":"fixture"}');const sent=JSON.parse(f.calls.find(call=>call.url.endsWith('/responses')).body);assert.equal(sent.tools[0].type,'namespace');assert.equal(sent.tools[0].name,'functions');assert.equal(sent.tool_choice.namespace,'functions');assert.equal(sent.parallel_tool_calls,false);assert.equal(Object.hasOwn(sent,'max_output_tokens'),false);});
@@ -110,4 +126,21 @@ test('凭据关键保存失败仍中止导入，不能降成缓存警告',async(
 
 test('OAuth 回调等待凭据导入失败后返回失败页，不先显示连接成功',async()=>{
   let nonce;const f=fixture(url=>url.endsWith('/oauth/token')?Response.json({access_token:'access',refresh_token:'refresh',id_token:jwt({nonce}),token_type:'Bearer',expires_in:3600,scope}):undefined),attempt=await beginSignIn({hostId:'callback-import-fixture',fetch:f.fetch,onCredentials:async()=>{throw Error('fixture sensitive import error');}});nonce=new URL(attempt.authorizationUrl).searchParams.get('nonce');const response=await callback(attempt);assert.equal(response.status,400);const page=await response.text();assert.doesNotMatch(page,/已连接|fixture sensitive|access_token|refresh_token/);await assert.rejects(attempt.completion,error=>error.code==='sign_in_failed');
+});
+
+test('已授权的服务器识图转发接收 2 MiB 图片，普通推理继续沿用输入上限', async () => {
+  const f = fixture(url => url.endsWith('/responses') ? success('测试图上的文字') : undefined);
+  const provider = createChatGPTProvider({ secretStore: store(), hostId: 'vm-image-fixture', fetch: f.fetch });
+  await provider.importCredentials(credential());
+  const image = { type: 'input_image', detail: 'auto', image_url: 'data:image/png;base64,' + Buffer.alloc(MAX_IMAGE_UPLOAD_BYTES).toString('base64') };
+  const messages = [{ role: 'user', content: [image] }];
+  const result = await provider.completeProtocol({ messages });
+  assert.equal(result.text, '测试图上的文字');
+  const upstreamRequests = () => f.calls.filter(call => call.url.endsWith('/responses'));
+  assert.deepEqual(JSON.parse(upstreamRequests()[0].body).input[0].content, [image]);
+  const textOnly = [{ role: 'user', content: 'x'.repeat(MODEL_REQUEST_BYTES) }];
+  await assert.rejects(provider.complete(messages), { code: 'invalid_input' });
+  await assert.rejects(provider.completeProtocol({ messages: textOnly }), { code: 'invalid_input' });
+  await assert.rejects(provider.completeProtocol({ messages, tools: [] }), { code: 'invalid_input' });
+  assert.equal(upstreamRequests().length, 1);
 });

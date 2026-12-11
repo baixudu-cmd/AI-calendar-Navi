@@ -77,4 +77,6 @@ node openclaw-weixin/receive.mjs "$RECEIVER_CONFIG"
 
 按实际模型网关地址填写 `vision.url`。语音转写可以用自有的 OpenAI 兼容服务。微信已经提供语音转写时直接沿用。标准 PCM WAV 无需本地转换，只有附件是 SILK 时才加载可选的 SDK 解码器。专用接收器从微信 CDN 下载媒体时可以用空的 `mediaDirectories`，主通道填微信插件的实际附件目录。
 
-Navi 把 600 KiB 以内、最长边不超过 4096 像素且总像素不超过 1300 万的 JPG、PNG 发给 GPT。服务器保留原像素，去掉相机信息和图片备注。图片只生成本会话的一场日程草案，十分钟内回复“确认图片日程”才写入原日历。旧 OCR 可通过 `localOcrFallback: true` 和 `envFile` 单独启用。
+Navi 把 2 MiB 以内、最长边不超过 4096 像素且总像素不超过 1300 万的 JPG、PNG 发给 GPT。服务器保留原像素，去掉相机信息和图片备注，由模型自动选择识图精度。每个进程一次处理一份附件，最多再等两份，轮到时才读取附件。图片只生成本会话的一场日程草案，十分钟内回复“确认图片日程”才写入原日历。
+
+如果网关和上游模型确认支持，可以在 `vision.reasoningEffort` 填 `low` 或 `minimal`。Navi 专用网关的 `requestOptions.reasoningEffort.fast` 需要配置成相同的值。旧 OCR 可通过 `localOcrFallback: true` 和 `envFile` 单独启用。

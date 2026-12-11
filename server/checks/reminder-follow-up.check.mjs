@@ -91,13 +91,14 @@ async function fixture({ acknowledged = true, sourceKind = 'event', capture } = 
 }
 
 test('真实发送回执可以续接原日历改期，未发送的提醒不提供目标',async()=>{
-  const delivered = await fixture({capture:payload=>assert.ok(!payload.tools.some(tool=>(tool.function?.name || tool.name)==='select_calendar_snooze_reminder'))});
+  const delivered = await fixture({capture:payload=>assert.ok(payload.tools.some(tool=>(tool.function?.name || tool.name)==='select_calendar_snooze_reminder'))});
   await delivered.worker().tick(scope);
   assert.deepEqual(delivered.sends,['15 分钟后，14:00「灯光验收」，在排练室']);
   delivered.advance(1);
   delivered.decisions.push(context=>{
     assert.equal(context.state.last_event?.eventId,eventId);
     assert.equal(context.state.last_event.reminderContext,true);
+    assert.equal(context.specialActionAvailability.snooze,false);
     const ref = context.eventCandidates.find(item=>item.eventId===eventId)?.ref;
     assert.ok(ref);
     return ['calendar.update_event',{target:{kind:'context_event',ref},adjustment:{kind:'shift',minutes:30}}];

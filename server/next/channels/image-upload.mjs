@@ -1,5 +1,6 @@
 // 直接发送 JPEG、PNG 的像素内容，限制网关请求体并移除附带的照片元数据。
-export const MAX_IMAGE_UPLOAD_BYTES = 600 * 1024;
+import { MAX_IMAGE_UPLOAD_BYTES } from '../../model-image-request.mjs';
+export { MAX_IMAGE_UPLOAD_BYTES } from '../../model-image-request.mjs';
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
 const PNG_PIXEL_CHUNKS = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS']);
 
@@ -48,7 +49,7 @@ function jpegPixels(buffer) {
     if (buffer[offset++] !== 0xff) return;
     while (buffer[offset] === 0xff) offset++;
     const marker = buffer[offset++];
-    if (marker === 0xd9) return hasFrame && hasScan && offset === buffer.length
+    if (marker === 0xd9) return hasFrame && hasScan
       ? Buffer.concat([...pieces, buffer.subarray(start, offset)]) : undefined;
     if (offset + 2 > buffer.length) return;
     const length = buffer.readUInt16BE(offset);
