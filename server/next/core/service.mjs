@@ -253,7 +253,21 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         return action;
       };
       businessStarted = true;
-      result = await timing.measure('business', () => modules.api.handleCalendarAgentRequest({ presentation: 'wechat', text: input.text, messageId: input.messageId, requestId: turnKey, state: conversationState, calendar, decisionClient: client, seedStore: stores.seedStore, wechatReminderStore: stores.reminderStore, snoozeReminder, memoryDreamStore: stores.dreamStore, confirmedMemoryStore: memoryStore, secretaryProfileSource: profileSource?.(scope), businessVocabularySource: vocabularySource?.(scope), saveInteractionState: save, now, timezone: target.timezone || 'Asia/Shanghai' }));
+      result = await timing.measure('business', () => modules.api.handleCalendarAgentRequest({
+        presentation: 'wechat', text: input.text, messageId: input.messageId, requestId: turnKey,
+        state: conversationState, calendar, decisionClient: client, seedStore: stores.seedStore,
+        wechatReminderStore: stores.reminderStore, snoozeReminder, memoryDreamStore: stores.dreamStore,
+        confirmedMemoryStore: memoryStore, secretaryProfileSource: profileSource?.(scope),
+        businessVocabularySource: vocabularySource?.(scope), saveInteractionState: save,
+        now, timezone: target.timezone || 'Asia/Shanghai', imagePreviewOnly: input.inputMode === 'image_text',
+        // 确认草案时沿用预览原来的个人日历，默认日历变更只影响新的交代。
+        selectImageDraftCalendar() {
+          if (!bindings.pending_image_draft) return false;
+          target = bindings.pending_image_draft;
+          deciding = true;
+          return true;
+        },
+      }));
       // 服务连接失败不意味着用户少说了条件，避免错误地要求用户重报安排。
       if (modelUnavailable && !result.ok && !result.calendarChanged && result.actionType === 'rejected') {
         result = { ...result, reply: '这会儿没连上日程服务。刚才这条我留着了，稍后可以接着说。' };

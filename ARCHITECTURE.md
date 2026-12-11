@@ -46,6 +46,10 @@ The queue wakes at the persisted batch deadline. The direct bridge keeps a local
 
 The reminder worker records the latest delivered event for that WeChat binding and conversation. The service checks its original calendar before using it to handle a follow-up. Snoozing adds a single WeChat delivery under the existing lease and leaves the calendar event and its reminder settings intact.
 
+Undo stores the most recent verified single-event write and its source calendar. A complete calendar read must still match that snapshot before the existing executor can reverse it. Undoing a creation uses the same deletion confirmation and reminder cleanup as a regular deletion.
+
+The notification role runs a daily memory sweep at each person's local hour. It saves the derived experience and that day's marker together. Confirmed preferences stay authoritative. Recurrence rules used for writes and reminders share a single representation. The WeChat media bridge can transcribe or read supplied attachments through cloud endpoints after a bounded conversion. Image output can only enter the calendar through the confirmation flow.
+
 
 ## Main Modules
 

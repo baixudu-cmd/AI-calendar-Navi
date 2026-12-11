@@ -1,6 +1,7 @@
 [
   "agent-api/availability-create.js",
   "agent-api/calendar-copy.js",
+  "agent-api/calendar-undo.js",
   "agent-api/clear-before-create.js",
   "agent-api/composed-turn.js",
   "agent-api/conversation-calendar.js",
@@ -79,6 +80,7 @@
   "contract/event-target.js",
   "contract/index.js",
   "contract/range-plan.js",
+  "contract/recurrence.js",
   "contract/reuse-event-slot.js",
   "contract/todo-constraints.js",
   "contract/todo-notes.js",
@@ -130,6 +132,7 @@
   "settings/index.js",
   "state/active-todo.js",
   "state/business-resolution.js",
+  "state/calendar-undo.js",
   "state/calendar-event.js",
   "state/choice-clarification.js",
   "state/completed-clarifications.js",

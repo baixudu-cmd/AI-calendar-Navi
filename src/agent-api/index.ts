@@ -36,13 +36,14 @@ import { calendarEventInterval } from "../calendar/time-interval.js";
 import { normalizeExplicitWeekdayCreateDates } from "../calendar/weekday-guard.js";
 import { protectIncomingMessage } from "../entry/index.js";
 import { runDecisionLoop } from "../loop/index.js";
-import { formatCalendarEventLine, formatUnchangedUpdateReply } from "../reply/event-format.js";
+import { formatCalendarEventDetail, formatCalendarEventLine, formatUnchangedUpdateReply } from "../reply/event-format.js";
 import { buildActionReply, WECHAT_CHECK_CALENDAR_REPLY } from "../reply/index.js";
 import { formatMobileTodoList, isMobileTodoListRequest } from '../watchlist-pullback/mobile-list.js';
 import { buildSettingsSummary } from "../settings-summary/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import { briefingItemStateFromCalendarEvent, lastEventStateFromCalendarEvent } from "../state/calendar-event.js";
 import { expirePendingInteractionState } from "../state/lifecycle.js";
+import { createShortTermStateStore } from "../state/index.js";
 import { compareSharedAvailability } from "../scheduler/range-planner.js";
 import { DEFAULT_WECHAT_REMINDER_LEAD_MINUTES } from "../wechat-reminder/index.js";
 import { executeScheduleProposal, resolveScheduleConfirmation } from "./schedule-flow.js";
@@ -73,6 +74,8 @@ import { recoverRelativeUpdate, trackRelativeUpdateReceipt } from "./update-reco
 import { handleMemoryAction } from "../confirmed-memory/index.js";
 import { beginCreateReceipt, finishCreateReceipt, trackCreateAttempts } from "./create-receipt.js";
 import { observeConversationCalendar } from "./conversation-calendar.js";
+import { confirmUndoDelete, rememberCalendarWrite, undoCalendarWrite } from './calendar-undo.js';
+import { findAgendaWarnings, formatAgendaWarning } from '../reply/event-format.js';
 import { businessQuestionForMissing, normalizeBusinessMissing } from "../business-scope/index.js";
 import { activeTodoForDecision } from '../state/active-todo.js';
 import { hasStartTimeEvidence } from '../tool-contract/time-evidence.js';
@@ -131,7 +134,7 @@ export async function handleCalendarAgentRequest(input: CalendarAgentRequest) : 
     }
     if (trace.cleanupWindow) bindClearanceToPreviews(input.state,beforeRequest,trace.cleanupWindow);
     try {
-        if (!['create_recovered', 'update_recovered', 'compare_availability'].includes(result.actionType))
+        if (!input.imagePreviewOnly && !['create_recovered', 'update_recovered', 'compare_availability'].includes(result.actionType))
             result=await completeDialogueTurn({...input,requestId,calendar:observed.calendar},result,trace,observed);
     }
     catch {
@@ -145,6 +148,15 @@ export async function handleCalendarAgentRequest(input: CalendarAgentRequest) : 
     }
     if(recoveryReply)result.reply=recoveryReply+'\n\n'+result.reply;
     result.reply = appendScopeRemainders(result.reply, [...(trace.standaloneCalendarRead?[]:scopeRemainders.items()), ...(trace.copyExternalNotSent ? ['external_communication' as const] : [])]);
+    if (input.presentation === 'wechat' && result.ok) {
+        const newEvents = observed.writes().flatMap(write => write.kind === 'create' && write.ok && write.event ? [write.event] : []);
+        if (newEvents.length) {
+            const actualEvents = new Map([...observed.verifiedFacts(), ...newEvents].map(event => [event.id, event]));
+            const warnings = newEvents.flatMap(event => findAgendaWarnings([...actualEvents.values()], { focusEventId: event.id })
+                .filter(warning => warning.kind === 'no_travel_gap').map(formatAgendaWarning));
+            if (warnings.length) result.reply += '\n' + [...new Set(warnings)].slice(0, 2).join('\n');
+        }
+    }
     try {
         recordConversationTurn({ state: input.state, id: input.messageId || requestId, text: trace.imageSourceText || input.text, now: input.now, action: trace.action, continuationId: trace.continuationId, timeEvidence: trace.timeEvidence, evidenceSourceText: trace.evidenceSourceText, result, changes: observed.changes(), facts: observed.facts(), rankedIds:trace.rankedIds, factsPartial: observed.partial(), queries: observed.queries(), operations: trace.operations,
             resolvedCleanupSource: trace.cleanupSourceId && result.ok && observed.writes().some(write=>write.kind==='create' && write.ok) ? trace.cleanupSourceId : undefined });
@@ -154,7 +166,8 @@ export async function handleCalendarAgentRequest(input: CalendarAgentRequest) : 
         result.reply += "\n这次上下文未能更新，后续请说明事项；已完成的日程无需重复提交。";
     }
     if(result.ok){const updated=new Set(observed.writes().filter(write=>write.ok&&write.kind==="update").map(write=>write.eventId||write.event?.id));const pending=input.state.snapshot().pending_resolution;if(pending?.candidates.some(candidate=>updated.has(candidate.eventId)))input.state.update({pending_resolution:undefined});}
-    if (result.actionType !== "scope_decline") await recordMemoryDreamObservation(input, result, requestId);
+    rememberCalendarWrite(input, result, observed.writes());
+    if (!input.imagePreviewOnly && result.actionType !== "scope_decline") await recordMemoryDreamObservation(input, result, requestId);
     return result;
 }
 async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, requestId: string, trace: DialogueTrace, recoveredAdjustment = false, recoveredAppendNotes?: { eventId: string; hash: string; adjustmentHash?: string }) : Promise<CalendarAgentResponse> {
@@ -173,6 +186,12 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     if (input.media) {
     return handleMediaRequest(input.media, requestId, input, input.imageDraftParser, protectedInput.message.text, trace);
   }
+    if (input.imagePreviewOnly) {
+        return prepareWechatImagePreview(input, requestId, protectedInput.message, trace);
+    }
+    if (input.presentation === 'wechat' && protectedInput.message.text.trim() === '确认图片日程') {
+        return confirmWechatImagePreview(input, requestId, trace);
+    }
     if (input.presentation === 'wechat' && isMobileTodoListRequest(protectedInput.message.text)) {
         const seedItems = input.seedStore ? await input.seedStore.list() : input.state.snapshot().seed_items || [];
         if (input.seedStore) syncSeedItemsForDecision(input.state, seedItems);
@@ -231,6 +250,15 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
         trace.action = loopResult.action;
         const snoozed = await input.snoozeReminder?.(loopResult.action.minutes, loopResult.action.evidence);
         return { ...(snoozed || { ok:false, reply:'我还没找到刚才那条提醒。你可以发日程名称和日期，我先查一下。' }), actionType:'snooze_reminder', calendarChanged:false, requestId };
+    }
+    if (loopResult.action.type === 'undo_calendar_write') {
+        trace.action = loopResult.action;
+        return undoCalendarWrite(input, requestId, (action, candidate, calendar) =>
+            executeCalendarAgentAction({
+                action, requestId, sourceText: protectedInput.message.text,
+                selectedUpdate: candidate, durationSelected: true, trackUpdate: true,
+                input: { ...input, calendar },
+            }));
     }
     // 比较请求只用当前用户完整读到的日历数据；唯一结果才进入原有改期、冲突和权限检查。
     if (input.messageId && !trace.imageSourceText && !recoveredAdjustment && !recoveredAppendNotes && loopResult.action.type !== 'scope_decline') {
@@ -559,6 +587,8 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     };
   }
     if (loopResult.action.type === "confirm_delete") {
+    const undo = await confirmUndoDelete(input, loopResult.action.confirmed, loopResult.action.itemNumbers ?? [], requestId);
+    if (undo) return undo;
     const confirmation = await executeDeleteConfirmation(
       loopResult.action.confirmed,
       input.state,
@@ -912,6 +942,49 @@ async function handleMediaRequest(
     actionType: "image_capture_dry_run",
     requestId,
   };
+}
+
+const IMAGE_PREVIEW_TTL_MS = 10 * 60 * 1000;
+
+// 微信图片只用模型核对草案，不能继承旧确认或执行任何业务动作。
+async function prepareWechatImagePreview(input: CalendarAgentRequest, requestId: string, message: { id: string; text: string }, trace: DialogueTrace): Promise<CalendarAgentResponse> {
+  input.state.clearPendingImageDraft();
+  const draft = await runDecisionLoop({ message, inputOrigin: 'image_text', state: createShortTermStateStore(),
+    decisionClient: input.decisionClient, now: input.now, timezone: input.timezone });
+  if (!draft.ok || draft.action.type !== 'create_event') {
+    const question = draft.ok && draft.action.type === 'clarify' && draft.action.missing.length === 1 &&
+      ['title', 'date', 'startTime'].includes(draft.action.missing[0]) ? formatClarification(draft.action) : undefined;
+    return { ok: false, actionType: 'image_preview_unavailable', requestId,
+      reply: question ? `${question}\n也可以把完整的日程发成文字。` : '我没能从图里确认一场完整的日程。可以重发清楚的截图，或把事项、日期和时间发成文字。' };
+  }
+  const checked = normalizeExplicitWeekdayCreateDates({ action: draft.action, text: message.text, now: input.now, timezone: input.timezone });
+  if (!checked.ok || checked.action.type !== 'create_event') return { ok: false, actionType: 'image_preview_unavailable', requestId,
+    reply: '图里的日期和星期对不上。请把正确的日期和时间发成文字。' };
+  const { title, date, startTime, endDate, endTime, location } = checked.action.event;
+  const event = { title, date, startTime, ...(endTime ? { endTime, ...(endDate ? { endDate } : {}) } : {}), ...(location ? { location } : {}) };
+  input.state.update({ pending_image_draft: event });
+  trace.action = { type: 'conversation_reply', kind: 'discuss' };
+  const detail = formatCalendarEventDetail({ id: requestId, title, location, start: `${date} ${startTime}`,
+    end: endTime ? `${endDate || date} ${endTime}` : undefined }, { natural: true, now: input.now, timezone: input.timezone });
+  return { ok: true, calendarChanged: false, actionType: 'image_preview', requestId,
+    reply: `我从图里读到这场安排：\n${detail}\n对的话，回“确认图片日程”，我再加进日历。` };
+}
+
+// 只有同一会话另发的明确确认可以消费尚有效的图片草案，创建仍走原来的冲突和日历回执检查。
+async function confirmWechatImagePreview(input: CalendarAgentRequest, requestId: string, trace: DialogueTrace): Promise<CalendarAgentResponse> {
+  const state = input.state.snapshot();
+  const preview = state.conversation_context?.turns.findLast(turn => turn.actionType === 'image_preview' && turn.status === 'complete');
+  const age = Date.parse(input.now || new Date().toISOString()) - Date.parse(preview?.time || '');
+  input.state.clearPendingImageDraft();
+  if (!state.pending_image_draft || !preview || !Number.isFinite(age) || age < 0 || age >= IMAGE_PREVIEW_TTL_MS) {
+    return { ok: false, actionType: 'image_preview_expired', requestId, reply: '图片草案已经过期。重发截图，我再给你看一次。' };
+  }
+  if (input.selectImageDraftCalendar?.() === false) return { ok: false, actionType: 'image_preview_expired', requestId,
+    reply: '我没能核对这份草案原来的日历。重发一下截图，我再给你看一次。' };
+  const action = { type: 'create_event' as const, event: state.pending_image_draft };
+  trace.action = action;
+  expirePendingInteractionState(input.state, action);
+  return executeCalendarAgentAction({ action, requestId, sourceText: action.event.date, input });
 }
 // 独立入口接收已编号的列表，执行时仍核对编号对应的真实日程。
 function allowsStandaloneNumberedReference(input: CalendarAgentRequest, action: CalendarAction) {

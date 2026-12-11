@@ -25,6 +25,8 @@ export type ScheduleProposalFlowResult = {
 };
 
 import { hasCompleteCalendarList } from '../calendar/read-completeness.js';
+import { findAgendaWarnings, formatAgendaWarning } from '../reply/event-format.js';
+import type { FeishuCalendarEvent } from '../calendar/feishu/types.js';
 import { localPlanningTime } from './range-planning.js';
 import { canAcceptScheduleChoice, canCancelScheduleChoice, resolveScheduleOption, supportsScheduleTimeChange } from './schedule-choice.js';
 export async function executeScheduleProposal(input: {
@@ -75,8 +77,14 @@ export async function executeScheduleProposal(input: {
     }
   }
   let readSucceeded=false;
+  let calendarEvents: FeishuCalendarEvent[] = [];
   const proposal = await proposeSchedule({
-        calendar: { ...input.calendar, listEvents: async (query) => { const result = await input.calendar.listEvents(query); readSucceeded = hasCompleteCalendarList(result); return result; } },
+    calendar: { ...input.calendar, async listEvents(query) {
+      const result = await input.calendar.listEvents(query);
+      readSucceeded = hasCompleteCalendarList(result);
+      if (hasCompleteCalendarList(result)) calendarEvents = result.data;
+      return result;
+    } },
     date,
         notBefore: date === current?.date ? current.startTime : undefined,
     items,
@@ -95,7 +103,23 @@ export async function executeScheduleProposal(input: {
   if(!checked.options.length)return preview();
 
   input.state.update({ pending_schedule: checked });
-  return { ok: true, reply: proposalReply(checked), actionType: "propose_schedule" };
+  const warnings = input.presentation === 'wechat' ? scheduleTravelWarnings(checked, calendarEvents) : [];
+  return { ok: true, reply: [proposalReply(checked), ...warnings].join('\n'), actionType: "propose_schedule" };
+}
+
+// 只给对应的候选方案加赶路提示，继续交给用户决定。
+function scheduleTravelWarnings(schedule: PendingScheduleState, events: FeishuCalendarEvent[]): string[] {
+  return schedule.options.flatMap(option => {
+    const proposed = option.items.filter(item => item.endTime).map(item => ({
+      id: 'proposal:' + option.optionNumber + ':' + item.itemNumber,
+      title: item.title, start: item.date + ' ' + item.startTime, end: (item.endDate || item.date) + ' ' + item.endTime,
+      location: item.location,
+    }));
+    const all = [...events, ...proposed];
+    const warnings = proposed.flatMap(event => findAgendaWarnings(all, { day: schedule.date, focusEventId: event.id }))
+      .filter(warning => warning.kind === 'no_travel_gap').map(formatAgendaWarning);
+    return warnings.length ? ['如果选方案 ' + option.optionNumber + '，' + warnings[0]] : [];
+  });
 }
 
 function shouldReuseStablePendingSchedule(

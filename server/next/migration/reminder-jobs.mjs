@@ -1,7 +1,7 @@
 // 提醒任务编号随已核对事件引用一起迁移，原发送状态和旧编号映射共同保留。
 import { buildWechatReminderJobs, DEFAULT_WECHAT_REMINDER_LEAD_MINUTES } from '../legacy/wechat-reminder/index.js';
 
-const FIELDS = new Set(['jobId', 'eventId', 'title', 'start', 'leadMinutes', 'leadSource', 'dueAt', 'status', 'deliveryUncertain', 'recurringSeriesId', 'parentSeriesId', 'occurrenceStart', 'occurrenceExpired', 'lastError', 'lastAttemptAt']);
+const FIELDS = new Set(['jobId', 'eventId', 'title', 'start', 'location', 'leadMinutes', 'leadSource', 'dueAt', 'status', 'deliveryUncertain', 'recurringSeriesId', 'parentSeriesId', 'occurrenceStart', 'occurrenceExpired', 'lastError', 'lastAttemptAt']);
 
 // 只认旧业务实际生成的标准任务编号，非标准记录继续留档等待交接核对。
 export function mapReminderJobs(originalJobs, mappedJobs) {
@@ -12,6 +12,7 @@ export function mapReminderJobs(originalJobs, mappedJobs) {
     try {
       if (!original || typeof original !== 'object' || Array.isArray(original) || Object.keys(original).some(key => !FIELDS.has(key))) throw Error('未知任务字段');
       if (['eventId', 'title', 'start', 'dueAt'].some(key => typeof original[key] !== 'string' || !original[key].trim())) throw Error('任务字段缺失');
+      if (original.location !== undefined && (typeof original.location !== 'string' || !original.location.trim() || [...original.location].length > 160)) throw Error('任务地点无效');
       if (['deliveryUncertain', 'occurrenceExpired'].some(key => original[key] !== undefined && typeof original[key] !== 'boolean')) throw Error('任务标记无效');
       if (['recurringSeriesId', 'parentSeriesId', 'occurrenceStart', 'lastError', 'lastAttemptAt'].some(key => original[key] !== undefined && (typeof original[key] !== 'string' || !original[key].trim()))) throw Error('任务事实无效');
       if (!['pending', 'sent', 'failed'].includes(original.status) || original.leadSource !== undefined && !['explicit', 'at_start'].includes(original.leadSource)) throw Error('任务状态无效');

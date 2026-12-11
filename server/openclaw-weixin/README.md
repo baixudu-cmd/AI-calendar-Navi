@@ -54,3 +54,28 @@ node openclaw-weixin/receive.mjs "$RECEIVER_CONFIG"
 让配对的成员在自己的微信里发送 `加入 Navi <invitationToken>`。只私下提供该成员的邀请码，保留 `channelSecret` 和账号凭据在服务器上。成员随后用自己的账号授权日历。
 
 运行 `node --test openclaw-weixin/*.check.mjs` 可用合成数据验证收发和插件入口。该命令不会配对、激活或发送消息。
+## 微信图片和语音
+
+在直连私有配置的 `media` 中启用下列选项。专用接收器使用 `bridgeOptions.media`。凭据各走自己的私有文件，不写进 JSON，文件权限设为 `600`。
+
+```json
+{
+  "mediaDirectories": ["/var/lib/openclaw/media/inbound"],
+  "ffmpegFile": "/usr/bin/ffmpeg",
+  "vision": {
+    "url": "http://127.0.0.1:38001/v1/chat/completions",
+    "tokenFile": "/etc/navi/private/vision.token",
+    "model": "navi-fast"
+  },
+  "speech": {
+    "url": "https://api.openai.com/v1/audio/transcriptions",
+    "tokenFile": "/etc/navi/private/speech.token",
+    "model": "gpt-transcribe"
+  },
+  "silkModule": "/srv/openclaw/extensions/openclaw-weixin/dist/src/media/silk-transcode.js"
+}
+```
+
+按实际模型网关地址填写 `vision.url`。语音转写可以用自有的 OpenAI 兼容服务。微信已经提供语音转写时直接沿用。标准 PCM WAV 无需本地转换，只有附件是 SILK 时才加载可选的 SDK 解码器。专用接收器从微信 CDN 下载媒体时可以用空的 `mediaDirectories`，主通道填微信插件的实际附件目录。
+
+已经缩到 1440 像素以内、体积小于 600 KiB 且无需清理附加元数据的 JPEG 可直接发送给识图服务。其他图片需要安装 FFmpeg，服务会限制图片大小并缩放后送识别。仅在需要旧 OCR 作为后备时配置 `localOcrFallback: true` 和旧的 `envFile`。图片只生成本会话的一场日程草案，十分钟内回复“确认图片日程”才写入原日历。

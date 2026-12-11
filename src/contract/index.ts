@@ -19,6 +19,8 @@ import {normalizeRangeAction,type RangePlanningAction,type RangeConfirmAction} f
 import { hasValidEventParameterShape } from "./event-parameters.js";
 import { businessQuestionForMissing, isBusinessSettingsTopic, normalizeBusinessMissing } from "../business-scope/index.js";
 
+import { normalizeRecurrenceRule, type RecurrenceRuleDraft } from "./recurrence.js";
+
 export type EventDraft = {
   title: string;
   date: string;
@@ -33,10 +35,7 @@ export type EventDraft = {
   notes?: string;
 };
 
-export type RecurrenceWeekday = "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU";
-export type RecurrenceRuleDraft =
-  | { frequency: "daily"; interval?: number; count?: number }
-  | { frequency: "weekly"; interval?: number; byWeekday: RecurrenceWeekday[]; count?: number };
+export type { RecurrenceRuleDraft, RecurrenceWeekday } from "./recurrence.js";
 
 export type UpdateEventReference = EventReference | ContextEventReference;
 export type EventReference =
@@ -184,6 +183,7 @@ export type CalendarAction =
   | { type: "request_delete_event"; target: EventReference; confirmed?:boolean }
   | { type: "request_delete_events"; query: EventQuery }
   | { type: "snooze_reminder"; minutes: number; evidence: string }
+  | { type: "undo_calendar_write" }
   | { type: "confirm_delete"; confirmed: boolean; itemNumbers?: number[] }
   | { type: "confirm_create"; confirmed: boolean }
   | { type: "daily_briefing"; briefingType: "morning" | "evening"; date?: string }
@@ -332,6 +332,8 @@ function normalizeInternalCalendarAction(value: Record<string, unknown>): Contra
       return normalizeInternalDeleteRequest(value);
     case "request_delete_events":
       return normalizeInternalDeleteEventsRequest(value);
+    case "undo_calendar_write":
+      return { ok: true, action: { type: "undo_calendar_write" } };
     case "snooze_reminder":
       return Object.keys(value).every(key => ['type','minutes','evidence'].includes(key)) &&
         typeof value.minutes === 'number' && Number.isSafeInteger(value.minutes) && typeof value.evidence === 'string'
@@ -414,7 +416,7 @@ function normalizeInternalCreateRecurringEvent(value: Record<string, unknown>): 
   if (!normalized.ok) return normalized;
   if (normalized.action.type !== "create_event") return clarify(["title", "date", "startTime"]);
 
-  const recurrence = isRecord(value.event.recurrence) ? normalizeRecurrenceRule(value.event.recurrence) : null;
+  const recurrence = normalizeRecurrenceRule(value.event.recurrence, normalized.action.event.date);
   if (!recurrence) return clarify(["recurrence"]);
 
   return {
@@ -424,34 +426,6 @@ function normalizeInternalCreateRecurringEvent(value: Record<string, unknown>): 
       event: { ...normalized.action.event, recurrence },
     },
   };
-}
-
-function normalizeRecurrenceRule(value: Record<string, unknown>): RecurrenceRuleDraft | null {
-  if ("rrule" in value) return null;
-  if (value.interval !== undefined && (!Number.isInteger(value.interval) || Number(value.interval) <= 0)) return null;
-  if (value.count !== undefined && (!Number.isInteger(value.count) || Number(value.count) <= 0)) return null;
-
-  const common = {
-    ...(Number.isInteger(value.interval) ? { interval: Number(value.interval) } : {}),
-    ...(Number.isInteger(value.count) ? { count: Number(value.count) } : {}),
-  };
-
-  if (value.frequency === "daily") {
-    if (value.byWeekday !== undefined) return null;
-    return { frequency: "daily", ...common };
-  }
-
-  if (value.frequency === "weekly") {
-    if (!Array.isArray(value.byWeekday) || value.byWeekday.length === 0) return null;
-    if (!value.byWeekday.every(isRecurrenceWeekday)) return null;
-    return { frequency: "weekly", ...common, byWeekday: [...new Set(value.byWeekday)] };
-  }
-
-  return null;
-}
-
-function isRecurrenceWeekday(value: unknown): value is RecurrenceWeekday {
-  return value === "MO" || value === "TU" || value === "WE" || value === "TH" || value === "FR" || value === "SA" || value === "SU";
 }
 
 // 保留创建合同校验，追问草稿不进入任何日历写入动作。
@@ -641,7 +615,7 @@ function normalizeInternalRememberTodo(value: Record<string, unknown>): Contract
   if (value.date !== undefined && (!isNonEmptyString(value.date) || !isValidDate(value.date))) return clarify(["date"]);
   if (value.preferredWindow !== undefined && !isSchedulePreferredWindow(value.preferredWindow)) return clarify(["preferredWindow"]);
   if (value.startTime !== undefined && (!isNonEmptyString(value.startTime) || !isValidTime(value.startTime))) return clarify(["startTime"]);
-  const recurrence = isRecord(value.recurrence) ? normalizeRecurrenceRule(value.recurrence) : null;
+  const recurrence = normalizeRecurrenceRule(value.recurrence, typeof value.date === "string" ? value.date : undefined);
   if (value.recurrence !== undefined && !recurrence) return clarify(["recurrence"]);
   return {
     ok: true,

@@ -52,6 +52,7 @@ import { createHostedCalendarService } from '../hosted-calendar/service.mjs';
 import { createNotificationSettings } from '../product/notification-settings.mjs';
 import { createDirectReminderService } from '../sync/direct-reminders.mjs';
 import { createHeartbeatWriter } from '../operations/health.mjs';
+import { createNightlyMemoryDream } from './memory-dream.mjs';
 
 // 外部日志只收到短错误分类，底层异常、聊天正文和凭据不经过日志回调。
 function errorReporter(callback = () => {}) {
@@ -163,7 +164,8 @@ export async function createRuntime(configuration, ports = {}) {
       };
       core = createNaviCore({ modules, repository, calendarDirectory: calendars, completionFor: scopedCompletion, deferExecution: roles.deferExecution, wechatDebounceMs: config.queue?.wechatDebounceMs ?? DEFAULT_WECHAT_DEBOUNCE_MS, onTiming: ports.onTiming, onTimingError: onError, clock: () => new Date(now()).toISOString(), profileSource: ports.profileSource, vocabularySource: ports.vocabularySource, authorize: async (scope, authorization) => { await authorize(scope, { authorization }); await onboarding?.assertActive(scope, { authorization }); return true; } });
     }
-    if (roles.notify && (config.reminders?.enabled || config.briefings?.enabled) || roles.sync && config.sync?.enabled) modules ||= await loadLegacyCore(config.legacyDirectory);
+    const memoryDreamEnabled = roles.notify && config.memoryDream?.enabled !== false;
+    if (roles.notify && (config.reminders?.enabled || config.briefings?.enabled) || memoryDreamEnabled || roles.sync && config.sync?.enabled) modules ||= await loadLegacyCore(config.legacyDirectory);
     const mirrorReminders = sync && modules?.reminders?.buildWechatReminderJobs ? createMirrorReminderReconciler({ repository, calendarDirectory: guardedCalendars, modules, clock: now }) : undefined;
     const directReminders = roles.notify && modules?.reminders?.buildWechatReminderJobs ? createDirectReminderService({ repository, calendarDirectory: guardedCalendars, modules, clock: now }) : undefined;
     // 原日历和镜像来源分别核对，任一来源尚未确定时不发送旧内容。
@@ -195,6 +197,14 @@ export async function createRuntime(configuration, ports = {}) {
     const chatWorker = roles.chat ? createQueueWorker({ ...workerOptions, onSweep:heartbeat('chat-worker'),
       core: { resumeQueued: async (scope, onWaitUntil) => await isActive(scope) ? observe(scope, 'queue', () => core.resumeQueued(scope, onWaitUntil)) : [] } }) : undefined;
     const notificationWorker = roles.notify && afterScope ? createQueueWorker({ ...workerOptions, onSweep:heartbeat('notification-worker'), afterScope }) : undefined;
+    const memoryDream = memoryDreamEnabled ? createNightlyMemoryDream({ repository, modules, calendarDirectory: directory, isActive, clock: now, localHour: config.memoryDream?.localHour }) : undefined;
+    // 单次只整理一个人的快照，夜间读取和整理不占用聊天或提醒的工作队列。
+    const memoryDreamWorker = memoryDream ? createQueueWorker({ ...workerOptions, concurrency: 1, intervalMs: 60000,
+      afterScope: async scope => {
+        try { await memoryDream.tick(scope); }
+        catch { throw Object.assign(Error('夜间记忆整理失败'), { code: 'MEMORY_DREAM_SCAN_FAILED' }); }
+      },
+    }) : undefined;
     const syncWorker = roles.sync && config.sync?.enabled && sync ? createQueueWorker({ ...workerOptions, onSweep:heartbeat('sync-worker'), intervalMs: config.sync.intervalMs || 60000, afterScope: async scope => { if (!await isActive(scope)) return; let failed=false;
       if (ports.runPersonalSync) try {
         await ports.runPersonalSync(scope,async target=>{
@@ -206,7 +216,7 @@ export async function createRuntime(configuration, ports = {}) {
         });
       } catch (error) {failed=true;onError(error);}
       for (const pair of await sync.list(scope)) if (pair.state === 'active') { try { await observe(scope, 'sync', () => tickSync(scope, pair.pairId)); } catch (error) { failed=true; onError(error); } } if(failed)throw Object.assign(Error('部分同步尚未完成'),{code:'SYNC_SCAN_FAILED'}); } }) : undefined;
-    const worker = workerGroup({ chat: chatWorker, notification: notificationWorker, sync: syncWorker });
+    const worker = workerGroup({ chat: chatWorker, notification: notificationWorker, sync: syncWorker, memoryDream: memoryDreamWorker });
     let startup, closing;
     // 监听成功后才启动恢复，避免服务启动失败却在后台执行业务。
     async function start() {
@@ -229,6 +239,6 @@ export async function createRuntime(configuration, ports = {}) {
         finally { await ownedPool?.end(); }
       })();
     }
-    return { repository, secretStore, identity, calendars, core, application, server, worker, chatWorker, notificationWorker, syncWorker, product, sync, portal, hosted, tickSync, roles, reminders, briefings, tickReminders, tickBriefings: scope => briefings ? briefings.tick(scope) : Promise.resolve({ active: false, sent: 0, uncertain: 0 }), start, close };
+    return { repository, secretStore, identity, calendars, core, application, server, worker, chatWorker, notificationWorker, syncWorker, memoryDreamWorker, product, sync, portal, hosted, tickSync, roles, reminders, briefings, tickReminders, tickBriefings: scope => briefings ? briefings.tick(scope) : Promise.resolve({ active: false, sent: 0, uncertain: 0 }), start, close };
   } catch (error) { await ownedPool?.end(); throw error; }
 }

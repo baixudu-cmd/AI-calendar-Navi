@@ -1,5 +1,6 @@
 // 工具 Schema 注册表：只暴露模型可见的工具名和参数形状，不包含执行结果。
 
+import { RECURRENCE_FREQUENCIES, RECURRENCE_WEEKDAYS } from "../contract/recurrence.js";
 import {eventTargetParameters} from '../contract/event-target.js';
 import {TODO_NOTES_MAX_LENGTH} from '../contract/todo-notes.js';
 import {clarifyDraftParameters} from "../contract/clarify-draft.js";
@@ -64,6 +65,20 @@ export type ToolSchema = {
 const UPDATE_PATCH = { type: "object", properties: { ...EVENT_PROPERTIES, appendNotes: { type: "string", minLength: 1, maxLength: TODO_NOTES_MAX_LENGTH, description: "只追加这些新文字，执行器读取原备注后合并，不能与 notes 同时填写。" } } };
 const UPDATE_ADJUSTMENT = { type: "object", additionalProperties: false, required: ["kind", "minutes"], properties: { kind: { type: "string", enum: ["shift", "extend"] }, minutes: { type: "integer", minimum: -1440, maximum: 1440 } } };
 
+// 创建和待办沿用同一个周期形状，日期与次数的互斥由业务校验再次核对。
+const RECURRENCE_PARAMETERS = {
+  type: "object",
+  additionalProperties: false,
+  required: ["frequency"],
+  properties: {
+    frequency: { type: "string", enum: RECURRENCE_FREQUENCIES, description: "月度重复使用首场的几号；年度重复沿用首场的月日。日期不存在则跳过。" },
+    interval: { type: "integer", minimum: 1 },
+    byWeekday: { type: "array", minItems: 1, maxItems: 7, items: { type: "string", enum: RECURRENCE_WEEKDAYS }, description: "仅 weekly 填写，必须包含首场所在的星期。" },
+    count: { type: "integer", minimum: 1, description: "实际发生次数，包含第一场；和 until 二选一。" },
+    until: { type: "string", format: "date", description: "用户明确的最后日期，YYYY-MM-DD，含当天；和 count 二选一。" },
+  },
+};
+
 export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
  'assistant.manage_memory':{"toolName":"assistant.manage_memory","description":"列出、提出新增或修改、预览撤回长期业务记忆；必须确认才保存。","parameters":{"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"type":"string","enum":["list","propose","revoke"]},"entryId":{"type":"string"},"memory":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","entityKind","alias","canonical"],"properties":{"kind":{"const":"alias"},"entityKind":{"type":"string","enum":["organization","person","project"]},"alias":{"type":"string","minLength":2,"maxLength":60},"canonical":{"type":"string","minLength":2,"maxLength":60}}},{"type":"object","additionalProperties":false,"required":["kind","scope","window","mode"],"properties":{"kind":{"const":"time_window"},"scope":{"type":"string","enum":["meetings","planning"]},"subject":{"type":"string","minLength":2,"maxLength":60,"description":"仅此业务名称适用；不创建别名。"},"window":{"type":"string","enum":["morning","afternoon","evening"]},"mode":{"type":"string","enum":["prefer","avoid"]}}},{"type":"object","additionalProperties":false,"required":["kind","scope"],"anyOf":[{"required":["earliestStart"]},{"required":["latestEnd"]}],"properties":{"kind":{"const":"time_boundary"},"scope":{"type":"string","enum":["meetings","planning"]},"subject":{"type":"string","minLength":2,"maxLength":60,"description":"仅此业务名称适用；不创建别名。"},"earliestStart":{"type":"string","pattern":"^(?:[01]\\d|2[0-3]):[0-5]\\d$","description":"今后挑时间时尽量不早于此时开始，具体本轮时间优先。"},"latestEnd":{"type":"string","pattern":"^(?:[01]\\d|2[0-3]):[0-5]\\d$","description":"今后挑时间时尽量不晚于此时结束，具体本轮时间优先。"}}}]}}}},
  'assistant.confirm_memory':{toolName:'assistant.confirm_memory',description:'用当前记忆预览的confirmationRef明确确认或取消，不接受其他对象的确认。',parameters:{type:'object',additionalProperties:false,required:['confirmationRef','confirmed'],properties:{confirmationRef:{type:'string'},confirmed:{type:'boolean'}}}},
@@ -77,22 +92,13 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
   },
   "calendar.create_recurring_event": {
     toolName: "calendar.create_recurring_event",
-    description: "创建一个明确日期和开始时间的重复日程；只接受结构化 recurrence，不接受 RRULE 字符串。",
+    description: "创建每天、每周、每月固定几号或每年固定月日的重复日程。其他周期先说明，不能替换成不同的日期；只接受结构化 recurrence。",
     parameters: {
       type: "object",
       required: [...EVENT_REQUIRED, "recurrence"],
       properties: {
         ...EVENT_PROPERTIES,
-        recurrence: {
-          type: "object",
-          required: ["frequency"],
-          properties: {
-            frequency: { type: "string", enum: ["daily", "weekly"] },
-            interval: { type: "number", minimum: 1 },
-            byWeekday: { type: "array", items: { type: "string", enum: ["MO", "TU", "WE", "TH", "FR", "SA", "SU"] } },
-            count: { type: "number", minimum: 1 },
-          },
-        },
+        recurrence: RECURRENCE_PARAMETERS,
       },
     },
   },
@@ -337,16 +343,7 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
         date: { type: "string", format: "date" },
         preferredWindow: { type: "string", enum: ["morning", "afternoon", "evening", "later"] },
         startTime: { type: "string", format: "time" },
-        recurrence: {
-          type: "object",
-          required: ["frequency"],
-          properties: {
-            frequency: { type: "string", enum: ["daily", "weekly"] },
-            interval: { type: "number", minimum: 1 },
-            byWeekday: { type: "array", items: { type: "string", enum: ["MO", "TU", "WE", "TH", "FR", "SA", "SU"] } },
-            count: { type: "number", minimum: 1 },
-          },
-        },
+        recurrence: RECURRENCE_PARAMETERS,
         reminderAtStart: { type: "boolean" },
       },
     },

@@ -5,6 +5,7 @@ import {CALENDAR_CAPABILITIES} from "../config/calendar-capabilities.js";
 import type { CalendarExecutionResult } from "../calendar/action-executor.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
 import type { CalendarAction } from "../contract/index.js";
+import { confirmsRecurrenceRule, recurrenceCadence } from "../contract/recurrence.js";
 import { businessQuestionForMissing, SCOPE_DECLINE_REPLY, type BusinessQuestionContext } from "../business-scope/index.js";
 import { formatCalendarDateLabel, formatCalendarEventDetail, formatCalendarEventLine, formatCalendarQueryLabel, type CalendarEventForReply, type CalendarEventFormatOptions } from "./event-format.js";
 
@@ -42,7 +43,13 @@ export function buildActionReply(action: CalendarAction, result?: CalendarExecut
 
   if (action.type === "create_event") return formatVerifiedCalendarReceipt("create", result.data, options);
   if (action.type === "create_recurring_event" && options.presentation === 'wechat') {
-    return formatVerifiedCalendarReceipt('create', result.data, options) + ' 这是重复日程。';
+    const receipt = formatVerifiedCalendarReceipt('create', result.data, options);
+    const rule = action.event.recurrence;
+    if (!confirmsRecurrenceRule(result.data.recurrence, rule, options.timezone, action.event.date)) {
+      return receipt + ' 日历还没确认重复设置。';
+    }
+    const end = rule.count ? `，共${rule.count}次` : rule.until ? `，截至${rule.until}` : '';
+    return receipt + ` ${recurrenceCadence(rule)}重复${end}。`;
   }
   if (action.type === "create_recurring_event") return `已新增重复日程：\n${formatCalendarEventDetail(result.data)}\n已核对首次日期起${CALENDAR_CAPABILITIES.recurringConflictDays}天内的冲突；重复提醒按未来${CALENDAR_CAPABILITIES.recurringReminderDays}天滚动续接，不补发已经过期的提醒。`;
   if (action.type === "update_event") return formatVerifiedCalendarReceipt("update", result.data, options);

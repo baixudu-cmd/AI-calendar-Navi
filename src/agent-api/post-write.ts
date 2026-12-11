@@ -3,7 +3,7 @@ import type { CalendarAction } from "../contract/index.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
 import type { SeedLiteStore } from "../seed-lite/index.js";
 import { parseEventStart } from "./event-query.js";
-import { mapRecurrenceRule } from "../calendar/feishu/mapper.js";
+import { confirmsRecurrenceRule } from "../contract/recurrence.js";
 import type { WechatReminderJob } from "../wechat-reminder/index.js";
 import type { ShortTermStateStore } from "../state/index.js";
 import { buildWechatReminderJobs, DEFAULT_WECHAT_REMINDER_LEAD_MINUTES, normalizeLeadMinutes, type WechatReminderStore } from "../wechat-reminder/index.js";
@@ -80,7 +80,7 @@ export async function synchronizeReminders(input: Omit<WriteContext, 'state'|'se
         if (!store.upsertRecurringSeries)
             throw new Error("当前提醒存储不支持重复模板");
         const requested = input.action.event;
-        if (!input.data.recurrence || canonicalRule(input.data.recurrence) !== canonicalRule(mapRecurrenceRule(requested.recurrence)))
+        if (!confirmsRecurrenceRule(input.data.recurrence, requested.recurrence, input.timezone, requested.date))
             throw new Error("日历未确认相同的重复规则");
         const start = parseEventStart(input.data.start), end = parseEventStart(input.data.end || "");
         if (!start.date || !start.startTime)
@@ -169,9 +169,6 @@ async function saveNewReminders(store: WechatReminderStore, writes: ReturnType<t
     else
         await store.addMany(writes.flatMap(write => write.jobs));
 }
-// 规范化飞书返回的规则字段顺序，不能把未确认或不同的重复规则登记为本地提醒。
-function canonicalRule(rule: string): string { const fields = rule.replace(/^RRULE:/i, "").toUpperCase().split(";").filter(Boolean); if (!fields.some(f => f.startsWith("INTERVAL=")))
-    fields.push("INTERVAL=1"); return fields.map(f => f.startsWith("BYDAY=") ? "BYDAY=" + f.slice(6).split(",").sort().join(",") : f).sort().join(";"); }
 // 供应商实例编号携带原始时刻，窗口外实例也必须记录排除，防止旧时刻日后被重新生成。
 function belongsToSeriesInstance(seriesId: string, eventId: string): boolean { const prefix = (seriesId.endsWith('_0') ? seriesId.slice(0, -2) : seriesId) + '_'; if (!eventId.startsWith(prefix))
     return false; const suffix = eventId.slice(prefix.length); return /^-?\d+$/.test(suffix) && Number.isSafeInteger(Number(suffix)) && Number(suffix) !== 0; }

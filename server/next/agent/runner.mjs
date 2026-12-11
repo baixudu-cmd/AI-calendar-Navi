@@ -271,6 +271,10 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       const controller = AbortSignal.timeout(limits.timeoutMs || 120000), turnSignal = signal ? AbortSignal.any([signal, controller]) : controller;
       const maxCalls = limits.maxModelCalls || 6;
       const context = modules.prompt.buildModelDecisionContext(request);
+      const undo = request.state.last_calendar_write;
+      // 恢复字段只留在会话存储，模型只能选择撤回这一步。
+      delete context.state.last_calendar_write;
+      if (undo) context.lastCalendarWrite = { kind: undo.kind, title: undo.after.title, status: undo.status };
       if (request.state.last_event?.reminderContext) {
         context.lastReminderInstruction = 'last_event 是刚收到的微信提醒。承接这场日程的相对改期用 last_event；取消会议先预览确认。只要求过一会儿再提醒时，使用 snooze 工具并抄录原文间隔，保留会议时间。若用户另指一场，按原话找该场。';
       }
@@ -472,6 +476,18 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
           selected=action;selectedTool='calendar.compare_duration';return {ok:true,selected:true};
         }});
       const specialTools = [
+        ...(undo && !compound.length && !openGroup && inputOrigin?.type !== 'image_text' && focus.mode === 'all'
+          ? [tool({ name: 'select_calendar_undo_write',
+            description: '用户明确要求撤回刚刚完成的日历写入时选择此工具，如撤回上一步、把刚才改过的日程改回去。仅指 lastCalendarWrite。取消未确认的方案继续用原确认工具。撤回新建仍要确认删除。',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+            execute: async args => {
+              if (selected) return { selected: true };
+              if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length)
+                return reject('calendar.undo_write', 'INVALID_UNDO_ARGS', '撤回只用上一步真实回执，不填写目标或恢复参数。');
+              selected = { type: 'undo_calendar_write' }; selectedTool = 'calendar.undo_write';
+              return { selected: true };
+            },
+          })] : []),
         ...(!compound.length && !openGroup && !copyRequest && !reuseRequest && !hasStandaloneShift(request.text) && request.state.last_event?.reminderContext &&
             inputOrigin?.type === 'text' ? [tool({
           name:'select_calendar_snooze_reminder',

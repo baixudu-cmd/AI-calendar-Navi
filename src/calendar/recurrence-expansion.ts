@@ -1,11 +1,11 @@
-// 把结构化每日/每周重复草稿展开为与日期窗口重叠的单次实例，供冲突检查和提醒接线复用。
-import type { EventDraft, RecurrenceRuleDraft, RecurrenceWeekday } from "../contract/index.js";
+// 把结构化重复草稿展开为与日期窗口重叠的单次实例，供冲突检查和提醒接线复用。
+import type { EventDraft } from "../contract/index.js";
+import { normalizeRecurrenceRule, RECURRENCE_WEEKDAYS, type RecurrenceRuleDraft } from "../contract/recurrence.js";
 import { DEFAULT_EVENT_DURATION_MINUTES } from "./time-interval.js";
 
 const DAY_MILLISECONDS = 86_400_000;
 const DAY_SECONDS = 86_400;
 const DEFAULT_MAX_OCCURRENCES = 1000;
-const WEEKDAYS: RecurrenceWeekday[] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
 
 type Window = { startDate: string; endDate: string };
 type Options = { maxOccurrences?: number };
@@ -14,8 +14,10 @@ type Prepared = { anchor: number; startSecond: number; duration: number; lower: 
 // 窗口首尾日期均包含；跨日实例即使在窗口之前开始，只要仍占用窗口就返回。
 export function expandRecurringDraft(event: EventDraft & { recurrence: RecurrenceRuleDraft }, window: Window, options: Options = {}): EventDraft[] {
   if (!event || typeof event !== "object" || typeof event.title !== "string" || !event.title.trim()) throw new Error("重复日程需要明确的标题和草稿。");
-  const rule = validateRule(event.recurrence);
+  const rule = normalizeRecurrenceRule(event.recurrence, event.date);
+  if (!rule) throw new Error("重复规则无效，请核对频率、间隔和结束条件。");
   const prepared = prepare(event, window, options);
+  if (rule.until) prepared.upper = Math.min(prepared.upper, dayNumber(rule.until, "重复截止日期"));
   const result: EventDraft[] = [];
   const interval = rule.interval ?? 1;
   const count = rule.count ?? Number.MAX_SAFE_INTEGER;
@@ -27,8 +29,13 @@ export function expandRecurringDraft(event: EventDraft & { recurrence: Recurrenc
     return result;
   }
 
+  if (rule.frequency !== "weekly") {
+    appendMonthOrYearInstances(result, event, prepared, rule.frequency, interval, rule.count);
+    return result;
+  }
+
   const anchorWeekday = (new Date(prepared.anchor * DAY_MILLISECONDS).getUTCDay() + 6) % 7;
-  const weekdays = [...new Set(rule.byWeekday.map(day => WEEKDAYS.indexOf(day)))].sort((a, b) => a - b);
+  const weekdays = rule.byWeekday.map(day => RECURRENCE_WEEKDAYS.indexOf(day)).sort((a, b) => a - b);
   // RFC 5545 对起始日不匹配规则的序列没有定义；本地不能擅自生成另一套系列。
   if (!weekdays.includes(anchorWeekday)) throw new Error("重复日程起始日期不符合指定星期，请先核对起始日与每周规则。");
   const weekStart = prepared.anchor - anchorWeekday;
@@ -48,16 +55,33 @@ export function expandRecurringDraft(event: EventDraft & { recurrence: Recurrenc
   return result;
 }
 
-// 只接受已支持的结构化字段，不静默忽略自由规则或未知的重复参数。
-function validateRule(value: RecurrenceRuleDraft): RecurrenceRuleDraft {
-  if (!value || typeof value !== "object" || Array.isArray(value) || !["daily", "weekly"].includes(value.frequency)) throw new Error("只支持结构化 daily 或 weekly 重复规则。");
-  const allowed = value.frequency === "daily" ? ["frequency", "interval", "count"] : ["frequency", "interval", "count", "byWeekday"];
-  if (Object.keys(value).some(key => !allowed.includes(key))) throw new Error("重复规则包含未支持字段，不能静默忽略或解析自由 RRULE。");
-  for (const field of ["interval", "count"] as const) {
-    if (value[field] !== undefined && (!Number.isSafeInteger(value[field]) || Number(value[field]) <= 0)) throw new Error(`重复规则 ${field} 必须是正整数。`);
+// 月度和年度按原始月日检查，略过无效日期，且无效日期不占次数。
+function appendMonthOrYearInstances(
+  result: EventDraft[], event: EventDraft, prepared: Prepared, frequency: "monthly" | "yearly", interval: number, count?: number,
+): void {
+  if (prepared.upper < prepared.lower) return;
+  const base = new Date(prepared.anchor * DAY_MILLISECONDS);
+  const anchoredDay = base.getUTCDate();
+  const offsetAt = (day: number) => {
+    const target = new Date(day * DAY_MILLISECONDS);
+    const years = target.getUTCFullYear() - base.getUTCFullYear();
+    return frequency === "yearly" ? years : years * 12 + target.getUTCMonth() - base.getUTCMonth();
+  };
+  const first = count === undefined ? Math.floor(offsetAt(prepared.lower) / interval) : 0;
+  const last = Math.floor(offsetAt(prepared.upper) / interval);
+  const candidate = new Date(0);
+  let occurrences = 0;
+  for (let index = first; index <= last; index++) {
+    const offset = index * interval;
+    const months = base.getUTCMonth() + (frequency === "monthly" ? offset : 0);
+    const year = base.getUTCFullYear() + (frequency === "yearly" ? offset : Math.floor(months / 12));
+    const month = months % 12;
+    candidate.setUTCFullYear(year, month, anchoredDay);
+    if (candidate.getUTCMonth() !== month) continue;
+    occurrences++;
+    appendInstance(result, event, candidate.getTime() / DAY_MILLISECONDS, prepared);
+    if (occurrences === count) break;
   }
-  if (value.frequency === "weekly" && (!Array.isArray(value.byWeekday) || value.byWeekday.length === 0 || !value.byWeekday.every(day => WEEKDAYS.includes(day)))) throw new Error("每周重复需要有效且非空的星期列表。");
-  return value;
 }
 
 // 校验本地日历日期和时长，并计算可能重叠窗口的最早实例开始日。

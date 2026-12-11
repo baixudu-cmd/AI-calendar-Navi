@@ -92,7 +92,7 @@ describe("输入和计算边界", () => {
     expect(() => dates(event("2026-10-30", { frequency: "daily" }, { endDate: "2026-10-31", endTime: undefined }), "2026-10-30", "2026-11-01")).toThrow();
   });
   it("非法星期、空BYDAY和自由RRULE都拒绝", () => {
-    for (const recurrence of [{ frequency: "weekly", byWeekday: [] }, { frequency: "weekly", byWeekday: ["XX"] }, { frequency: "daily", rrule: "FREQ=DAILY" }, { frequency: "monthly" }]) {
+    for (const recurrence of [{ frequency: "weekly", byWeekday: [] }, { frequency: "weekly", byWeekday: ["XX"] }, { frequency: "daily", rrule: "FREQ=DAILY" }, { frequency: "hourly" }]) {
       expect(() => dates(event("2026-10-30", recurrence as RecurrenceRuleDraft), "2026-10-30", "2026-11-01")).toThrow();
     }
   });

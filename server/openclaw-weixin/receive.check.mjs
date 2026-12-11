@@ -1,7 +1,9 @@
 // 只使用合成微信消息验证分流和回执，不访问微信和真实日历。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createCipheriv } from 'node:crypto';
 import { createReceiver, parseWechatUpdates, selectInbound } from './receive.mjs';
+import { downloadWechatMedia } from './receive-media.mjs';
 import { resolvePairing } from './pair.mjs';
 
 const pairing = { accountId: 'friend123-im-bot', senderId: 'friend123@im.wechat' };
@@ -127,4 +129,29 @@ test('独立通道在第一条等待回复时继续拉取，持久保留未完�
   await tick();
   assert.deepEqual(fixture.stored().pending, []);
   assert.equal(jobs.length, 3);
+});
+
+test('朋友的空转写语音保留原媒体入口，别的账号和非官方 URL 都不能下载', async () => {
+  const rawKey = Buffer.alloc(16, 6), key = Buffer.from(rawKey.toString('hex')).toString('base64');
+  const raw = Buffer.from('synthetic-audio');
+  const cipher = createCipheriv('aes-128-ecb', rawKey, null), encrypted = Buffer.concat([cipher.update(raw), cipher.final()]);
+  const url = 'https://novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param=fixture';
+  const voice = textMessage({ message_id: 21, item_list: [{ type: 3, voice_item: { text: '', playtime: 500, media: { full_url: url, aes_key: key } } }] });
+  const invalid = textMessage({ message_id: 22, item_list: [{ type: 3, voice_item: { media: { full_url: 'https://example.invalid/c2c/download', aes_key: key } } }] });
+  const f = syntheticPorts([voice, invalid, { ...voice, from_user_id: owner.senderId }]);
+  const calls = [], forwarded = [];
+  const receiver = createReceiver({ ...f.ports, async bridge(input) {
+    forwarded.push([input.messageId, input.mediaType, input.durationMs, input.text, Boolean(input.loadMedia)]);
+    if (input.loadMedia) assert.deepEqual(await input.loadMedia({ maxBytes: 64 }), raw);
+    await input.send('已收到');
+  }, loadMedia: (source, options) => downloadWechatMedia(source, { ...options, fetchImpl: async (target, request) => {
+    assert.equal(request.redirect, 'error'); calls.push(target.href); return new Response(encrypted);
+  } }) });
+  await receiver();
+  assert.deepEqual(calls, [url]);
+  assert.deepEqual(forwarded, [
+    ['id:21', 'audio/wechat', 500, '[语音]', true], ['id:22', 'audio/wechat', undefined, '[语音]', false],
+  ]);
+  assert.equal(f.stored().pending.length, 0);
+  await assert.rejects(downloadWechatMedia({ url, key }, { maxBytes: 2, fetchImpl: async () => new Response(encrypted) }), /TOO_LARGE/);
 });

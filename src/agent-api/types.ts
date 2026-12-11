@@ -23,6 +23,8 @@ export type CalendarAgentRequest = {
   saveInteractionState?: () => Promise<void>;
   snoozeReminder?: (minutes: number, evidence: string) => Promise<{ ok: boolean; reply: string }>;
   media?: CalendarAgentMedia;
+  imagePreviewOnly?: boolean;
+  selectImageDraftCalendar?: () => boolean;
   state: ShortTermStateStore;
   decisionClient: DecisionClient;
   calendar: CalendarAdapter;

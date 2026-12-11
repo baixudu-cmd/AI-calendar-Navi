@@ -2,7 +2,7 @@
 import { naturalDateLabel } from '../reply/event-format.js';
 import { formatReplyDuration } from '../dialogue/reply-tone.js';
 import type {SeedLiteItem} from '../seed-lite/index.js';
-import type {RecurrenceRuleDraft} from '../contract/index.js';
+import { recurrenceCadence } from '../contract/recurrence.js';
 
 export type SeedCaptureReplyItem=Pick<SeedLiteItem,'title'|'targetDate'|'startTime'|'recurrence'|'reminderAt'|'reminderAtStart'|'durationMinutes'|'durationEstimated'|'priority'|'deadline'|'preferredWindow'|'splitAllowed'|'minBlockMinutes'|'status'>;
 
@@ -38,13 +38,7 @@ function dateLabel(value:string):string{
 function reminderLabel(item:SeedCaptureReplyItem):string{
   if(item.reminderAt)return item.reminderAt;
   if(!item.startTime||item.reminderAtStart!==true||!item.recurrence)return '';
-  return `${recurrenceLabel(item.recurrence)} ${item.startTime}${item.recurrence.count?`，共${item.recurrence.count}次`:''}`;
-}
-
-// 间隔大于1时必须保留，不能把隔日或隔周规则简化成每天或每周。
-function recurrenceLabel(rule:RecurrenceRuleDraft):string{
-  const interval=rule.interval||1;
-  if(rule.frequency==='daily')return interval===1?'每天':`每${interval}天`;
-  const labels={MO:'一',TU:'二',WE:'三',TH:'四',FR:'五',SA:'六',SU:'日'};
-  return `${interval===1?'每':`每${interval}周的`}${rule.byWeekday.map(day=>'周'+labels[day]).join('、')}`;
+  const { count, until } = item.recurrence;
+  const limit = count ? `，共${count}次` : until ? `，截至${until}` : '';
+  return `${recurrenceCadence(item.recurrence)} ${item.startTime}${limit}`;
 }

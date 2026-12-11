@@ -26,6 +26,10 @@ export function recoveryTarget(state, bindings) {
 
 // 本轮明确恢复组合时只使用原父回执来源；其他动作保留旧的续接、确认与默认顺序。
 export function targetForAction({ action, metadata, bindings, defaultTarget, state }) {
+  if (action?.type === 'undo_calendar_write') {
+    if (!bindings.last_calendar_write) throw Object.assign(Error('刚才那次变更缺少原日历记录。请先查一下日程。'), { code: 'UNDO_CALENDAR_REQUIRED' });
+    return bindings.last_calendar_write;
+  }
   if (action?.type === 'update_and_create_events' && action.recoveryId !== undefined) {
     const receipt = state?.turn_receipts?.find(item => item.id === action.recoveryId);
     const target = bindings['receipt:' + action.recoveryId];
@@ -39,6 +43,9 @@ export function targetForAction({ action, metadata, bindings, defaultTarget, sta
 
 // 保存时清理已结束绑定；已有组合缺出处时不以本轮目标补造来源。
 export function updateBindings(bindings, previous, current, target) {
+  if (!current.last_calendar_write) delete bindings.last_calendar_write;
+  else if (!previous.last_calendar_write || !equal(previous.last_calendar_write.after, current.last_calendar_write.after))
+    bindings.last_calendar_write = target;
   for (const name of Object.keys(bindings).filter(name => name.startsWith('pending_'))) if (!current[name]) delete bindings[name];
   for (const name of Object.keys(current).filter(name => name.startsWith('pending_') && current[name])) if (!bindings[name] || !equal(previous[name], current[name])) bindings[name] = target;
   const continuations = new Set((current.conversation_context?.pending || []).map(item => 'continuation:' + item.id));

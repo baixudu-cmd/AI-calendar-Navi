@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { accountFiles, isolatedDirectories, normalizeBot, readConfig, readPrivate, wechatOrigin, wechatSender, writePrivate } from './state.mjs';
+import { downloadWechatMedia, validWechatMediaSource, wechatMediaSource } from './receive-media.mjs';
 
 const maxBatch = 128, maxCursor = 262_144;
 
@@ -34,10 +35,17 @@ function inspectInbound(message, pairing) {
   if (!id) return { reason: typeof message.message_id === 'number' && !Number.isSafeInteger(message.message_id) ? 'unsafeNumericId' : 'messageId' };
   if (!Array.isArray(message.item_list)) return { reason: 'itemList' };
   const item = message.item_list.find(value => value?.type === 1 && typeof value?.text_item?.text === 'string');
-  const transcription = message.item_list.find(value => value?.type === 3 && typeof value?.voice_item?.text === 'string');
-  const text = (item?.text_item.text ?? transcription?.voice_item.text ?? '').trim();
-  const inputMode = !item && transcription ? { inputMode: 'voice_text' } : {};
-  return text ? { row: { id, contextToken: message.context_token, text: [...text].slice(0, 2001).join(''), ...inputMode } } : { reason: 'text' };
+  const voice = message.item_list.find(value => value?.type === 3 && value?.voice_item);
+  const image = message.item_list.find(value => value?.type === 2 && value?.image_item);
+  const transcript = typeof voice?.voice_item.text === 'string' ? voice.voice_item.text.trim() : '';
+  const caption = item?.text_item.text.trim() || '';
+  const row = { id, contextToken: message.context_token, text: [...(transcript || caption)].slice(0, 2001).join('') };
+  if (voice && transcript) return { row: { ...row, inputMode: 'voice_text' } };
+  if (!voice && !image) return row.text ? { row } : { reason: 'text' };
+  const mediaSource = wechatMediaSource(voice || image, Boolean(voice));
+  const duration = voice?.voice_item.playtime;
+  return { row: { ...row, text: voice ? '[语音]' : row.text || '[图片]', mediaType: voice ? 'audio/wechat' : 'image/wechat',
+    ...(mediaSource ? { mediaSource } : {}), ...(Number.isInteger(duration) && duration > 0 ? { durationMs: duration } : {}) } };
 }
 
 // 暴露正常的消息筛选结果，不把拒绝记录送入业务模块。
@@ -66,7 +74,7 @@ function incomingBatch(response, pairing, previous, observe) {
 }
 
 // 游标和暂未处理的消息是同一份原子记录，保存失败不会先执行日历操作。
-export function createReceiver({ pairing, getUpdates, sendReply, bridge, readState, writeState, writeContext, observe = () => {} }) {
+export function createReceiver({ pairing, getUpdates, sendReply, bridge, readState, writeState, writeContext, loadMedia = downloadWechatMedia, observe = () => {} }) {
   const accountId = normalizeBot(pairing?.accountId); const senderId = wechatSender(pairing?.senderId);
   const start = { version: 1, accountId, senderId, cursor: '', pending: [] };
   const inFlight = new Map();
@@ -80,6 +88,9 @@ export function createReceiver({ pairing, getUpdates, sendReply, bridge, readSta
       !value.pending.every(row => row && /^(?:id|client):[a-zA-Z0-9_.:-]{1,160}$/.test(row.id) &&
         typeof row.contextToken === 'string' && /^[\x21-\x7e]{1,8192}$/.test(row.contextToken) &&
         (row.inputMode === undefined || row.inputMode === 'voice_text') &&
+        (row.mediaType === undefined || ['audio/wechat', 'image/wechat'].includes(row.mediaType)) &&
+        (row.mediaSource === undefined || row.mediaType !== undefined && validWechatMediaSource(row.mediaSource)) &&
+        (row.durationMs === undefined || row.mediaType === 'audio/wechat' && Number.isInteger(row.durationMs) && row.durationMs > 0) &&
         typeof row.text === 'string' && row.text.length > 0 && [...row.text].length <= 2001)) throw Error('STATE_ROUTE_MISMATCH');
     return value;
   }
@@ -88,7 +99,9 @@ export function createReceiver({ pairing, getUpdates, sendReply, bridge, readSta
   async function bridgeInput(message) {
     await writeContext({ [senderId]: message.contextToken });
     const clientId = 'navi-' + createHash('sha256').update(JSON.stringify([accountId, senderId, message.id])).digest('hex').slice(0, 40);
-    return { accountId, senderId, messageId: message.id, text: message.text, ...(message.inputMode ? { inputMode: message.inputMode } : {}), send: async text => {
+    return { accountId, senderId, messageId: message.id, text: message.text, ...(message.inputMode ? { inputMode: message.inputMode } : {}),
+      ...(message.mediaType ? { mediaType: message.mediaType, durationMs: message.durationMs,
+        ...(message.mediaSource ? { loadMedia: options => loadMedia(message.mediaSource, options) } : {}) } : {}), send: async text => {
       if (typeof text !== 'string' || !text.trim() || text.length > 32_000) throw Error('INVALID_REPLY');
       await sendReply({ to: senderId, text, contextToken: message.contextToken, clientId });
     } };

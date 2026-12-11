@@ -16,7 +16,21 @@ export function observeConversationCalendar(calendar:CalendarAdapter,options:{no
   async updateEvent(input){const before=readFacts.get(input.eventId);readFacts.delete(input.eventId);const result=await calendar.updateEvent(input);writes.push({kind:'update',ok:result.ok,eventId:input.eventId,...(result.ok?{event:structuredClone(result.data),changedFields:confirmedUpdateFields(input.patch,before,result.data),...(before?{beforeEvent:structuredClone(before)}:{})}:{})});if(result.ok)remember([result.data]);return result;},
   async deleteEvent(input){const before=readFacts.get(input.eventId);readFacts.delete(input.eventId);const result=await calendar.deleteEvent(input);writes.push({kind:'delete',ok:result.ok,eventId:input.eventId,...(result.ok&&before?{beforeEvent:structuredClone(before)}:{})});if(result.ok)observed.delete(input.eventId);return result;}
  };
- return {calendar:adapter,facts:()=>[...observed.values()],queries:()=>structuredClone(queries.map(({writeCountAtRead,...query})=>({...query,...(writes.length>writeCountAtRead?{beforeWrite:true}:{})}))),writes:()=>structuredClone(writes),changes:()=>structuredClone(writes.flatMap<ConversationChange>(write=>{if(!write.ok)return [];if(write.kind==='create'&&write.event)return [{kind:'create' as const,after:write.event}];if(write.kind==='update'&&write.beforeEvent&&write.event&&write.beforeEvent.id===write.event.id)return [{kind:'update' as const,before:write.beforeEvent,after:write.event}];if(write.kind==='delete'&&write.beforeEvent)return [{kind:'delete' as const,before:write.beforeEvent}];return [];})) as ConversationChange[],partial:()=>partial};
+ return {
+  calendar: adapter,
+  facts: () => [...observed.values()],
+  verifiedFacts: () => [...readFacts.values()],
+  queries: () => structuredClone(queries.map(({writeCountAtRead,...query}) => ({...query,...(writes.length>writeCountAtRead?{beforeWrite:true}:{})}))),
+  writes: () => structuredClone(writes),
+  changes: () => structuredClone(writes.flatMap<ConversationChange>(write => {
+    if (!write.ok) return [];
+    if (write.kind === 'create' && write.event) return [{ kind:'create', after:write.event }];
+    if (write.kind === 'update' && write.beforeEvent && write.event && write.beforeEvent.id === write.event.id)
+      return [{ kind:'update', before:write.beforeEvent, after:write.event }];
+    return write.kind === 'delete' && write.beforeEvent ? [{ kind:'delete', before:write.beforeEvent }] : [];
+  })),
+  partial: () => partial,
+ };
 }
 
 // 修改回执只引用供应商实际返回且与本次字段一致的结果，不从未确认参数补造成功。

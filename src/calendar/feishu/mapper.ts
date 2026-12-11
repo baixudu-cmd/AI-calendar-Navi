@@ -1,8 +1,10 @@
 // 飞书字段映射集中在这里，避免业务层直接拼飞书字段。
 
 import type { EventDraft, RecurrenceRuleDraft } from "../../contract/index.js";
+import { encodeRecurrenceRule } from "../../contract/recurrence.js";
 import type { FeishuCreatePayload, FeishuUpdatePayload, ListEventsInput } from "./types.js";
 import { DEFAULT_EVENT_DURATION_MINUTES } from "../time-interval.js";
+import { instant } from "../zoned-time.js";
 
 const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const CHINA_TIMEZONE_OFFSET = "+08:00";
@@ -10,8 +12,8 @@ const DEFAULT_CREATE_REMINDER_MINUTES = 45;
 
 // 把本地日程草稿转成飞书创建事件 payload。
 export function mapCreateEventPayload(event: EventDraft, timezone = DEFAULT_TIMEZONE): FeishuCreatePayload {
-  const startTimestamp = toSecondTimestamp(event.date, event.startTime);
-  const endTimestamp = event.endTime ? toSecondTimestamp(event.endDate || event.date, event.endTime) : addOneHourTimestamp(startTimestamp);
+  const startTimestamp = toSecondTimestamp(event.date, event.startTime, timezone);
+  const endTimestamp = event.endTime ? toSecondTimestamp(event.endDate || event.date, event.endTime, timezone) : addOneHourTimestamp(startTimestamp);
 
   return {
     summary: event.title,
@@ -19,18 +21,14 @@ export function mapCreateEventPayload(event: EventDraft, timezone = DEFAULT_TIME
     end_time: { timestamp: endTimestamp, timezone },
     ...(event.location ? { location: { name: event.location } } : {}),
     ...(event.notes ? { description: event.notes } : {}),
-    ...(event.recurrence ? { recurrence: mapRecurrenceRule(event.recurrence) } : {}),
+    ...(event.recurrence ? { recurrence: mapRecurrenceRule(event.recurrence, timezone, event.date) } : {}),
     ...mapEventReminder(event, DEFAULT_CREATE_REMINDER_MINUTES),
   };
 }
 
 // 把内部重复规则转成飞书 recurrence RRULE；语义由模型决定，本地只做确定性格式映射。
-export function mapRecurrenceRule(rule: RecurrenceRuleDraft): string {
-  const interval = rule.interval ?? 1;
-  const parts = [`FREQ=${rule.frequency === "daily" ? "DAILY" : "WEEKLY"}`, `INTERVAL=${interval}`];
-  if (rule.frequency === "weekly") parts.push(`BYDAY=${rule.byWeekday.join(",")}`);
-  if (rule.count !== undefined) parts.push(`COUNT=${rule.count}`);
-  return parts.join(";");
+export function mapRecurrenceRule(rule: RecurrenceRuleDraft, timezone = DEFAULT_TIMEZONE, startDate?: string): string {
+  return encodeRecurrenceRule(rule, { timezone, startDate, explicitInterval: true });
 }
 
 // 把本地查询条件转成飞书查询参数。
@@ -75,9 +73,12 @@ function mapEventReminder(event: Partial<EventDraft>, defaultMinute?: number): {
 }
 
 // 把本地日期和时间转换为飞书需要的秒级 timestamp 字符串。
-function toSecondTimestamp(date: string, time: string): string {
+function toSecondTimestamp(date: string, time: string, timezone = DEFAULT_TIMEZONE): string {
   const normalizedTime = time.length === 5 ? `${time}:00` : time;
-  return String(Math.floor(new Date(`${date}T${normalizedTime}${CHINA_TIMEZONE_OFFSET}`).getTime() / 1000));
+  const timestamp = timezone === DEFAULT_TIMEZONE
+    ? Date.parse(`${date}T${normalizedTime}${CHINA_TIMEZONE_OFFSET}`)
+    : instant(`${date} ${normalizedTime}`, timezone);
+  return String(Math.floor(timestamp / 1000));
 }
 
 // 简单处理 HH:mm 的默认结束时间；无效格式保持原值，避免误改用户输入。

@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { lock } from "proper-lockfile";
-import type { RecurrenceRuleDraft, RecurrenceWeekday } from "../contract/index.js";
+import { normalizeRecurrenceRule, recurrenceCadence, type RecurrenceRuleDraft } from "../contract/recurrence.js";
 import { normalizeTodoNotes } from "../contract/todo-notes.js";
 
 export type SeedPlanningFields = {
@@ -257,7 +257,7 @@ export function isSeedLiteReminder(item: SeedLiteItem): boolean {
 
 export function formatSeedLiteReminderTime(item: Pick<SeedLiteItem, 'reminderAt' | 'reminderAtStart' | 'startTime' | 'recurrence'>): string {
   if (item.reminderAt) return item.reminderAt;
-  if (item.reminderAtStart === true && item.startTime && item.recurrence) return `${formatRecurrenceRule(item.recurrence)} ${item.startTime}`;
+  if (item.reminderAtStart === true && item.startTime && item.recurrence) return `${recurrenceCadence(item.recurrence)} ${item.startTime}`;
   return "";
 }
 
@@ -270,6 +270,7 @@ function normalizeSeedLiteItem(value: unknown): SeedLiteItem | null {
   if (!isRecord(value) || !isNonEmptyString(value.seedId) || !isNonEmptyString(value.title)) return null;
   const notes = normalizeTodoNotes(value);
   if (!notes) throw new Error("待办备注需要不超过2000字的文本，未更新事项。");
+  const recurrence = normalizeRecurrenceRule(value.recurrence, typeof value.targetDate === "string" ? value.targetDate : undefined);
   return {
     ...(notes.notes ? { notes: notes.notes } : {}),
     ...planning,
@@ -277,7 +278,7 @@ function normalizeSeedLiteItem(value: unknown): SeedLiteItem | null {
     title: value.title,
     ...(isNonEmptyString(value.targetDate) ? { targetDate: value.targetDate } : {}),
     ...(isTimeText(value.startTime) ? { startTime: value.startTime } : {}),
-    ...(isRecord(value.recurrence) && normalizeRecurrenceRule(value.recurrence) ? { recurrence: normalizeRecurrenceRule(value.recurrence)! } : {}),
+    ...(recurrence ? { recurrence } : {}),
     ...(isNonEmptyString(value.reminderAt) ? { reminderAt: value.reminderAt } : {}),
     ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
     ...(value.status === "shelved" ? { status: "shelved" as const } : {}),
@@ -362,47 +363,4 @@ function isTimeText(value: unknown): value is string {
   const minute = Number(minuteText);
   const second = secondText === undefined ? 0 : Number(secondText);
   return Number.isInteger(hour) && Number.isInteger(minute) && Number.isInteger(second) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59;
-}
-
-function normalizeRecurrenceRule(value: Record<string, unknown>): RecurrenceRuleDraft | null {
-  if ("rrule" in value) return null;
-  if (value.interval !== undefined && (!Number.isInteger(value.interval) || Number(value.interval) <= 0)) return null;
-  if (value.count !== undefined && (!Number.isInteger(value.count) || Number(value.count) <= 0)) return null;
-
-  const common = {
-    ...(Number.isInteger(value.interval) ? { interval: Number(value.interval) } : {}),
-    ...(Number.isInteger(value.count) ? { count: Number(value.count) } : {}),
-  };
-  if (value.frequency === "daily") {
-    if ("byWeekday" in value) return null;
-    return { frequency: "daily", ...common };
-  }
-  if (value.frequency === "weekly") {
-    if (!Array.isArray(value.byWeekday) || value.byWeekday.length === 0) return null;
-    if (!value.byWeekday.every(isRecurrenceWeekday)) return null;
-    return { frequency: "weekly", ...common, byWeekday: [...new Set(value.byWeekday)] };
-  }
-  return null;
-}
-
-function isRecurrenceWeekday(value: unknown): value is RecurrenceWeekday {
-  return value === "MO" || value === "TU" || value === "WE" || value === "TH" || value === "FR" || value === "SA" || value === "SU";
-}
-
-function formatRecurrenceRule(recurrence: RecurrenceRuleDraft): string {
-  if (recurrence.frequency === "daily") return "每天";
-  return `每周${recurrence.byWeekday.map(formatWeekday).join("、")}`;
-}
-
-function formatWeekday(value: RecurrenceWeekday): string {
-  const labels: Record<RecurrenceWeekday, string> = {
-    MO: "一",
-    TU: "二",
-    WE: "三",
-    TH: "四",
-    FR: "五",
-    SA: "六",
-    SU: "日",
-  };
-  return labels[value];
 }

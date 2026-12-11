@@ -141,7 +141,7 @@ export async function executeDeleteConfirmation(
   calendar: CalendarAdapter,
   wechatReminderStore: WechatReminderStore | undefined,
   itemNumbers: number[] = [],
-): Promise<{ ok: boolean; reply: string; calendarChanged?: boolean }> {
+): Promise<{ ok: boolean; reply: string; calendarChanged?: boolean; postWriteWarning?: string }> {
   const pendingDelete = state.snapshot().pending_delete;
   if (!pendingDelete) return { ok: false, reply: "没有成功：没有待确认的删除。" };
 
@@ -186,7 +186,7 @@ export async function executeDeleteConfirmation(
 
   clearDeletedState(state, [pendingDelete.eventId]);
   const warning = await synchronizeCalendarDeletion(wechatReminderStore, [pendingDelete.eventId]);
-  return { ok: true, calendarChanged: true, reply: `已删除日程：\n${formatPendingDeleteForReply(pendingDelete)}${warning}` };
+  return { ok: true, calendarChanged: true, reply: `已删除日程：\n${formatPendingDeleteForReply(pendingDelete)}${warning}`, ...(warning && { postWriteWarning: warning }) };
 }
 
 // 限流时保留确认草稿，其他失败如实回复。

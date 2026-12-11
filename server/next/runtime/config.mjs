@@ -60,7 +60,7 @@ export async function readHostFile(filename, { privateFile = false, maxBytes = 1
 
 // 配置不包含直接令牌或密码；测试可在装配时注入已构建的外部端口。
 export function validateConfig(config) {
-  fields(config, ['version', 'http', 'repository', 'secretsDirectory', 'legacyDirectory', 'model', 'wechat', 'credentialDelivery', 'queue', 'reminders', 'briefings', 'role', 'sync', 'product', 'portal', 'hostedCalendar', 'operations'], 'root');
+  fields(config, ['version', 'http', 'repository', 'secretsDirectory', 'legacyDirectory', 'model', 'wechat', 'credentialDelivery', 'queue', 'reminders', 'briefings', 'memoryDream', 'role', 'sync', 'product', 'portal', 'hostedCalendar', 'operations'], 'root');
   if (config.version !== 1) invalid('version');
   runtimeRoles(config.role);
   fields(config.http, ['host', 'port'], 'http');
@@ -97,6 +97,12 @@ export function validateConfig(config) {
   if (config.briefings !== undefined) {
     fields(config.briefings, ['enabled', 'workerId'], 'briefings');
     if (typeof config.briefings.enabled !== 'boolean' || config.briefings.workerId !== undefined && (typeof config.briefings.workerId !== 'string' || !/^[A-Za-z0-9_.:-]{1,160}$/.test(config.briefings.workerId)) || config.briefings.enabled && !config.briefings.workerId) invalid('briefings');
+  }
+  if (config.memoryDream !== undefined) {
+    fields(config.memoryDream, ['enabled', 'localHour'], 'memoryDream');
+    const { enabled, localHour } = config.memoryDream;
+    if (enabled !== undefined && typeof enabled !== 'boolean') invalid('memoryDream.enabled');
+    if (localHour !== undefined && (!Number.isInteger(localHour) || localHour < 0 || localHour > 23)) invalid('memoryDream.localHour');
   }
   if (config.sync !== undefined) { fields(config.sync,['enabled','intervalMs','maxWrites'],'sync'); if(typeof config.sync.enabled!=='boolean'||config.sync.intervalMs!==undefined&&(!Number.isSafeInteger(config.sync.intervalMs)||config.sync.intervalMs<1000||config.sync.intervalMs>3600000)||config.sync.maxWrites!==undefined&&(!Number.isSafeInteger(config.sync.maxWrites)||config.sync.maxWrites<1||config.sync.maxWrites>200)) invalid('sync'); }
   if (config.product !== undefined) { fields(config.product,['usageFile','personalData'],'product');if(config.product.personalData!==undefined){const value=config.product.personalData;fields(value,['exportTtlMs','maxRows','maxBytes','maxActiveExports','previewTtlMs','retention'],'product.personalData');const bounds={exportTtlMs:[60000,3600000],maxRows:[1,100000],maxBytes:[1024,16777216],maxActiveExports:[1,10],previewTtlMs:[60000,1800000]};for(const [key,[min,max]]of Object.entries(bounds))if(value[key]!==undefined&&(!Number.isSafeInteger(value[key])||value[key]<min||value[key]>max))invalid('product.personalData.'+key);if(value.retention!==undefined){fields(value.retention,['retentionDays','backupRetentionDays'],'product.personalData.retention');for(const item of Object.values(value.retention))if(!Number.isSafeInteger(item)||item<1||item>3650)invalid('product.personalData.retention');}} if(config.product.usageFile!==undefined) absolute(config.product.usageFile,'product.usageFile'); }

@@ -6,10 +6,9 @@ import { constants } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { signWechatEnvelope } from './wechat.mjs';
-import { createTrustedMediaResolver, resolveExistingVoiceTranscript } from './media.mjs';
+import { createTrustedMediaResolver, resolveExistingVoiceTranscript, unavailableMediaReply, validateMediaSettings } from './media.mjs';
 import { WECHAT_CHECK_CALENDAR_REPLY } from '../legacy/reply/index.js';
 
-const MEDIA_REPLY = '我打不开这个附件。把要安排的事发成文字就行。';
 const TEXT_REPLY = '请把要安排的内容发成文字，每条控制在2000字以内。';
 
 // 只净化失败中的内部诊断，成功事项与业务追问、冲突和未知说明保持原话。
@@ -79,6 +78,8 @@ export async function createNextDirectWeixinBridge(options) {
   });
   const module = options.legacyModule || await import(pathToFileURL(path.join(options.legacyDirectory, 'openclaw/direct-bridge.js')).href);
   if (typeof module.createDirectWeixinBridge !== 'function') invalid();
+  const media = options.media === undefined ? undefined : validateMediaSettings(options.media);
+  const resolveMedia = options.resolveMedia || (media ? await createTrustedMediaResolver({ legacyDirectory: options.legacyDirectory, ...media }) : undefined);
   const pollIntervalMs = options.pollIntervalMs ?? 1000;
   if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 1 || pollIntervalMs > 10000 || options.wait !== undefined && typeof options.wait !== 'function') invalid();
   const pollLimit = Math.min(240, Math.max(1, Math.ceil((options.timeoutMs || 120000) / pollIntervalMs))), wait = options.wait || waitForPoll;
@@ -91,12 +92,15 @@ export async function createNextDirectWeixinBridge(options) {
       let inputMode = initialAction === 'wechat_message' && input.inputMode === 'voice_text' ? 'voice_text' : 'text', captureRequested = false;
       if (initialAction === 'wechat_message' && input.hasMedia) {
         let resolved;
-        try { resolved = resolveExistingVoiceTranscript(input) || (options.resolveMedia ? await options.resolveMedia({ text, mediaPath: input.mediaPath, mediaType: input.mediaType, signal: request.signal }) : { ok: false, reply: MEDIA_REPLY }); }
-        catch { resolved = { ok: false, reply: MEDIA_REPLY }; }
-        if (resolved?.ok !== true || typeof resolved.text !== 'string') return { ok: true, json: async () => ({ ok: false, reply: typeof resolved?.reply === 'string' && resolved.reply ? resolved.reply : MEDIA_REPLY }) };
+        const fallback = unavailableMediaReply(input.mediaType);
+        try { resolved = resolveExistingVoiceTranscript(input) || (resolveMedia ? await resolveMedia({
+          text, mediaPath: input.mediaPath, mediaType: input.mediaType, loadMedia: input.loadMedia, durationMs: input.durationMs, signal: request.signal,
+        }) : { ok: false, reply: fallback }); }
+        catch { resolved = { ok: false, reply: fallback }; }
+        if (resolved?.ok !== true || typeof resolved.text !== 'string') return { ok: true, json: async () => ({ ok: false, reply: typeof resolved?.reply === 'string' && resolved.reply ? resolved.reply : fallback }) };
         text = resolved.text;
         inputMode = resolved.inputMode === 'voice_text' ? 'voice_text' : 'image_text';
-        captureRequested = resolved.captureRequested === undefined ? false : resolved.captureRequested;
+        captureRequested = inputMode === 'image_text';
       }
       if (typeof text !== 'string' || !text.trim() || [...text].length > 2000) return { ok: true, json: async () => ({ ok: false, reply: TEXT_REPLY }) };
       const key = createHash('sha256').update(JSON.stringify([input.accountId, input.senderId, input.messageId])).digest('hex');
@@ -138,7 +142,7 @@ export async function createNextDirectWeixinBridge(options) {
     const snapshot = {
       accountId: input.accountId, senderId: input.senderId, messageId: String(input.messageId), text: input.text,
       mediaPath: input.mediaPath, mediaType: input.mediaType, hasMedia: input.mediaPath !== undefined || input.mediaType !== undefined,
-      inputMode: input.inputMode,
+      inputMode: input.inputMode, loadMedia: input.loadMedia, durationMs: input.durationMs,
       onQueued: returnAfterQueue ? () => { queuedConfirmed = true; queued.resolve(); } : undefined,
     };
     const delivery = context.run(snapshot, () => bridge({
@@ -167,9 +171,7 @@ function getProductionBridge() {
       const config = await privateJson(process.env.NAVI_NEXT_BRIDGE_CONFIG_FILE);
       if (Object.keys(config).some(key => !['version', 'legacyDirectory', 'endpoint', 'wechatSecretsFile', 'journalPath', 'timeoutMs', 'ttlMs', 'maxEntries', 'media'].includes(key)) || config.version !== 1) invalid();
       for (const key of ['timeoutMs', 'ttlMs', 'maxEntries']) if (config[key] !== undefined && (!Number.isInteger(config[key]) || config[key] < 1 || config[key] > 2147483647)) invalid();
-      if (config.media !== undefined && (!config.media || typeof config.media !== 'object' || Array.isArray(config.media) || Object.keys(config.media).some(key => !['envFile', 'mediaDirectories'].includes(key)))) invalid();
-      const resolveMedia = config.media ? await createTrustedMediaResolver({ legacyDirectory: config.legacyDirectory, ...config.media }) : undefined;
-      return await createNextDirectWeixinBridge({ ...config, resolveMedia, log: value => console.info(JSON.stringify(value)) });
+      return await createNextDirectWeixinBridge({ ...config, log: value => console.info(JSON.stringify(value)) });
     } catch { invalid(); }
   })();
   return productionBridge;

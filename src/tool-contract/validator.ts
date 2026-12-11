@@ -22,13 +22,13 @@ import type {
   EventUpdatePatch,
   EventQueryReference,
   RecurrenceRuleDraft,
-  RecurrenceWeekday,
   ScheduleContextRef,
   SchedulePreferredWindow,
   SettingsSummaryTopic,
   TodoPatch,
   TodoTarget,
 } from "../contract/index.js";
+import { normalizeRecurrenceRule } from "../contract/recurrence.js";
 import { normalizeCreateClarification } from "../contract/index.js";
 import { hasValidEventParameterShape } from "../contract/event-parameters.js";
 import {normalizeRangeAction,type RangePlanningAction,type RangeConfirmAction} from "../contract/range-plan.js";
@@ -339,8 +339,8 @@ function validateCreateRecurringEvent(value: Record<string, unknown>, options: T
   if (!draftResult.ok) return draftResult;
   if (!isRecord(value.recurrence)) return fail("missing_arguments", "重复日程需要 recurrence。");
 
-  const recurrence = normalizeRecurrenceRule(value.recurrence);
-  if (!recurrence) return fail("invalid_arguments", "recurrence 只支持合法的 daily 或 weekly 结构。");
+  const recurrence = normalizeRecurrenceRule(value.recurrence, draftResult.event.date);
+  if (!recurrence) return fail("invalid_arguments", "重复规则无效，请核对频率、间隔和结束条件。");
 
   return {
     ok: true,
@@ -629,7 +629,7 @@ function validateRememberTodo(value: Record<string, unknown>): ToolValidationRes
   if (value.preferredWindow !== undefined && !isSchedulePreferredWindow(value.preferredWindow)) {
     return fail("invalid_arguments", "待推进事项的 preferredWindow 不合法。");
   }
-  const recurrence = isRecord(value.recurrence) ? normalizeRecurrenceRule(value.recurrence) : null;
+  const recurrence = normalizeRecurrenceRule(value.recurrence, typeof value.date === "string" ? value.date : undefined);
   if (value.recurrence !== undefined && !recurrence) return fail("invalid_arguments", "待推进事项的 recurrence 不合法。");
   return {
     ok: true,
@@ -942,34 +942,6 @@ function normalizeReminderMinutes(value: unknown): number | number[] | undefined
   const positives = [...new Set(value.filter((item): item is number => Number.isInteger(item) && item > 0))].sort((a, b) => b - a).slice(0, 3);
   if (positives.length > 0) return positives;
   return value.some((item) => item === 0) ? 0 : undefined;
-}
-
-function normalizeRecurrenceRule(value: Record<string, unknown>): RecurrenceRuleDraft | null {
-  if ("rrule" in value) return null;
-  if (value.interval !== undefined && (!Number.isInteger(value.interval) || Number(value.interval) <= 0)) return null;
-  if (value.count !== undefined && (!Number.isInteger(value.count) || Number(value.count) <= 0)) return null;
-
-  const common = {
-    ...(Number.isInteger(value.interval) ? { interval: Number(value.interval) } : {}),
-    ...(Number.isInteger(value.count) ? { count: Number(value.count) } : {}),
-  };
-
-  if (value.frequency === "daily") {
-    if (value.byWeekday !== undefined) return null;
-    return { frequency: "daily", ...common };
-  }
-
-  if (value.frequency === "weekly") {
-    if (!Array.isArray(value.byWeekday) || value.byWeekday.length === 0) return null;
-    if (!value.byWeekday.every(isRecurrenceWeekday)) return null;
-    return { frequency: "weekly", ...common, byWeekday: [...new Set(value.byWeekday)] };
-  }
-
-  return null;
-}
-
-function isRecurrenceWeekday(value: unknown): value is RecurrenceWeekday {
-  return value === "MO" || value === "TU" || value === "WE" || value === "TH" || value === "FR" || value === "SA" || value === "SU";
 }
 
 function hasExecutablePatch(value: EventUpdatePatch): boolean {

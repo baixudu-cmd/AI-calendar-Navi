@@ -5,8 +5,8 @@ export function runtimeRoles(role = 'combined') {
 }
 
 // 公开恢复入口保留原结果，手动检查也会等待各类独立工作完成。
-export function workerGroup({ chat, notification, sync }) {
-  const workers = [chat, notification, sync].filter(Boolean);
+export function workerGroup({ chat, notification, sync, memoryDream }) {
+  const workers = [chat, notification, sync, memoryDream].filter(Boolean);
   return {
     start() { for (const worker of workers) worker.start(); },
     async stop() { await Promise.all(workers.map(worker => worker.stop())); },

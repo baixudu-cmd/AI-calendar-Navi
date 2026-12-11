@@ -11,6 +11,7 @@ import { inspectLegacy } from './inspect-legacy.mjs';
 import { prepareOwnerImport } from './prepare-owner-import.mjs';
 import { createOwnerRuntime } from './owner-host.mjs';
 import { loadConfig, readHostFile, validateConfig, wechatSecretSource } from '../runtime/config.mjs';
+import { validateMediaSettings } from '../channels/media.mjs';
 import { signWechatEnvelope } from '../channels/wechat.mjs';
 import { applyPlan, verifyImport } from '../migration/index.mjs';
 import { hash } from '../migration/contracts.mjs';
@@ -35,7 +36,9 @@ function configuration(input) {
   if (new Set([...actors, ...config.services.preserved]).size !== actors.length + config.services.preserved.length) throw new CutoverError('SERVICE_ROLE_COLLISION');
   config.bridge ||= {}; for (const field of ['configFile', 'journalPath']) config.bridge[field] = absolute(config.bridge[field]);
   if (!config.bridge.media || !Array.isArray(config.bridge.media.mediaDirectories) || !config.bridge.media.mediaDirectories.length) throw new CutoverError('MEDIA_CONFIGURATION_REQUIRED');
-  config.bridge.media.envFile = absolute(config.bridge.media.envFile); config.bridge.media.mediaDirectories = config.bridge.media.mediaDirectories.map(absolute);
+  try { validateMediaSettings(config.bridge.media); }
+  catch { throw new CutoverError('MEDIA_CONFIGURATION_REQUIRED'); }
+  config.bridge.media.mediaDirectories = config.bridge.media.mediaDirectories.map(absolute);
   for (const [key, fallback, maximum] of [['drainMs', 120000, 180000], ['phaseTimeoutMs', 30000, 60000], ['cutoverMs', 600000, 900000]]) { config[key] ??= fallback; if (!Number.isSafeInteger(config[key]) || config[key] < 1 || config[key] > maximum) throw new CutoverError('INVALID_TIMEOUT'); }
   return config;
 }
@@ -175,7 +178,7 @@ export function createOwnerCutover(value, ports = {}) {
       if (loaded.runtime.reminders?.enabled) throw new CutoverError('CANDIDATE_REMINDERS_ALREADY_ENABLED');
       const journal = initial.files?.find(row => row.profile === 'wechat' && row.kind === 'directJournal');
       if (!journal || path.resolve(journal.path) !== config.bridge.journalPath) throw new CutoverError('LEGACY_JOURNAL_PATH_MISMATCH');
-      await readHostFile(config.bridge.media.envFile, { privateFile: true });
+      if (config.bridge.media.localOcrFallback) await readHostFile(config.bridge.media.envFile, { privateFile: true });
       const owner = loaded.owner, grantsFile = absolute(loaded.runtime.model.grantsFile), grants = await json(grantsFile);
       if (grants.version !== 1 || !Array.isArray(grants.grants)) throw new CutoverError('INVALID_MODEL_GRANTS');
       const owned = grants.grants.filter(row => row.tenantId === owner.scope.tenantId && row.userId === owner.scope.userId);

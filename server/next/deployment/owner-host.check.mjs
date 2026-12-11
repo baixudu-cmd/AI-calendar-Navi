@@ -30,6 +30,7 @@ for (const role of ['combined', 'api', 'chat-worker', 'notification-worker', 'sy
     try {
       assert.equal(Boolean(app.chatWorker), app.roles.chat);
       assert.equal(Boolean(app.notificationWorker), app.roles.notify);
+      assert.equal(Boolean(app.memoryDreamWorker), app.roles.notify);
       assert.equal(Boolean(app.reminders && app.briefings), app.roles.notify);
       assert.equal(Boolean(app.syncWorker), app.roles.sync);
       assert.equal(app.server.listening, false);
