@@ -61,10 +61,7 @@ export function matchesFastCreate(draft, known, context, hasStartTimeEvidence) {
       Object.keys(draft).some(key => !['date','title','startTime','startTimeEvidence','endTime','endDate','location','notes'].includes(key))) return false;
   const matches = (literal, time) => hasStartTimeEvidence({ startTime: time, startTimeEvidence: literal }, literal);
   if (!matches(known.start, draft.startTime) || (known.end ? !matches(known.end, draft.endTime) || draft.endTime <= draft.startTime : draft.endTime !== undefined)) return false;
-  if (known.date === context.currentDate) {
-    const clockNow = new Intl.DateTimeFormat('en-GB',{timeZone:context.timezone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(context.now));
-    if (draft.startTime <= clockNow) return false;
-  }
+  if (!upcomingClock(known.date, draft.startTime, context)) return false;
   const source = known.detail.replace(/\s/g, '');
   if (typeof draft.title !== 'string' || !draft.title.trim() || !source.includes(draft.title.normalize('NFKC').replace(/\s/g,''))) return false;
   if (known.implicit && (source.replace(/[。!！]+$/u,'') !== draft.title.normalize('NFKC').replace(/\s/g,'') ||
@@ -76,9 +73,6 @@ export function matchesFastCreate(draft, known, context, hasStartTimeEvidence) {
 
 // 追问恢复只接受一句中的完整钟点或直接相连的起止，继续使用原时间证据合同。
 const exactTime = new RegExp('^(' + period + ')?\\s*(' + clock + ')(?:\\s*(?:到|至|[-—–~])\\s*(' + period + ')?\\s*(' + clock + '))?');
-const explicitDay = /^(今天|明天|后天|今早|明早|今晚|明晚)\s*/u;
-const unsafeRemainder = /[不没否吗么呢]|别|暂定|大概|预计|计划中|改为|推迟|提前到|挪到|查一下|有什么|什么安排|几场|几时|几点|能否|怎么|哪[场天次个]|原本|原定|本来|看情况|想问|(?:到|至)$/;
-const assumedDayPeriod = {今早:'早上',明早:'早上',今晚:'晚上',明晚:'晚上'};
 
 // 只将钟点文字换成候选数字，最终解释早晚由现有时间证据规则判定。
 function clockNumber(value) {
@@ -104,16 +98,16 @@ function verifiedTime(token, evidence, source, hasEvidence) {
 }
 
 // 过往、无效区间和只给边界的安排保留原业务，不把缺信息硬凑成日程。
-function readFixedSpan(text, source, implicitPeriod, shorthand, hasEvidence) {
+function readFixedSpan(text, implicitPeriod, hasEvidence) {
   const match = exactTime.exec(text);
   if (!match) return;
   const [, startPeriod, startToken, endPeriod, endToken] = match;
-  const startTimeEvidence = shorthand && !startPeriod ? shorthand + startToken : (startPeriod || '') + startToken;
+  const startTimeEvidence = (startPeriod || '') + startToken;
   // 只借当前草案保存的时段来计算候选；传给日程工具的证据仍然引用本轮原话。
-  const inherited = implicitPeriod && !shorthand && !startPeriod;
+  const inherited = implicitPeriod && !startPeriod;
   const joined = inherited && implicitPeriod + startToken;
   const startTime = inherited ? verifiedTime(startToken,joined,joined,hasEvidence) :
-    verifiedTime(startToken,startTimeEvidence,source,hasEvidence);
+    verifiedTime(startToken,startTimeEvidence,text,hasEvidence);
   if (!startTime) return;
   const endEvidence = endToken && (endPeriod || startPeriod || implicitPeriod || '') + endToken;
   const endTime = endToken && verifiedTime(endToken, endEvidence, endEvidence, hasEvidence);
@@ -134,44 +128,21 @@ export function recoverClockClarification(action, context, pending, hasEvidence)
   if (typeof hasEvidence !== 'function' || action.type !== 'clarify' || action.resolution ||
       ['hold','review'].includes(action.responseMode) || !action.missing?.length ||
       action.missing.some(field => !['startTime','endTime','timePeriod'].includes(field))) return;
-  const clockText = context.text.normalize('NFKC').replace(/[ \t]+/gu,'').trim();
-  if (!clockText || clockText.length > 180 || needsFull.test(clockText) || reliesOnHistory.test(clockText)) return;
+  if (!pending || pending.status || pending.confirmationExpired || ['hold', 'review'].includes(pending.responseMode)
+      || !pending.missing.includes('startTime') || pending.missing.some(field => !['startTime', 'endTime'].includes(field))
+      || !pending.draft.title || !pending.draft.date) return;
+  const text = context.text.normalize('NFKC').replace(/[ \t]+/gu, '').trim();
+  const window = { morning: '上午', afternoon: '下午', evening: '晚上' }[pending.draft.preferredWindow];
+  const span = readFixedSpan(text, window, hasEvidence);
+  // 这一轮只接受钟点补充。还有其他内容就交给完整决策，避免少办一件。
+  if (!span || !upcomingClock(pending.draft.date, span.startTime, context)
+      || !/^(?:吧|就好|就行)?[。!！]*$/u.test(text.slice(span.length))) return;
+  if ((pending.missing.includes('endTime') || action.missing.includes('endTime')) && !span.endTime) return;
   const draft = action.createDraft || {};
-  if (pending) {
-    if (pending.status || pending.confirmationExpired || ['hold','review'].includes(pending.responseMode) ||
-        !pending.missing.includes('startTime') || pending.missing.some(field => !['startTime','endTime'].includes(field)) ||
-        !pending.draft.title || !pending.draft.date) return;
-    const window = {morning:'上午',afternoon:'下午',evening:'晚上'}[pending.draft.preferredWindow];
-    const span = readFixedSpan(clockText,clockText,window,undefined,hasEvidence);
-    if (!span || !upcomingClock(pending.draft.date,span.startTime,context) ||
-        (pending.missing.includes('endTime') || action.missing.includes('endTime')) && !span.endTime ||
-        !/^(?:吧|就好|就行)?[。!！]*$/u.test(clockText.slice(span.length)) ||
-        Object.entries(draft).some(([key,value]) => !['startTime','endTime','startTimeEvidence','unqualifiedStartTime'].includes(key) &&
-          JSON.stringify(value) !== JSON.stringify(pending.draft[key])) ||
-        (draft.startTime && draft.startTime !== span.startTime) || (draft.endTime && draft.endTime !== span.endTime)) return;
-    const {length,...times} = span;
-    return {...times,continuationId:pending.id};
-  }
-  if (context.confirmationCandidates?.length || context.pendingCombinedOperations?.length || context.calendarInspection ||
-      context.state?.active_todo || context.state?.pending_clarification || context.state?.pending_resolution ||
-      context.state?.pending_plan || context.state?.pending_image_draft || context.state?.turn_receipts?.some(item=>item.status !== 'complete')) return;
-  const body = clockText.replace(createAtHead,'').replace(createAtEnd,'');
-  const day = explicitDay.exec(body);
-  if (!day || !/^\d{4}-\d{2}-\d{2}$/u.test(context.currentDate)) return;
-  const relative = day[1];
-  const offset = relative === '后天' ? 2 : relative.startsWith('明') ? 1 : 0;
-  const date = new Date(Date.parse(context.currentDate) + offset * 86400000).toISOString().slice(0,10);
-  const span = readFixedSpan(body.slice(day[0].length),clockText,assumedDayPeriod[relative],assumedDayPeriod[relative] && relative,hasEvidence);
-  if (!span || draft.date !== date || !upcomingClock(date,span.startTime,context) ||
-      action.missing.includes('endTime') && !span.endTime) return;
-  const detail = body.slice(day[0].length + span.length).replace(/^[,，:：]+|[。.!！]+$/gu,'');
-  if (!detail || /[,，。]/u.test(detail) || extraTime.test(detail) || unsafeRemainder.test(detail)) return;
-  if (!draft.title || Object.keys(draft).some(key => !['title','date','location','notes','preferredWindow',
-    'unqualifiedStartTime','startTimeEvidence','startTime','endTime'].includes(key)) ||
-    !['title','location','notes'].every(key => draft[key] === undefined || typeof draft[key] === 'string' &&
-      !!draft[key].trim() && detail.includes(draft[key].normalize('NFKC').replace(/\s+/gu,''))) ||
-    /^(?:在|就在)/u.test(detail) && !draft.location ||
-    (draft.startTime && draft.startTime !== span.startTime) || (draft.endTime && draft.endTime !== span.endTime)) return;
-  const {length,...times} = span;
-  return {title:draft.title,date,...times,...(draft.location && {location:draft.location}),...(draft.notes && {notes:draft.notes})};
+  const timeKeys = ['startTime', 'endTime', 'startTimeEvidence', 'unqualifiedStartTime'];
+  if (Object.entries(draft).some(([key, value]) => !timeKeys.includes(key)
+      && JSON.stringify(value) !== JSON.stringify(pending.draft[key]))) return;
+  if ((draft.startTime && draft.startTime !== span.startTime) || (draft.endTime && draft.endTime !== span.endTime)) return;
+  const { length, ...times } = span;
+  return { ...times, continuationId: pending.id };
 }

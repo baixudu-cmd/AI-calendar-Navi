@@ -36,6 +36,9 @@ The self-hosted WeChat service lives under [server/](server/README.md). The sign
 
 `npm run build:runtime` compiles `src/` into `dist/runtime/`. It installs the modules listed in [the shared module manifest](scripts/navi-shared-modules.json) in `server/next/legacy/`. This directory is generated entirely from `src/` and the WeChat clock policy in `config/`. WeChat and the standalone client share source and retain channel-specific presentation and time defaults. Build before restarting the service or include the assembled directory in the server package.
 
+Decision prompts have a small common section and optional instructions selected from trusted turn state. The WeChat runner puts availability-table details on the matching tool and only attaches follow-up instructions when their state exists. Server-side validation, authorization and calendar receipts continue to govern execution.
+
+
 ## Main Modules
 
 - `src/entry`: operational request guards.

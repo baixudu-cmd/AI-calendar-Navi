@@ -184,6 +184,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     trace.secretaryContext=input.secretaryContext;
     const loopResult = await runDecisionLoop({
     message: protectedInput.message,
+    inputOrigin: trace.imageSourceText ? "image_text" : undefined,
     state: deferred.state,
     decisionClient: withDecisionInspection(input.decisionClient,{calendar:input.calendar,setReadPurpose:purpose=>{const previous=trace.readPurpose;trace.readPurpose=purpose;return ()=>{trace.readPurpose=previous;};}}),
     secretaryContext:input.secretaryContext,

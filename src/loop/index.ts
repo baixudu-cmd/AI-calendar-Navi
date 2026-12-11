@@ -15,6 +15,7 @@ export type DecisionLoopResult =
 
 export type DecisionLoopInput = {
   message: IncomingMessage;
+  inputOrigin?: "image_text";
   state: ShortTermStateStore;
   decisionClient: DecisionClient;
   seenMessageIds?: ReadonlySet<string>;
@@ -32,6 +33,7 @@ export async function runDecisionLoop(input: DecisionLoopInput): Promise<Decisio
 
   const rawDecision = await decideNextAction(input.decisionClient, {
     text: protectedInput.message.text,
+    inputOrigin: input.inputOrigin,
     state: input.state.snapshot(),
     secretaryContext:input.secretaryContext,
     now: input.now,

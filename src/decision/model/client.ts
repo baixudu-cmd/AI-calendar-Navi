@@ -27,7 +27,7 @@ export function createModelDecisionClient(options: ModelDecisionClientOptions): 
     replyToTurn:request=>composeDialogueReply(request,{model:request.operations.length>=DIALOGUE_MODEL_POLICY.complexOperations||request.events.length>=DIALOGUE_MODEL_POLICY.largeAgendaEvents?dialogueModels(options.model).reasoning:dialogueModels(options.model).reply,transport:options.analysisTransport||options.transport}),
     analyzeSchedule: request => analyzeSchedule(request, { model: dialogueModels(options.model).reasoning, transport: options.analysisTransport || options.transport }),
     async decide(request: DecisionRequest): Promise<unknown> {
-      let messages = buildModelDecisionMessages(request);
+      let messages = buildModelDecisionMessages(request, 'standalone', { includeExamples: false });
       let lastFailure: unknown = {
         action: "__malformed_model_output__",
         error: "模型输出不是可解析的工具调用。",

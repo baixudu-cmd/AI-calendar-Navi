@@ -15,6 +15,7 @@ export type CalendarDecisionInspection = {
 };
 
 export type DecisionRequest = {
+  inputOrigin?: "image_text";
   calendarInspection?: CalendarDecisionInspection;
   text: string;
   state: ShortTermState;
