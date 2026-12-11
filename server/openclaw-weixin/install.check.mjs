@@ -25,3 +25,11 @@ test('插件缺少鉴权步骤或存在多个候选入口时拒绝修改', () =>
   assert.throws(() => patchWeixinProcessMessage(source.replace('unauthorized', 'changed')), /鉴权/);
   assert.throws(() => patchWeixinProcessMessage(source + '\n' + source), /结构变化/);
 });
+
+test('已安装的 V1 原地升级到持久入队接口，旧桥接入口仍可使用', () => {
+  const latest = patchWeixinProcessMessage(source);
+  const previous = latest.replace('NAVI_DIRECT_BRIDGE_V2', 'NAVI_DIRECT_BRIDGE_V1')
+    .replace('(bridge.acceptDirectWeixinMessage ?? bridge.handleDirectWeixinMessage)', 'bridge.handleDirectWeixinMessage');
+  assert.equal(patchWeixinProcessMessage(previous), latest);
+  assert.throws(() => patchWeixinProcessMessage(previous.replace('await bridge.handleDirectWeixinMessage', 'await other')), /结构变化/);
+});

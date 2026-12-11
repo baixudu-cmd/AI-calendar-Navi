@@ -38,6 +38,8 @@ The self-hosted WeChat service lives under [server/](server/README.md). The sign
 
 Decision prompts have a small common section and optional instructions selected from trusted turn state. The WeChat runner puts availability-table details on the matching tool and only attaches follow-up instructions when their state exists. Server-side validation, authorization and calendar receipts continue to govern execution.
 
+The WeChat ingress records each verified message and deduplicates its original ID before building a short batch. The queue claims only a consecutive prefix for the same conversation and binding under one lease. A batch has one visible reply and separate durable receipts for each original message. The same mobile todo formatter serves chat, status and briefings. It sorts a display copy, so it cannot change stored order or action references.
+
 
 ## Main Modules
 

@@ -17,7 +17,7 @@ NAVI_PORT=0 npm --prefix server start
 
 ## 启动自托管服务
 
-从源码部署时，先在仓库根目录构建，再用现有私有配置启动。将 `NAVI_CONFIG` 设为仓库外的配置文件绝对路径。
+从源码部署时，先在仓库根目录构建，再用现有私有配置启动。将 `NAVI_CONFIG` 设为仓库外的配置文件绝对路径。该文件的 `legacyDirectory` 应指向本次构建生成的 `server/next/legacy/`。
 
 ```sh
 npm ci
@@ -37,7 +37,7 @@ npm --prefix server start -- --config "$NAVI_CONFIG"
   "secretsDirectory": "/srv/navi-data/secrets",
   "legacyDirectory": "/srv/navi/server/next/legacy",
   "model": { "envFile": "/srv/navi-private/model.env" },
-  "queue": { "intervalMs": 1000 }
+  "queue": { "intervalMs": 1000, "wechatDebounceMs": 2500 }
 }
 ```
 
@@ -50,6 +50,8 @@ node next/deployment/owner-host.mjs --config "$NAVI_CONFIG" --host-config "$NAVI
 ```
 
 多进程部署可以将 `role` 分别设为 `api`、`chat-worker`、`notification-worker` 和 `sync-worker`。各进程使用同一套账号和仓库配置。使用 PostgreSQL 时，管理员先按 [schema.sql](next/persistence/schema.sql) 建表，再配置 `repository.type` 和 `repository.configFile`。提醒、早晚报、接入页面和复制任务都有独立开关。完整字段见 [配置校验](next/runtime/config.mjs)。
+
+微信连发默认等 2.5 秒，再合并同一会话内连续收到的纯文字。语音、图片、命令和确认分别处理。可以在运行配置的 `queue.wechatDebounceMs` 填 `0` 关闭。分开运行 API 和聊天工作进程时，这两处用相同配置。更新后重启 Navi 服务和加载微信入口的 OpenClaw 进程，让两边都读取新版代码。
 
 ## 源码位置
 

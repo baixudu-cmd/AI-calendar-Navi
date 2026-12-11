@@ -7,6 +7,7 @@ import { createWechatVerifier } from '../channels/wechat.mjs';
 import { createCalendarDirectory } from '../connectors/index.mjs';
 import { loadLegacyCore } from '../core/legacy-loader.mjs';
 import { createNaviCore } from '../core/service.mjs';
+import { DEFAULT_WECHAT_DEBOUNCE_MS } from '../core/wechat-burst.mjs';
 import { createHttpCompletion } from '../agent/http-completion.mjs';
 import { createReminderWorker } from '../delivery/reminders.mjs';
 import { createBriefingWorker } from '../delivery/briefings.mjs';
@@ -154,7 +155,7 @@ export async function createRuntime(configuration, ports = {}) {
         };
         return Object.assign(dispatch,{decisionMode:authorized.decisionMode});
       };
-      core = createNaviCore({ modules, repository, calendarDirectory: calendars, completionFor: scopedCompletion, deferExecution: roles.deferExecution, onTiming: ports.onTiming, onTimingError: onError, clock: () => new Date(now()).toISOString(), profileSource: ports.profileSource, vocabularySource: ports.vocabularySource, authorize: async (scope, authorization) => { await authorize(scope, { authorization }); await onboarding?.assertActive(scope, { authorization }); return true; } });
+      core = createNaviCore({ modules, repository, calendarDirectory: calendars, completionFor: scopedCompletion, deferExecution: roles.deferExecution, wechatDebounceMs: config.queue?.wechatDebounceMs ?? DEFAULT_WECHAT_DEBOUNCE_MS, onTiming: ports.onTiming, onTimingError: onError, clock: () => new Date(now()).toISOString(), profileSource: ports.profileSource, vocabularySource: ports.vocabularySource, authorize: async (scope, authorization) => { await authorize(scope, { authorization }); await onboarding?.assertActive(scope, { authorization }); return true; } });
     }
     if (roles.notify && (config.reminders?.enabled || config.briefings?.enabled) || roles.sync && config.sync?.enabled) modules ||= await loadLegacyCore(config.legacyDirectory);
     const mirrorReminders = sync && modules?.reminders?.buildWechatReminderJobs ? createMirrorReminderReconciler({ repository, calendarDirectory: guardedCalendars, modules, clock: now }) : undefined;

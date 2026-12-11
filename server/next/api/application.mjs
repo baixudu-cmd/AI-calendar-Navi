@@ -48,6 +48,7 @@ export function createApplication({ identity, core, calendars, product, sync }) 
       if (action === 'wechat_message' && identity.joinWechatInvitation && isWechatJoin(envelope?.text)) {
         try {
           const principal = await identity.joinWechatInvitation({ envelope, invitationToken: wechatJoinToken(envelope.text) });
+          await core.breakWechatBurst?.(principal.scope);
           if (principal.authProvider === 'wechat') await product?.notifications?.initialize(principal.scope, { bindingId: principal.bindingId }, { authorization: principal.authorization });
           return { ok: true, status: 'complete', reply: '你已加入 Navi。先发“日历设置”连接自己的日历；管理员还需要为你开通日程服务。你也可以发“我的称呼 张三”设置团队称呼。', conversationId: envelope.conversationId || 'default', messageId: envelope.messageId };
         } catch (error) { if (!(error instanceof IdentityError) || error.code === 'unauthorized' || error.code === 'channel_unavailable') throw error; return { ok: false, status: 'complete', reply: teamErrorReply(error), conversationId: envelope.conversationId || 'default', messageId: envelope.messageId }; }
@@ -57,7 +58,11 @@ export function createApplication({ identity, core, calendars, product, sync }) 
       if (!principal) return { ok: false, status: 'complete', reply: '这个微信还没有接入 Navi。请让团队管理员发“邀请同事”，再把对方给你的加入指令发到这里。', conversationId: envelope.conversationId || 'default', messageId: envelope.messageId };
       if (action === 'wechat_message' && principal.authProvider === 'wechat') await product?.notifications?.initialize(principal.scope, { bindingId: principal.bindingId }, { authorization: principal.authorization });
       if (action === 'wechat_status') return await product?.controls?.result(principal.scope, envelope) || core.result(principal.scope, { conversationId: envelope.conversationId || 'default', messageId: envelope.messageId });
-      const control = await product?.controls?.handle(principal, envelope); if (control) return control;
+      const control = await product?.controls?.handle(principal, envelope);
+      if (control) {
+        await core.breakWechatBurst?.(principal.scope);
+        return control;
+      }
       await product?.onboarding?.assertActive(principal.scope, { authorization: principal.authorization });
       if(focusCommand(envelope.text))return core.handle({scope:principal.scope,authorization:principal.authorization,conversationId:envelope.conversationId||'default',messageId:envelope.messageId,text:envelope.text});
       // 新微信成员缺少个人资源时给出接入说明，不把底层模型错误发送给用户。
@@ -66,7 +71,7 @@ export function createApplication({ identity, core, calendars, product, sync }) 
         if (!state.checks.calendarConnected || !state.checks.defaultCalendarSelected) return { ok: false, status: 'complete', reply: '先发“日历设置”，连接自己的日历并选择新安排写到哪里，我就能帮你处理日程。', conversationId: envelope.conversationId || 'default', messageId: envelope.messageId };
         if (!state.checks.modelAssigned) return { ok: false, status: 'complete', reply: '你的日历已接好，管理员还需要为你开通日程服务。原来的安排没有改动。', conversationId: envelope.conversationId || 'default', messageId: envelope.messageId };
       }
-      return core.handle({ scope: principal.scope, authorization: principal.authorization, conversationId: envelope.conversationId || 'default', messageId: envelope.messageId, text: envelope.text, inputMode: envelope.inputMode || 'text', captureRequested: envelope.captureRequested === true });
+      return core.handle({ scope: principal.scope, authorization: principal.authorization, conversationId: envelope.conversationId || 'default', messageId: envelope.messageId, text: envelope.text, inputMode: envelope.inputMode || 'text', captureRequested: envelope.captureRequested === true, verifiedWechatText: principal.authorization?.kind === 'wechat' && (!envelope.inputMode || envelope.inputMode === 'text') });
     }
     const principal = await identity.resolveSession({ token: context.token }), scope = principal.scope;
     const managed = await productAction({ action, input, principal, product, sync, calendars, fields });

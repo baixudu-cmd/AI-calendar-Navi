@@ -4,7 +4,7 @@ import type { CalendarAdapter } from "../calendar/action-executor.js";
 import { listEvents } from "../calendar-api/index.js";
 import type { CalendarAction } from "../contract/index.js";
 import { buildSeedLiteStatePatch } from "../agent-api/todo-inbox.js";
-import { formatCalendarDateLabel, formatCalendarEventLine } from "../reply/event-format.js";
+import { formatBriefingEventLine, formatCalendarDateLabel } from "../reply/event-format.js";
 import type { SeedLiteStore } from "../seed-lite/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import { briefingItemStateFromCalendarEvent } from "../state/calendar-event.js";
@@ -17,6 +17,7 @@ export type ExecuteDailyBriefingInput = {
   date?: string;
   today: string;
   now?: string;
+  timezone?: string;
   presentation?: ReplyPresentation;
   state: ShortTermStateStore;
   calendar: CalendarAdapter;
@@ -47,7 +48,11 @@ export async function executeDailyBriefing(input: ExecuteDailyBriefingInput): Pr
     return { ok: true, reply: `${title}\n这一天没有日程。` };
   }
 
-  const lines = listResult.data.map((event, index) => formatCalendarEventLine(event, index + 1, { fallbackDate: targetDate }));
+  const lines = listResult.data.map((event, index) => formatBriefingEventLine(event, index + 1, targetDate, input));
+  if (input.presentation === 'wechat') {
+    const calendarSection = lines.length ? lines.join('\n') : '这一天没有日程。';
+    return { ok: true, reply: [[title, calendarSection].join('\n'), watchlistSection].filter(Boolean).join('\n\n') };
+  }
   const sectionTitle = input.date ? "日程：" : input.briefingType === "morning" ? "今日日程：" : "明日日程：";
   const calendarSection = lines.length > 0 ? [sectionTitle, ...lines].join("\n") : "";
   return { ok: true, reply: [title, calendarSection, watchlistSection].filter(Boolean).join("\n") };
@@ -55,8 +60,8 @@ export async function executeDailyBriefing(input: ExecuteDailyBriefingInput): Pr
 
 // 微信版直接显示总览，独立命令保留原早晚报分区标题。
 function formatWatchlistSection(state: ShortTermState, seedItems: Awaited<ReturnType<SeedLiteStore["list"]>>, input: ExecuteDailyBriefingInput): string {
-  const { today, now, presentation } = input;
-  const overview = buildStatusOverview({ state: { ...state, ...buildSeedLiteStatePatch(seedItems) }, seedItems, today, now, presentation });
+  const { today, now, presentation, timezone } = input;
+  const overview = buildStatusOverview({ state: { ...state, ...buildSeedLiteStatePatch(seedItems) }, seedItems, today, now, presentation, timezone });
   if (overview === "现在我这里没有挂起的待处理事项。") return "";
   return presentation === 'wechat' ? overview : ["待处理工作台：", overview].join("\n");
 }

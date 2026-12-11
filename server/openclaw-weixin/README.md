@@ -10,6 +10,8 @@ node openclaw-weixin/install-weixin-direct-bridge.mjs "$PLUGIN_DIR" "$NEW_BACKUP
 
 这条命令只检查插件版本和入口结构。正式安装时去掉 `--check`。安装器把原来的两个入口保存在新目录，随后写入直连处理。回退时按扩展名将备份还原到 `src/messaging/process-message.ts` 和 `dist/src/messaging/process-message.js`。
 
+更新已有插件时也执行一次安装，再重启 OpenClaw。新版入口会等 Navi 确认收到每条消息，然后继续接收下一条。连发消息因此可以在服务端合并。安装沿用当前微信配对与账号配置。
+
 在宿主进程中设置以下变量。
 
 - `NAVI_DIRECT_AGENT_ID` 填要接入的 OpenClaw 助理 ID。

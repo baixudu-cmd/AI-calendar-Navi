@@ -10,12 +10,14 @@ import { formatBusinessMemoryLabel } from '../confirmed-memory/index.js';
 import { reconcilePendingContext } from '../state/pending-context.js';
 import { overviewPendingQuestions, type OverviewQuestion } from './pending-questions.js';
 import type { ReplyPresentation } from '../dialogue/reply-types.js';
+import { formatMobileTodoList } from '../watchlist-pullback/mobile-list.js';
 
 export type StatusOverviewInput = {
   state: ShortTermState;
   seedItems?: SeedLiteItem[];
   today?: string;
   now?: string;
+  timezone?: string;
   presentation?: ReplyPresentation;
 };
 
@@ -28,9 +30,9 @@ export function buildStatusOverview(input: StatusOverviewInput): string {
   const pendingQuestions = wechat ? overviewPendingQuestions(state, input.today) : undefined;
   const allSeedItems = input.seedItems || state.seed_items || [];
   const seedItems = filterActiveSeedItems(allSeedItems);
-  const seedSections = formatSeedWatchlist(seedItems);
+  const seedSections = wechat ? [formatMobileTodoList(seedItems, input)] : formatSeedWatchlist(seedItems);
   const sections = [
-    formatGentlePullback(seedItems, input.today),
+    wechat ? '' : formatGentlePullback(seedItems, input.today),
     pendingQuestions ? formatWechatQuestions(pendingQuestions) : formatPendingClarification(state),
     formatConfirmations(state, wechat ? input.now : undefined, wechat),
     wechat ? formatUncertainWork(state) : '',
@@ -197,8 +199,18 @@ function parseReminderDate(value: string | undefined): string | undefined {
 function formatActiveSummary(state: ShortTermState, seedItems: SeedLiteItem[], pendingQuestions?: OverviewQuestion[], now?: string): string {
   const wechat = pendingQuestions !== undefined;
   const counts = buildWatchlistCounts(state, seedItems, pendingQuestions, now);
+  if (wechat) {
+    const details = [
+      counts.pendingInfo ? `${counts.pendingInfo} 件事需要你补充信息` : '',
+      counts.pendingConfirm ? `${counts.pendingConfirm} 件等你确认` : '',
+      counts.expiredPlans ? `${counts.expiredPlans} 份方案需要重新排` : '',
+      counts.needsCheck ? '有日程结果需要核对' : '',
+    ].filter(Boolean);
+    if (counts.pendingInfo && details.length === 1) return `还有 ${counts.pendingInfo} 件事需要你补充信息：`;
+    return details.length ? details.join('，') + '。' : '';
+  }
   const parts = [
-    formatCount(wechat ? "需要你补充信息" : "待补信息", counts.pendingInfo),
+    formatCount("待补信息", counts.pendingInfo),
     formatCount("待确认", counts.pendingConfirm),
     formatCount("需要重新安排", counts.expiredPlans),
     counts.needsCheck ? "有结果需要核对" : "",
@@ -206,8 +218,6 @@ function formatActiveSummary(state: ShortTermState, seedItems: SeedLiteItem[], p
     formatCount("待提醒", counts.pendingReminder),
     formatCount("待推进", counts.pendingTodo),
   ].filter((item): item is string => Boolean(item));
-  if (wechat && counts.pendingInfo && parts.length === 1) return `还有 ${counts.pendingInfo} 件事需要你补充信息：`;
-  if (wechat) return `还有这些事没处理完：${parts.join("、")}。`;
   return `目前还有这些待处理事项：${parts.join("、")}。`;
 }
 

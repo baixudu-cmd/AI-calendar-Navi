@@ -101,11 +101,11 @@ export function createBriefingWorker({ repository, modules, calendars, identity,
   async function prepare(scope, config, mode, today, targetDate) {
     const { listed, raw, seeds, pendingState, digest } = await readFacts(scope, config, targetDate);
     const active = seeds.filter(item => item.status !== 'shelved');
-    const overview = modules.overview.buildStatusOverview({ presentation: 'wechat', state: pendingState, seedItems: active, today, now:new Date(clock()).toISOString() });
+    const overview = modules.overview.buildStatusOverview({ presentation: 'wechat', state: pendingState, seedItems: active, today, now: new Date(clock()).toISOString(), timezone: config.timezone });
     if (!listed.data.length && overview === modules.overview.buildStatusOverview({ presentation: 'wechat', state: {}, seedItems: [], today })) return undefined;
     const shadow = modules.seed.createMemorySeedLiteStore(seeds);
     let message;
-    const result = await modules.proactive.runProactiveBriefing({ presentation: 'wechat', mode, today, now: new Date(clock()).toISOString(), calendar: { listEvents: async query => { if (query.date !== targetDate) throw Error('早晚报读取日期不一致'); return listed; } }, store: { hasSent: async () => false, markSent: async () => { throw Error('生成器不能提前写入发送回执'); } }, seedStore: shadow, pendingState, commit: false, delivery: { deliver: async value => { message = value; return { ok: true, mode: 'prepared', message: '已生成待发送简报' }; } } });
+    const result = await modules.proactive.runProactiveBriefing({ presentation: 'wechat', mode, today, now: new Date(clock()).toISOString(), timezone: config.timezone, calendar: { listEvents: async query => { if (query.date !== targetDate) throw Error('早晚报读取日期不一致'); return listed; } }, store: { hasSent: async () => false, markSent: async () => { throw Error('生成器不能提前写入发送回执'); } }, seedStore: shadow, pendingState, commit: false, delivery: { deliver: async value => { message = value; return { ok: true, mode: 'prepared', message: '已生成待发送简报' }; } } });
     if (!result.ok || !result.sent || !message?.message) throw Error('早晚报生成没有完成，未发送');
     const after = await shadow.list(), seedProgress = [];
     for (const item of seeds) {

@@ -2,10 +2,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { WECHAT_CHECK_CALENDAR_REPLY } from '../legacy/reply/index.js';
 import { createCoreStores, createCoreMemoryStore } from './stores.mjs';
-import { createAgentDecisionClient } from '../agent/runner.mjs';
+import { createAgentDecisionClient, isWechatBurstBoundary } from '../agent/runner.mjs';
 import { restoreBindings, recoveryTarget, targetForAction, updateBindings } from './targets.mjs';
 import { effectiveSessionState } from './session.mjs';
-import { loadQueue, readQueue, enqueueTurn, shiftTurn } from './queue.mjs';
+import { loadQueue, readQueue, enqueueTurn, shiftTurns, breakWechatBurst } from './queue.mjs';
+import { completeWechatFollowers, silentWechatResult, wechatBurst, wechatBurstBinding } from './wechat-burst.mjs';
 import { createTurnTiming } from './timing.mjs';
 import {assertPersonalOpenInTransaction} from '../product/personal-contracts.mjs';
 import {focusCommand,readFocus,applyFocusCommand,focusAllowsAction,focusRestrictionReply,assertFocusCalendarWrite} from './focus.mjs';
@@ -22,7 +23,7 @@ function validateInput(input) {
 }
 
 // 统一入口不启动服务或载入授权，所有外部能力都由宿主注入。
-export function createNaviCore({ modules, repository, calendarDirectory, complete, completionFor, clock = () => new Date().toISOString(), leaseMs = 180000, decisionFactory, profileSource, vocabularySource, authorize = async () => true, deferExecution = false, onTiming, onTimingError }) {
+export function createNaviCore({ modules, repository, calendarDirectory, complete, completionFor, clock = () => new Date().toISOString(), leaseMs = 180000, decisionFactory, profileSource, vocabularySource, authorize = async () => true, deferExecution = false, wechatDebounceMs = 0, onTiming, onTimingError }) {
   const pending = new Map();
   const queues = new Map();
 
@@ -54,14 +55,16 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       const prior = await tx.get('operations', turnKey);
       if (prior) {
         if (prior.data.fingerprint && prior.data.fingerprint !== fingerprint) throw Error('同一消息编号不能用于不同内容');
-        if (prior.data.status !== 'queued') return { existing: prior.data.result || { ok: false, status: prior.data.status === 'historical' ? 'historical' : 'uncertain', reply: prior.data.status === 'historical' ? '这是一条旧消息。你可以发具体的日期，我帮你查现在的安排。' : WECHAT_CHECK_CALENDAR_REPLY, messageId: input.messageId, conversationId: input.conversationId } };
+        if (prior.data.status !== 'queued') return { existing: await existingResult(prior, () => tx.get('leases', 'core')) };
         await enqueueTurn(tx, turnKey, prior.data.acceptedSequence);
         return {};
       }
       const now = clock();
       const message = await tx.put('messages', 'user_' + turnKey, { role: 'user', conversationId: input.conversationId, messageId: input.messageId, text: input.displayText || input.text, at: now, attachments: input.attachments || [], inputMode: input.inputMode || 'text' });
       const storedInput = json({ conversationId: input.conversationId, messageId: input.messageId, text: input.text, displayText: input.displayText, mode: input.mode, inputMode: input.inputMode, captureRequested: input.captureRequested, attachments: input.attachments, authorization: input.authorization });
-      await tx.put('operations', turnKey, { fingerprint, status: 'queued', conversationId: input.conversationId, messageId: input.messageId, acceptedAt: now, acceptedSequence: message.sequence, input: storedInput });
+      const binding = wechatDebounceMs && !isWechatBurstBoundary(input.text) ? wechatBurstBinding(input) : undefined;
+      const wechatSource = binding ? { wechatBurst: { binding, barrier: (await loadQueue(tx)).data.wechatBarrier ?? 0 } } : {};
+      await tx.put('operations', turnKey, { fingerprint, status: 'queued', conversationId: input.conversationId, messageId: input.messageId, acceptedAt: now, acceptedSequence: message.sequence, input: storedInput, ...wechatSource });
       await enqueueTurn(tx, turnKey, message.sequence);
       return {};
     });
@@ -76,23 +79,34 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       if (prior?.data.status !== 'queued') {
         if (!prior) throw Error('消息尚未持久接收');
         if (prior.data.fingerprint !== fingerprint) throw Error('同一消息编号不能用于不同内容');
-        return { existing: prior.data.result || { ok: false, status: 'uncertain', messageId: input.messageId, conversationId: input.conversationId, reply: WECHAT_CHECK_CALENDAR_REPLY } };
+        return { existing: await existingResult(prior, () => tx.get('leases', 'core')) };
       }
       const lease = await tx.get('leases', 'core');
       if (lease?.data.until > Date.parse(now)) return { existing: { ok: true, status: 'queued', messageId: input.messageId, conversationId: input.conversationId, reply: '我已经收到这条补充，会接着上一条处理。' } };
       const queue = await loadQueue(tx);
       if (queue.data.turns[0]?.key !== turnKey) return { existing: { ok: true, status: 'queued', messageId: input.messageId, conversationId: input.conversationId, reply: '我已经收到这条补充，会按原来的顺序接着处理。' } };
+      const burst = await wechatBurst(tx, queue, prior, now, wechatDebounceMs, async () => {
+        const session = await tx.get('core_state', 'session_' + key(input.conversationId));
+        return effectiveSessionState(modules, session?.data, now);
+      });
+      if (burst.waiting) return { existing: { ok: true, status: 'queued', messageId: input.messageId, conversationId: input.conversationId, reply: '我已经收到，会按顺序接着处理。' } };
       // 旧进程越过领取期限后只保留未知事实，不能让状态查询永远显示处理中。
       const abandoned = lease?.data.turnKey ? await tx.get('operations', lease.data.turnKey) : undefined;
       if (abandoned?.data.status === 'processing' && abandoned.data.generation === lease.data.generation) {
         const result = { ok: false, status: 'uncertain', messageId: abandoned.data.messageId, conversationId: abandoned.data.conversationId, reply: WECHAT_CHECK_CALENDAR_REPLY };
         await tx.put('operations', abandoned.id, { ...abandoned.data, status: 'uncertain', result, completedAt: now }, { expectedRevision: abandoned.revision });
+        await completeWechatFollowers(tx, abandoned, result, now);
         if (!await tx.get('messages', 'reply_' + abandoned.id)) await tx.put('messages', 'reply_' + abandoned.id, { role: 'assistant', conversationId: abandoned.data.conversationId, messageId: abandoned.data.messageId, text: result.reply, at: now, status: 'uncertain' });
       }
-      await shiftTurn(tx, queue, turnKey);
+      const followers = burst.followers.map(row => row.id);
+      await shiftTurns(tx, queue, [turnKey, ...followers]);
       await tx.put('leases', 'core', { generation, turnKey, until: Date.parse(now) + leaseMs }, { expectedRevision: lease?.revision || 0 });
-      await tx.put('operations', turnKey, { ...prior.data, fingerprint, status: 'processing', generation, startedAt: now }, { expectedRevision: prior.revision });
-      return { generation, now, acceptedAt: prior.data.acceptedAt };
+      await tx.put('operations', turnKey, { ...prior.data, fingerprint, status: 'processing', generation, startedAt: now, ...(followers.length ? { followers } : {}) }, { expectedRevision: prior.revision });
+      for (const row of burst.followers) {
+        await tx.put('operations', row.id, { ...row.data, status: 'processing', generation, startedAt: now, mergedInto: turnKey }, { expectedRevision: row.revision });
+      }
+      const combinedText = followers.length ? [prior.data.input.text, ...burst.followers.map(row => row.data.input.text)].join('\n') : undefined;
+      return { generation, now, acceptedAt: prior.data.acceptedAt, combinedText };
     });
   }
 
@@ -114,6 +128,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
   async function processTurn(input, turnKey, fingerprint, timing) {
     const reserved = await timing.measure('state.reserve', () => reserve(input, turnKey, fingerprint));
     if (reserved.existing) return reserved.existing;
+    if (reserved.combinedText !== undefined) input = { ...input, text: reserved.combinedText };
     const { generation, now } = reserved, { scope, conversationId } = input;
     timing.queueWait(reserved.acceptedAt, now);
     let result, state, target, session, focusControl, focus, focusBlocked = false, focusSelectionRejected = false, focusBlockedOperation, businessStarted = false, modelUnavailable = false;
@@ -226,7 +241,9 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       const current = await tx.get('operations', turnKey), lease = await tx.get('leases', 'core');
       if (current?.data.generation !== generation || lease?.data.generation !== generation) throw Error('本轮处理权已变化，未覆盖新结果');
       if(focusControl&&result.ok){await assertLeaseTx(tx,generation);const applied=await applyFocusCommand(tx,conversationId,focusControl,clock());result={...result,...applied};}
-      await tx.put('operations', turnKey, { ...current.data, status: result.status, result, completedAt: clock() }, { expectedRevision: current.revision });
+      const completedAt = clock();
+      await tx.put('operations', turnKey, { ...current.data, status: result.status, result, completedAt }, { expectedRevision: current.revision });
+      await completeWechatFollowers(tx, current, result, completedAt);
       await tx.put('messages', 'reply_' + turnKey, { role: 'assistant', conversationId, messageId: input.messageId, text: result.reply, at: clock(), status: result.status });
       await tx.put('leases', 'core', { generation, until: 0 }, { expectedRevision: lease.revision });
     }));
@@ -235,11 +252,32 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
 
   // 重启或其他工作者暂占领取权后，宿主可以继续处理已经持久接收的消息。
   async function resumeQueued(scope) {
-    const queue = await readQueue(repository, scope), queued = [];
-    for (const turn of queue.data.turns) { const row = await repository.read(scope, 'operations', turn.key); if (!row || row.data.status !== 'queued' || !row.data.input) throw Error('活动消息索引与回执不一致，请先核对'); queued.push(row); }
-    const results = [];
-    for (const row of queued) { const result = await run({ ...row.data.input, scope }, true); results.push(result); if (result.status === 'queued') break; }
+    const queue = await readQueue(repository, scope), results = [];
+    for (const turn of queue.data.turns) {
+      const row = await repository.read(scope, 'operations', turn.key);
+      if (!row?.data.input) throw Error('活动消息索引与回执不一致，请先核对');
+      // 另一个工作者或同批首条可能已领取这条消息。
+      if (row.data.status !== 'queued') continue;
+      const result = await run({ ...row.data.input, scope }, true);
+      results.push(result);
+      if (['queued', 'pending'].includes(result.status)) break;
+    }
     return results;
+  }
+
+  // 重投合并后的消息也只读它的回执，执行期间让桥接继续轮询。
+  async function existingResult(row, readLease) {
+    if (row.data.result) return json(row.data.result);
+    const { conversationId, messageId, status } = row.data;
+    if (row.data.mergedInto || row.data.followers?.length) {
+      const lease = status === 'processing' ? await readLease() : undefined;
+      if (lease?.data.generation === row.data.generation && lease?.data.until > Date.parse(clock())) {
+        if (row.data.mergedInto) return silentWechatResult(row.data, 'pending', true);
+        return { ok: true, status: 'pending', conversationId, messageId, reply: '我还在处理刚才那条，稍等一下。' };
+      }
+      if (row.data.mergedInto) return silentWechatResult(row.data, 'uncertain', false);
+    }
+    return { ok: false, status: status === 'historical' ? 'historical' : 'uncertain', conversationId, messageId, reply: status === 'historical' ? '这是一条旧消息。你可以发具体的日期，我帮你查现在的安排。' : WECHAT_CHECK_CALENDAR_REPLY };
   }
 
   // 增量同步只读消息，不调用模型或日历；游标按实际扫描结果推进。
@@ -260,9 +298,11 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         // 处理完成可能恰好发生在两次读取之间，先核对已提交的回执再判断中断。
         const latest = await repository.read(scope, 'operations', row.id);
         if (latest?.data.result && !['queued', 'processing'].includes(latest.data.status)) return json(latest.data.result);
+        if (row.data.mergedInto) return silentWechatResult(row.data, 'uncertain', false);
         return { ok: false, status: 'uncertain', conversationId, messageId, reply: WECHAT_CHECK_CALENDAR_REPLY };
       }
     }
+    if (row.data.status === 'processing' && row.data.mergedInto) return silentWechatResult(row.data, 'pending', true);
     if (['queued', 'processing'].includes(row.data.status)) return { ok: true, status: 'pending', conversationId, messageId, reply: '我还在处理刚才那条，稍等一下。' };
     if (row.data.result) return json(row.data.result);
     return { ok: false, status: row.data.status === 'historical' ? 'historical' : 'uncertain', conversationId, messageId, reply: row.data.status === 'historical' ? '这是一条旧消息。你可以发具体的日期，我帮你查现在的安排。' : WECHAT_CHECK_CALENDAR_REPLY };
@@ -274,5 +314,6 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
     const stores = createCoreStores({ modules, repository, scope });
     return { ok: true, focus: await readFocus(repository,scope,conversationId), state: effectiveSessionState(modules, session?.data, clock()), todos: await stores.seedStore.list(), reminders: await stores.reminderStore.list(), memory: await createCoreMemoryStore({ modules, repository, scope }).load() };
   }
-  return { handle: input => run(input, !deferExecution), history, status, result, resumeQueued };
+  return { handle: input => run(input, !deferExecution), history, status, result, resumeQueued,
+    breakWechatBurst: scope => wechatDebounceMs ? repository.transaction(scope, breakWechatBurst) : undefined };
 }

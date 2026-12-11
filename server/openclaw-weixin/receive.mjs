@@ -36,7 +36,8 @@ function inspectInbound(message, pairing) {
   const item = message.item_list.find(value => value?.type === 1 && typeof value?.text_item?.text === 'string');
   const transcription = message.item_list.find(value => value?.type === 3 && typeof value?.voice_item?.text === 'string');
   const text = (item?.text_item.text ?? transcription?.voice_item.text ?? '').trim();
-  return text ? { row: { id, contextToken: message.context_token, text: [...text].slice(0, 2001).join('') } } : { reason: 'text' };
+  const inputMode = !item && transcription ? { inputMode: 'voice_text' } : {};
+  return text ? { row: { id, contextToken: message.context_token, text: [...text].slice(0, 2001).join(''), ...inputMode } } : { reason: 'text' };
 }
 
 // 暴露正常的消息筛选结果，不把拒绝记录送入业务模块。
@@ -68,6 +69,7 @@ function incomingBatch(response, pairing, previous, observe) {
 export function createReceiver({ pairing, getUpdates, sendReply, bridge, readState, writeState, writeContext, observe = () => {} }) {
   const accountId = normalizeBot(pairing?.accountId); const senderId = wechatSender(pairing?.senderId);
   const start = { version: 1, accountId, senderId, cursor: '', pending: [] };
+  const inFlight = new Map();
   let running = false;
 
   // 进程恢复时再次确认状态归属，不能加载其他接收账号的队列。
@@ -77,18 +79,81 @@ export function createReceiver({ pairing, getUpdates, sendReply, bridge, readSta
       typeof value.cursor !== 'string' || value.cursor.length > maxCursor || !Array.isArray(value.pending) || value.pending.length > maxBatch ||
       !value.pending.every(row => row && /^(?:id|client):[a-zA-Z0-9_.:-]{1,160}$/.test(row.id) &&
         typeof row.contextToken === 'string' && /^[\x21-\x7e]{1,8192}$/.test(row.contextToken) &&
+        (row.inputMode === undefined || row.inputMode === 'voice_text') &&
         typeof row.text === 'string' && row.text.length > 0 && [...row.text].length <= 2001)) throw Error('STATE_ROUTE_MISMATCH');
     return value;
   }
 
   // 每次回复只使用确认的发送人和本条消息的原始上下文，客户端编号在重试间相同。
-  async function dispatch(message) {
+  async function bridgeInput(message) {
     await writeContext({ [senderId]: message.contextToken });
     const clientId = 'navi-' + createHash('sha256').update(JSON.stringify([accountId, senderId, message.id])).digest('hex').slice(0, 40);
-    await bridge({ accountId, senderId, messageId: message.id, text: message.text, send: async text => {
+    return { accountId, senderId, messageId: message.id, text: message.text, ...(message.inputMode ? { inputMode: message.inputMode } : {}), send: async text => {
       if (typeof text !== 'string' || !text.trim() || text.length > 32_000) throw Error('INVALID_REPLY');
       await sendReply({ to: senderId, text, contextToken: message.contextToken, clientId });
-    } });
+    } };
+  }
+
+  // 仅在服务确认接收后继续拉消息，本地仍保留未完成发送的记录并支持重启核对。
+  async function acceptPending(state, signal) {
+    for (const message of state.pending) {
+      if (signal?.aborted) break;
+      if (inFlight.has(message.id)) continue;
+      const { delivered } = await bridge.accept(await bridgeInput(message));
+      const flight = { status: 'processing' };
+      flight.finished = delivered.then(() => { flight.status = 'complete'; }, error => {
+        flight.status = 'failed';
+        flight.error = error;
+      });
+      inFlight.set(message.id, flight);
+    }
+  }
+
+  // 只移除已经完成发送或合并为静默回执的队首。发送失败仍从原消息编号恢复。
+  async function flushDelivered(state) {
+    const index = state.pending.findIndex(message => inFlight.get(message.id)?.status !== 'complete');
+    const count = index === -1 ? state.pending.length : index;
+    const head = state.pending[count];
+    const firstUnsent = inFlight.get(head?.id);
+    if (count) {
+      const remaining = { ...state, pending: state.pending.slice(count) };
+      await writeState(remaining);
+      for (const message of state.pending.slice(0, count)) inFlight.delete(message.id);
+      state = remaining;
+    }
+    if (firstUnsent?.status === 'failed') {
+      inFlight.delete(head.id);
+      throw firstUnsent.error;
+    }
+    return state;
+  }
+
+  // 独立通道在上一条等待回复期间继续长轮询，游标和新消息一起落盘。
+  async function tickAccepted(state, signal) {
+    state = await flushDelivered(state);
+    await acceptPending(state, signal);
+    state = await flushDelivered(state);
+    if (signal?.aborted) return;
+    if (state.pending.length >= maxBatch) {
+      await inFlight.get(state.pending[0].id)?.finished;
+      await flushDelivered(state);
+      return;
+    }
+    const next = incomingBatch(await getUpdates(state.cursor), pairing, state.cursor, observe);
+    if (signal?.aborted) return;
+    state = await flushDelivered(state);
+    const existing = new Set(state.pending.map(message => message.id));
+    const added = next.pending.filter(message => !existing.has(message.id));
+    while (state.pending.length + added.length > maxBatch) {
+      await inFlight.get(state.pending[0].id)?.finished;
+      state = await flushDelivered(state);
+    }
+    if (state.cursor !== next.cursor || added.length) {
+      state = { ...state, cursor: next.cursor, pending: [...state.pending, ...added] };
+      await writeState(state);
+    }
+    await acceptPending(state, signal);
+    await flushDelivered(state);
   }
 
   // 既有 Navi 日志处理业务幂等；这里等待成功再完成队列条目，异常保留以便恢复。
@@ -98,6 +163,7 @@ export function createReceiver({ pairing, getUpdates, sendReply, bridge, readSta
     try {
       let state = restore(await readState());
       if (signal?.aborted) return;
+      if (typeof bridge.accept === 'function') return await tickAccepted(state, signal);
       if (state.pending.length === 0) {
         const next = incomingBatch(await getUpdates(state.cursor), pairing, state.cursor, observe);
         if (signal?.aborted) return;
@@ -108,7 +174,7 @@ export function createReceiver({ pairing, getUpdates, sendReply, bridge, readSta
       }
       for (const message of state.pending) {
         if (signal?.aborted) return;
-        await dispatch(message);
+        await bridge(await bridgeInput(message));
         state = { ...state, pending: state.pending.slice(1) };
         await writeState(state);
       }

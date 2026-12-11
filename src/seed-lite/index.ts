@@ -255,7 +255,7 @@ export function isSeedLiteReminder(item: SeedLiteItem): boolean {
   return Boolean(item.reminderAt || (item.reminderAtStart === true && item.startTime && item.recurrence));
 }
 
-export function formatSeedLiteReminderTime(item: SeedLiteItem): string {
+export function formatSeedLiteReminderTime(item: Pick<SeedLiteItem, 'reminderAt' | 'reminderAtStart' | 'startTime' | 'recurrence'>): string {
   if (item.reminderAt) return item.reminderAt;
   if (item.reminderAtStart === true && item.startTime && item.recurrence) return `${formatRecurrenceRule(item.recurrence)} ${item.startTime}`;
   return "";

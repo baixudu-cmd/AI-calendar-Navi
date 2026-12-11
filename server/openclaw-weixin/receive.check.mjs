@@ -95,3 +95,36 @@ test('iLink 的相邻 64 位十进制编号不会被 JavaScript 舍入并吞掉�
   assert.deepEqual(fixture.jobs.map(row => row.messageId), ['id:' + first, 'id:' + second]);
   assert.notEqual(fixture.receipts[0].clientId, fixture.receipts[1].clientId);
 });
+
+test('独立通道在第一条等待回复时继续拉取，持久保留未完成消息与语音来源', async () => {
+  const fixture = syntheticPorts([]);
+  const jobs = [], deliveries = [];
+  const voice = textMessage({ message_id: 19, item_list: [{ type: 3, voice_item: { text: '下午四点' } }] });
+  const batches = [[textMessage()], [textMessage({ message_id: 18 }), voice], []];
+  const bridge = Object.assign(fixture.ports.bridge, {
+    async accept(input) {
+      jobs.push([input.messageId, input.inputMode]);
+      const { promise, resolve } = Promise.withResolvers();
+      deliveries.push(resolve);
+      assert.ok(fixture.stored().pending.some(row => row.id === input.messageId));
+      return { delivered: promise };
+    },
+  });
+  const tick = createReceiver({ ...fixture.ports, bridge, async getUpdates(cursor) {
+    fixture.polls.push(cursor);
+    const msgs = batches.shift();
+    return { ret: 0, get_updates_buf: 'next-' + batches.length, msgs };
+  } });
+  await tick();
+  assert.deepEqual(jobs, [['id:17', undefined]]);
+  await tick();
+  assert.deepEqual(fixture.polls, ['', 'next-2']);
+  assert.deepEqual(jobs, [['id:17', undefined], ['id:18', undefined], ['id:19', 'voice_text']]);
+  assert.equal(fixture.stored().pending.length, 3);
+  deliveries[1]();
+  deliveries[2]();
+  deliveries[0]();
+  await tick();
+  assert.deepEqual(fixture.stored().pending, []);
+  assert.equal(jobs.length, 3);
+});

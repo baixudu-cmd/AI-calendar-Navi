@@ -3,11 +3,19 @@ import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const marker = "// NAVI_DIRECT_BRIDGE_V1";
+const oldMarker = "// NAVI_DIRECT_BRIDGE_V1";
+const marker = "// NAVI_DIRECT_BRIDGE_V2";
 
 // 仅在鉴权、路由和上下文保存之后插入；上游结构变化时拒绝修改。
 export function patchWeixinProcessMessage(source) {
   if (source.includes(marker)) return source;
+  // 已安装 V1 时只升级原来的直连调用，不重复插入分支。
+  if (source.includes(oldMarker)) {
+    const current = "const bridge = await import(process.env.NAVI_DIRECT_BRIDGE_MODULE);\n    await bridge.handleDirectWeixinMessage({";
+    if (source.split(oldMarker).length !== 2 || source.split(current).length !== 2) throw new Error("已安装的微信直连结构变化，未升级。");
+    return source.replace(oldMarker, marker).replace(current,
+      "const bridge = await import(process.env.NAVI_DIRECT_BRIDGE_MODULE);\n    await (bridge.acceptDirectWeixinMessage ?? bridge.handleDirectWeixinMessage)({");
+  }
   const anchor = /^[ \t]*const humanDelay = deps\.channelRuntime\.reply\.resolveHumanDelayConfig\(deps\.config, route\.agentId\);/gm;
   const matches = [...source.matchAll(anchor)];
   if (matches.length !== 1) throw new Error("微信插件入口结构变化，未安装直连。");
@@ -20,7 +28,7 @@ export function patchWeixinProcessMessage(source) {
   ${marker}
   if (process.env.NAVI_DIRECT_BRIDGE_MODULE && route.agentId === process.env.NAVI_DIRECT_AGENT_ID) {
     const bridge = await import(process.env.NAVI_DIRECT_BRIDGE_MODULE);
-    await bridge.handleDirectWeixinMessage({
+    await (bridge.acceptDirectWeixinMessage ?? bridge.handleDirectWeixinMessage)({
       accountId: deps.accountId,
       senderId,
       messageId: full.message_id,

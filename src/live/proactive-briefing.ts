@@ -3,7 +3,7 @@
 import { buildSeedLiteStatePatch } from "../agent-api/todo-inbox.js";
 import type { DeterministicCalendarAdapter } from "../calendar-api/index.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
-import { formatCalendarDateLabel, formatCalendarEventLine } from "../reply/event-format.js";
+import { formatBriefingEventLine, formatCalendarDateLabel } from "../reply/event-format.js";
 import type { SeedLiteItem, SeedLiteStore } from "../seed-lite/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import type { ShortTermState } from "../state/index.js";
@@ -23,6 +23,7 @@ export type ProactiveBriefingInput = {
   mode: ProactiveMode;
   today: string;
   now: string;
+  timezone?: string;
   calendar: DeterministicCalendarAdapter;
   store: ProactiveMessageStore;
   commit?: boolean;
@@ -120,9 +121,10 @@ async function runDailyBriefing(input: ProactiveBriefingInput): Promise<Proactiv
 
   const title = `${input.mode === "morning" ? "早报" : "晚报"}｜${formatCalendarDateLabel(targetDate)}`;
   const eventLines = events.length
-    ? events.map((event, index) => formatCalendarEventLine(event, index + 1, { fallbackDate: targetDate }))
+    ? events.map((event, index) => formatBriefingEventLine(event, index + 1, targetDate, input))
     : [input.mode === "morning" ? "今天没有日程。" : "明天没有安排日程。"];
-  const message = [title, ...eventLines, watchlistSection].filter(Boolean).join("\n");
+  const message = [[title, ...eventLines].join("\n"), watchlistSection].filter(Boolean)
+    .join(input.presentation === 'wechat' ? '\n\n' : '\n');
   const delivery = await deliverProactiveMessage(input, { key, message, mode: input.mode });
   if (!delivery.ok) return { ok: false, mode: input.mode, sent: false, deliveryMode: delivery.mode, message: `没有发送成功：${delivery.message}` };
 
@@ -134,7 +136,7 @@ async function runDailyBriefing(input: ProactiveBriefingInput): Promise<Proactiv
 function formatWatchlistSection(input:ProactiveBriefingInput, seedItems:SeedLiteItem[]):string {
   const overview = buildStatusOverview({
     state:{...(input.pendingState || {}),...buildSeedLiteStatePatch(seedItems)},seedItems,
-    today:input.today,now:input.now,presentation:input.presentation,
+    today:input.today,now:input.now,presentation:input.presentation,timezone:input.timezone,
   });
   if (overview === "现在我这里没有挂起的待处理事项。") return "";
   return input.presentation === 'wechat' ? overview : ["待处理工作台：", overview].join("\n");

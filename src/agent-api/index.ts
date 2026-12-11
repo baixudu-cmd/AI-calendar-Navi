@@ -38,6 +38,7 @@ import { protectIncomingMessage } from "../entry/index.js";
 import { runDecisionLoop } from "../loop/index.js";
 import { formatCalendarEventLine, formatUnchangedUpdateReply } from "../reply/event-format.js";
 import { buildActionReply, WECHAT_CHECK_CALENDAR_REPLY } from "../reply/index.js";
+import { formatMobileTodoList, isMobileTodoListRequest } from '../watchlist-pullback/mobile-list.js';
 import { buildSettingsSummary } from "../settings-summary/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import { briefingItemStateFromCalendarEvent, lastEventStateFromCalendarEvent } from "../state/calendar-event.js";
@@ -172,6 +173,11 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     if (input.media) {
     return handleMediaRequest(input.media, requestId, input, input.imageDraftParser, protectedInput.message.text, trace);
   }
+    if (input.presentation === 'wechat' && isMobileTodoListRequest(protectedInput.message.text)) {
+        const seedItems = input.seedStore ? await input.seedStore.list() : input.state.snapshot().seed_items || [];
+        return { ok: true, actionType: 'status_overview', requestId,
+            reply: formatMobileTodoList(seedItems, { expand: true, now: input.now, timezone: input.timezone }) };
+    }
     // 只把上一轮未执行的整段交代续到时间补充上。历史记录仍保存本轮原话。
     const openGroup = input.messageId ? openGroupReply(protectedInput.message.text,input.state.snapshot(),input.now,input.timezone) : undefined;
     if (openGroup && 'ambiguous' in openGroup) return {ok:true,reply:openGroup.titles.map(t=>'“'+t+'”').join('、')+'，你说的是哪一场？',actionType:'clarify',requestId};
@@ -634,6 +640,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
             date: loopResult.action.date,
             today: input.today || todayInShanghai(),
             now: input.now,
+            timezone: input.timezone,
             state: input.state,
             calendar: input.calendar,
             seedStore: input.seedStore,
@@ -662,6 +669,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
                 presentation: input.presentation,
                 state: input.state.snapshot(),
                 now: input.now,
+                timezone: input.timezone,
                 seedItems,
             }) + (reminderStatus ? "\n" + reminderStatus : ""),
             actionType: "status_overview",

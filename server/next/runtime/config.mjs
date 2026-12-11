@@ -4,6 +4,7 @@ import { constants } from 'node:fs';
 import path from 'node:path';
 import { runtimeRoles } from './roles.mjs';
 import { portalAddress } from '../portal/contracts.mjs';
+import { MAX_WECHAT_DEBOUNCE_MS } from '../core/wechat-burst.mjs';
 import { parse } from 'dotenv';
 
 // 配置错误只公开字段名称，不能携带字段值或文件正文。
@@ -79,7 +80,13 @@ export function validateConfig(config) {
     if (config.wechat.maxAgeMs !== undefined && (!Number.isSafeInteger(config.wechat.maxAgeMs) || config.wechat.maxAgeMs < 1000 || config.wechat.maxAgeMs > 900000)) invalid('wechat.maxAgeMs');
   }
   if (config.credentialDelivery !== undefined) { fields(config.credentialDelivery, ['type', 'directory'], 'credentialDelivery'); if (config.credentialDelivery.type !== 'private-spool') invalid('credentialDelivery.type'); absolute(config.credentialDelivery.directory, 'credentialDelivery.directory'); }
-  if (config.queue !== undefined) { fields(config.queue, ['intervalMs','concurrency'], 'queue'); if (config.queue.concurrency !== undefined && (!Number.isSafeInteger(config.queue.concurrency)||config.queue.concurrency<1||config.queue.concurrency>32)) invalid('queue.concurrency'); if (!Number.isSafeInteger(config.queue.intervalMs) || config.queue.intervalMs < 100 || config.queue.intervalMs > 60000) invalid('queue.intervalMs'); }
+  if (config.queue !== undefined) {
+    fields(config.queue, ['intervalMs', 'concurrency', 'wechatDebounceMs'], 'queue');
+    const { intervalMs, concurrency, wechatDebounceMs } = config.queue;
+    if (concurrency !== undefined && (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 32)) invalid('queue.concurrency');
+    if (intervalMs !== undefined && (!Number.isSafeInteger(intervalMs) || intervalMs < 100 || intervalMs > 60000)) invalid('queue.intervalMs');
+    if (wechatDebounceMs !== undefined && (!Number.isSafeInteger(wechatDebounceMs) || wechatDebounceMs < 0 || wechatDebounceMs > MAX_WECHAT_DEBOUNCE_MS)) invalid('queue.wechatDebounceMs');
+  }
   if (config.reminders !== undefined) {
     fields(config.reminders, ['enabled', 'workerId', 'maxPerTick', 'reconcileIntervalMs'], 'reminders');
     if(config.reminders.reconcileIntervalMs!==undefined&&(!Number.isSafeInteger(config.reminders.reconcileIntervalMs)||config.reminders.reconcileIntervalMs<1000||config.reminders.reconcileIntervalMs>3600000))invalid('reminders.reconcileIntervalMs');

@@ -113,15 +113,16 @@ export function createDirectMessageJournal(options: JournalOptions) {
     },
 
     // 回复先落盘，发送确认后才标记 sent，删除已送达正文以减少持久化内容。
-    update(key: string, status: "reply_ready" | "sent", reply?: string): Promise<void> {
+    update(key: string, status: "reply_ready" | "sent" | "silent", reply?: string): Promise<void> {
       return serial(async () => {
         const previous = records.get(key);
-        if (!previous || (status === "reply_ready" ? previous.status !== "processing" : previous.status !== "reply_ready")) {
+        if (!previous || previous.status !== (status === "sent" ? "reply_ready" : "processing")) {
           throw new DirectMessageJournalError();
         }
-        const record: JournalRecord = status === "sent"
-          ? { createdAt: previous.createdAt, status, sentAt: options.now() }
-          : { createdAt: previous.createdAt, status, reply: reply! };
+        // 已确认由首条统一回复的消息可以直接结束，恢复后也不会发送空消息。
+        const record: JournalRecord = status === "reply_ready"
+          ? { createdAt: previous.createdAt, status, reply: reply! }
+          : { createdAt: previous.createdAt, status: "sent", sentAt: options.now() };
         if (!validRecord(record)) throw new DirectMessageJournalError();
         const next = new Map(records);
         next.set(key, record);

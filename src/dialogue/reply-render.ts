@@ -5,6 +5,7 @@ import { naturalDateLabel, formatCalendarEventDetail, formatCalendarQueryLabel }
 import { formatCreatedEventList, formatVerifiedCalendarReceipt, WECHAT_CHECK_CALENDAR_REPLY, WECHAT_EXPIRED_PLAN_REPLY } from '../reply/index.js';
 import { projectDialogueFacts } from './reply-facts.js';
 import { participantLookup } from './participant-query.js';
+import { formatMobileTodoList } from '../watchlist-pullback/mobile-list.js';
 import type { DialogueReplyInput, ReplyFact, ReplyProjection } from './reply-types.js';
 
 const ORDINARY_RECEIPTS = new Set(['create_event', 'create_events', 'update_event']);
@@ -149,7 +150,10 @@ function pendingLines(facts: ReplyProjection, input: DialogueReplyInput): string
    else lines.push((preview.operation==='save'?'准备记住：':'准备撤回：')+preview.description+'。'+(preview.operation==='save'?'尚未保存':'尚未撤回')+'，等你确认。');
   }
   const onlyCurrentQuestion=input.actionTypes.every(type=>['clarify','create_and_clarify'].includes(type)),currentDraft=input.state.pending_clarification?.createDraft;
-  if (!onlyCurrentQuestion&&facts.todos.length) lines.push(`还有待办没排期：\n${facts.todos.map(item=>todoDetail(item,input)).join('\n')}`);
+  if (!onlyCurrentQuestion && facts.todos.length) {
+    lines.push(input.presentation === 'wechat' ? formatMobileTodoList(facts.todos, input)
+      : `还有待办没排期：\n${facts.todos.map(item => todoDetail(item, input)).join('\n')}`);
+  }
   for (const pending of facts.pending) {
     if(onlyCurrentQuestion&&currentDraft&&(pending.title!==currentDraft.title||pending.date!==currentDraft.date))continue;
     if (!pending.title) continue;

@@ -156,6 +156,7 @@
   "tool-contract/validator.js",
   "watchlist-pullback/groups.js",
   "watchlist-pullback/index.js",
+  "watchlist-pullback/mobile-list.js",
   "wechat-reminder/event-reference.js",
   "wechat-reminder/index.js",
   "wechat-reminder/local-clock.js",

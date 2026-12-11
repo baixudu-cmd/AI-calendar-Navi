@@ -18,6 +18,8 @@ export type DirectBridgeOptions = {
   url: string;
   secret: string;
   fetch?: typeof globalThis.fetch;
+  statusFetch?: typeof globalThis.fetch;
+  uncertainReply?: string;
   timeoutMs?: number;
   maxEntries?: number;
   ttlMs?: number;
@@ -40,6 +42,7 @@ export function createDirectWeixinBridge(options: DirectBridgeOptions) {
   const ttlMs = positiveInteger(options.ttlMs, 86_400_000);
   const timeoutMs = positiveInteger(options.timeoutMs, 120_000);
   const now = options.now || Date.now;
+  const uncertainReply = options.uncertainReply || UNCERTAIN_REPLY;
   const fetchImpl = options.fetch || globalThis.fetch;
   if (options.journalPath !== undefined && !options.journalPath.trim()) throw new Error("消息记录文件路径不能为空。");
   const journal = options.journalPath ? createDirectMessageJournal({ path: options.journalPath, maxEntries, ttlMs, now }) : undefined;
@@ -79,16 +82,21 @@ export function createDirectWeixinBridge(options: DirectBridgeOptions) {
             outcome = "duplicate";
             return;
           }
-          // 中断留下的 processing 无法判断是否已写入，只发送核对提示，绝不重跑。
-          record.reply = saved.record.status === "reply_ready" ? saved.record.reply : UNCERTAIN_REPLY;
-          if (saved.record.status === "processing") outcome = "unconfirmed";
+          if (saved.record.status === "reply_ready") record.reply = saved.record.reply;
+          // 已接入回执查询的入口可以恢复轮询，绝不重发写入请求。
+          if (saved.record.status === "processing" && !options.statusFetch) {
+            record.reply = uncertainReply;
+            outcome = "unconfirmed";
+          }
         }
         if (record.reply === undefined) {
           const controller = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
             const request = (async () => {
-              const response = await fetchImpl(url, {
+              const resumed = saved && !saved.isNew;
+              const fetchReceipt = resumed ? options.statusFetch! : fetchImpl;
+              const response = await fetchReceipt(url, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify({
@@ -99,6 +107,8 @@ export function createDirectWeixinBridge(options: DirectBridgeOptions) {
               });
               if (!response.ok) throw new Error("Navi 入口暂不可用。");
               const body = await response.json();
+              if (options.statusFetch && typeof body?.ok === "boolean" && body?.delivery === "silent"
+                && body.reply === "" && ["pending", "complete", "failed", "uncertain"].includes(body.status)) return "";
               if (typeof body?.ok !== "boolean" || typeof body?.reply !== "string" || !body.reply || body.reply.length > 32_000) {
                 throw new Error("Navi 入口响应不合法。");
               }
@@ -110,11 +120,18 @@ export function createDirectWeixinBridge(options: DirectBridgeOptions) {
             ]);
           } catch {
             // 请求可能已写入日历，不能因超时或响应丢失再次发起同一操作。
-            record.reply = UNCERTAIN_REPLY;
+            record.reply = uncertainReply;
             outcome = "unconfirmed";
           } finally {
             if (timer) clearTimeout(timer);
           }
+        }
+        if (record.reply === "") {
+          if (journal) await journal.update(key, "silent");
+          record.createdAt = now();
+          record.sent = true;
+          outcome = "merged";
+          return;
         }
         if (journal && saved?.record.status !== "reply_ready") await journal.update(key, "reply_ready", record.reply!);
         await input.send(record.reply!);

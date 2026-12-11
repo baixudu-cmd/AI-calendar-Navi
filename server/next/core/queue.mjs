@@ -26,11 +26,18 @@ export async function enqueueTurn(tx, key, acceptedSequence) {
   if (queue.data.turns.some(turn => turn.key === key)) return;
   if (queue.data.turns.length >= MAX_PENDING) throw Error('待处理消息较多，请稍后再交代');
   const turns = [...queue.data.turns, { key, acceptedSequence }].sort((a, b) => a.acceptedSequence - b.acceptedSequence);
-  await tx.put(COLLECTION, ID, { turns }, { expectedRevision: queue.revision });
+  await tx.put(COLLECTION, ID, { ...queue.data, turns }, { expectedRevision: queue.revision });
 }
 
-// 领取只移除队首，其他实例不能越过先收到的消息。
-export async function shiftTurn(tx, queue, key) {
-  if (queue.data.turns[0]?.key !== key) throw Error('处理顺序已变化，未跳过原交代');
-  await tx.put(COLLECTION, ID, { turns: queue.data.turns.slice(1) }, { expectedRevision: queue.revision });
+// 帐号指令可能在队列外完成，用队列版本给前后的聊天文字分段。
+export async function breakWechatBurst(tx) {
+  const queue = await tx.get(COLLECTION, ID);
+  if (!queue?.data.turns.length) return;
+  await tx.put(COLLECTION, ID, { ...queue.data, wechatBarrier: queue.revision }, { expectedRevision: queue.revision });
+}
+
+// 只允许原子领取队首连续的消息，其他工作者不能跳过先到的交代。
+export async function shiftTurns(tx, queue, keys) {
+  if (!keys.length || keys.some((key, index) => queue.data.turns[index]?.key !== key)) throw Error('处理顺序已变化，未跳过原交代');
+  await tx.put(COLLECTION, ID, { ...queue.data, turns: queue.data.turns.slice(keys.length) }, { expectedRevision: queue.revision });
 }

@@ -1,6 +1,7 @@
 // 日程展示格式器：把日历 adapter 返回的稳定日期、时间和标题转成用户可读文本。
 
 import type { ReplyPresentation } from '../dialogue/reply-types.js';
+import { calendarDayInterval, calendarEventInterval } from '../calendar/time-interval.js';
 
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
 
@@ -76,6 +77,21 @@ export function formatCalendarEventLine(
   options: CalendarEventFormatOptions = {},
 ): string {
   return `${index}. ${formatCalendarEventDetail(event, options)}`;
+}
+
+// 日报标题已有日期，同一天的日程只显示开始钟点。跨日项目保留明确日期。
+export function formatBriefingEventLine(event: CalendarEventForReply, index: number, day: string, options: CalendarEventFormatOptions): string {
+  if (options.presentation !== 'wechat') return formatCalendarEventLine(event, index, { fallbackDate: day });
+  const start = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::00)?$/u.exec(event.start || '');
+  if (start?.[1] === day && (!event.end || event.end.startsWith(day + ' ') || event.end.startsWith(day + 'T'))) {
+    return `${index}. ${start[2]} ${event.title}`;
+  }
+  if (event.start === day) {
+    const dayInterval = calendarDayInterval(day);
+    const eventInterval = calendarEventInterval({ start: day, end: event.end });
+    if (dayInterval && (!event.end || eventInterval?.endMinute === dayInterval.endMinute)) return `${index}. 全天 ${event.title}`;
+  }
+  return formatCalendarEventLine(event, index, { ...options, fallbackDate: day, natural: true });
 }
 
 // 只把 adapter 的结构化日期时间转成中文日期；不从自然语言里猜时间。
