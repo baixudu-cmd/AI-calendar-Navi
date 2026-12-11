@@ -15,6 +15,7 @@ export type {ClarifyEventDraft} from "./clarify-draft.js";
 import {normalizeDialogueAction,normalizeDialogueQuery,type DialogueAction} from "../dialogue/contracts.js";
 import {normalizeTodoConstraints,type TodoConstraints} from "./todo-constraints.js";
 import {normalizeTodoNotes} from "./todo-notes.js";
+import { normalizeTodoReminderAt } from "./todo-reminder.js";
 import {normalizeRangeAction,type RangePlanningAction,type RangeConfirmAction} from "./range-plan.js";
 import { hasValidEventParameterShape } from "./event-parameters.js";
 import { businessQuestionForMissing, isBusinessSettingsTopic, normalizeBusinessMissing } from "../business-scope/index.js";
@@ -174,6 +175,7 @@ export type CalendarAction =
       preferredWindow?: SchedulePreferredWindow;
       startTime?: string;
       recurrence?: RecurrenceRuleDraft;
+      reminderAt?: string;
       reminderAtStart?: boolean;
     }
   | { type: "manage_todos"; operation: "list"; limit?: number }
@@ -617,6 +619,8 @@ function normalizeInternalRememberTodo(value: Record<string, unknown>): Contract
   if (value.startTime !== undefined && (!isNonEmptyString(value.startTime) || !isValidTime(value.startTime))) return clarify(["startTime"]);
   const recurrence = normalizeRecurrenceRule(value.recurrence, typeof value.date === "string" ? value.date : undefined);
   if (value.recurrence !== undefined && !recurrence) return clarify(["recurrence"]);
+  const reminderAt = normalizeTodoReminderAt(value.reminderAt);
+  if (value.reminderAt !== undefined && (!reminderAt || recurrence)) return clarify(["reminderAt"]);
   return {
     ok: true,
     action: {
@@ -629,6 +633,7 @@ function normalizeInternalRememberTodo(value: Record<string, unknown>): Contract
       ...(isSchedulePreferredWindow(value.preferredWindow) ? { preferredWindow: value.preferredWindow } : {}),
       ...(isNonEmptyString(value.startTime) && isValidTime(value.startTime) ? { startTime: value.startTime } : {}),
       ...(recurrence ? { recurrence } : {}),
+      ...(reminderAt ? { reminderAt } : {}),
       ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
     },
   };
@@ -745,12 +750,14 @@ function normalizeItemNumbersField(value: unknown): { itemNumbers?: number[] } {
 function normalizeTodoPatch(value: Record<string, unknown>): TodoPatch | null {
   const notes=normalizeTodoNotes(value);if(!notes)return null;
   const constraints=normalizeTodoConstraints(value,true);if(!constraints)return null;
+  const reminderAt = normalizeTodoReminderAt(value.reminderAt);
+  if (value.reminderAt !== undefined && (!reminderAt || value.clearReminder === true)) return null;
   const patch: TodoPatch = {
     ...notes,
     ...constraints,
     ...(isNonEmptyString(value.title) ? { title: value.title.trim() } : {}),
     ...(isNonEmptyString(value.targetDate) && isValidDate(value.targetDate) ? { targetDate: value.targetDate } : {}),
-    ...(isNonEmptyString(value.reminderAt) ? { reminderAt: value.reminderAt.trim() } : {}),
+    ...(reminderAt ? { reminderAt } : {}),
     ...(value.clearReminder === true ? { clearReminder: true } : {}),
   };
   return Object.keys(patch).length > 0 ? patch : null;

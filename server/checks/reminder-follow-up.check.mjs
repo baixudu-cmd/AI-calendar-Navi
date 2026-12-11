@@ -7,15 +7,17 @@ import { createWechatVerifier, signWechatEnvelope } from '../next/channels/wecha
 import { applyPatch } from '../next/connectors/mutations.mjs';
 import { loadLegacyCore } from '../next/core/legacy-loader.mjs';
 import { createNaviCore } from '../next/core/service.mjs';
+import { createCoreStores } from '../next/core/stores.mjs';
 import { createReminderWorker } from '../next/delivery/reminders.mjs';
 import { createMemoryRepository } from '../next/persistence/memory.mjs';
 
 const modules = await loadLegacyCore(fileURLToPath(new URL('../next/legacy/', import.meta.url)));
 const scope = { tenantId: 'synthetic', userId: 'reminder-tests' }, zone = 'Asia/Shanghai';
 const eventId = 'evt_' + 'e'.repeat(64), secret = 'synthetic-only-reminder-channel-secret';
+const todoTitle = '把彩排表发给美术组', otherTodoTitle = '把彩排表发给灯光组';
 
 // 每组用独立的账户、签名和日历，保存所有写入与发送次数。
-async function fixture({ acknowledged = true, sourceKind = 'event', capture } = {}) {
+async function fixture({ acknowledged = true, sourceKind = 'event', capture, todo = false } = {}) {
   let now = Date.parse('2026-12-11T13:45:00+08:00');
   const clock = () => new Date(now).toISOString(), advance = minutes => { now += minutes * 60000; };
   const repository = createMemoryRepository(), sends = [], writes = [], decisions = [], seen = [];
@@ -56,9 +58,15 @@ async function fixture({ acknowledged = true, sourceKind = 'event', capture } = 
   };
   await repository.transaction(scope, async tx=>{
     await tx.put('core_user','reminder_owner',{mode:'candidate',epoch:'epoch-1',route:{bindingId:'owner'}});
-    await tx.put('core_user','reminders',{jobs:modules.reminders.buildWechatReminderJobs(original,[15],{timezone:zone,leadSource:'explicit'}),series:[]});
+    if (!todo) await tx.put('core_user','reminders',{jobs:modules.reminders.buildWechatReminderJobs(original,[15],{timezone:zone,leadSource:'explicit'}),series:[]});
     await tx.put('calendar-references',eventId,{calendarId:'source-calendar',kind:sourceKind,deleted:false});
   });
+  const { seedStore } = createCoreStores({ modules, repository, scope, clock, timezone: zone, todoRemindersEnabled: todo });
+  let remindedSeed;
+  if (todo) {
+    remindedSeed = await seedStore.add({ title: todoTitle, reminderAt: '2026-12-11 13:46', createdAt: clock(), sourceText: todoTitle });
+    await seedStore.add({ title: otherTodoTitle, createdAt: clock(), sourceText: otherTodoTitle });
+  }
   const verify = createWechatVerifier({ secrets:async()=>secret, clock:()=>now });
   const identity = {
     async assertStoredScope(_scope,{authorization}) { assert.equal(authorization.id,'owner'); return true; },
@@ -83,11 +91,11 @@ async function fixture({ acknowledged = true, sourceKind = 'event', capture } = 
     return {model:'synthetic',choices:[{index:0,finish_reason:'tool_calls',message:{role:'assistant',content:null,tool_calls:[{id:'call-'+seen.length,type:'function',function:{name:'select_'+name.replaceAll('.','_'),arguments:JSON.stringify(args)}}]}}]};
   };
   const turn = (messageId,text,{conversationId='default',binding='owner'}={})=>{
-    const core = createNaviCore({modules,repository,calendarDirectory:directory,clock,complete});
+    const core = createNaviCore({modules,repository,calendarDirectory:directory,clock,complete,todoRemindersEnabled:todo});
     const envelope = signWechatEnvelope({receivingAccountId:'qa-bot',platformUserId:binding,conversationId,messageId,text,timestamp:now},secret);
     return createApplication({core,identity}).request({action:'wechat_message',input:{envelope}});
   };
-  return {advance,worker,turn,decisions,seen,sends,writes,repository,getEvent:()=>current,changeEvent:patch=>{current={...current,...patch};}};
+  return {advance,worker,turn,decisions,seen,sends,writes,repository,seedStore,remindedSeed,getEvent:()=>current,changeEvent:patch=>{current={...current,...patch};}};
 }
 
 test('真实发送回执可以续接原日历改期，未发送的提醒不提供目标',async()=>{
@@ -137,6 +145,68 @@ test('取消会议先回读并等待确认，改过的源事项不能用旧预�
       assert.equal(confirmed.ok,true,JSON.stringify(confirmed));
       assert.deepEqual(f.writes,['delete']);
     }
+  }
+});
+
+test('微信待办提醒送达后可顺延和完成，保留其他待办与未办约会', async () => {
+  const f = await fixture({ todo: true });
+  f.decisions.push(['assistant.clarify', { missing: ['startTime'], question: '哪会儿开始？',
+    createDraft: { title: '排练室复查', date: '2026-12-12', preferredWindow: 'afternoon' } }]);
+  const asked = await f.turn('unrelated-appointment', '明天下午排练室复查');
+  assert.equal(asked.actionType, 'clarify');
+  f.advance(1);
+  assert.equal((await f.worker().tick(scope)).sent, 1);
+  f.decisions.push(context => {
+    assert.equal(context.lastTodoReminder.title, todoTitle);
+    assert.equal(context.specialActionAvailability.snooze, true);
+    assert.ok(context.conversation.pending.some(item => item.draft.title === '排练室复查'));
+    return ['calendar.snooze_reminder', { minutes: 30, evidence: '半小时' }];
+  });
+  const snoozed = await f.turn('todo-snooze', '晚半小时再提醒我');
+  assert.equal(snoozed.ok, true, JSON.stringify(snoozed));
+  assert.match(snoozed.reply, /14:16.*再提醒/);
+  const repeated = await f.turn('todo-snooze', '晚半小时再提醒我');
+  assert.equal(repeated.reply, snoozed.reply);
+  f.advance(1);
+  f.decisions.push(['calendar.snooze_reminder', { minutes: 30, evidence: '半小时' }]);
+  const followAgain = await f.turn('todo-snooze-again', '还是晚半小时再提醒');
+  assert.match(followAgain.reply, /14:16.*再提醒/);
+  const pendingJobs = () => f.repository.read(scope, 'core_user', 'reminders').then(row => row.data.jobs.filter(job => job.status === 'pending'));
+  assert.deepEqual((await pendingJobs()).map(job => job.todo.seedId), [f.remindedSeed.seedId]);
+  f.decisions.push(context => {
+    assert.equal(context.specialActionAvailability.finishTodoReminder, true);
+    return ['todo.finish_reminder', { operation: 'complete' }];
+  });
+  const completed = await f.turn('todo-complete', '刚刚搞定了');
+  assert.equal(completed.ok, true, JSON.stringify(completed));
+  assert.match(completed.reply, new RegExp(todoTitle));
+  assert.deepEqual((await f.seedStore.list()).map(item => item.title), [otherTodoTitle]);
+  assert.deepEqual(await pendingJobs(), []);
+  assert.deepEqual(f.writes, []);
+  f.advance(45);
+  await f.worker().tick(scope);
+  assert.equal(f.sends.length, 1);
+});
+
+test('结果未知、其他会话或绑定、已变化的待办提醒不能被接话核销', async () => {
+  const cases = [
+    { acknowledged: false }, { acknowledged: true, conversationId: 'other' },
+    { acknowledged: true, binding: 'another-wechat-user' }, { acknowledged: true, moved: true },
+  ];
+  for (const { acknowledged, conversationId, binding, moved } of cases) {
+    const f = await fixture({ todo: true, acknowledged });
+    f.advance(1);
+    await f.worker().tick(scope);
+    if (moved) await f.seedStore.update([f.remindedSeed.seedId], { reminderAt: '2026-12-11 15:00' });
+    f.decisions.push(context => {
+      assert.equal(context.lastTodoReminder, undefined);
+      assert.equal(context.specialActionAvailability.finishTodoReminder, false);
+      return ['todo.finish_reminder', { operation: 'complete' }];
+    }, ['assistant.clarify', { missing: ['target'], question: '你说的是哪件事？' }]);
+    const result = await f.turn('wrong-reminder', '搞定了', { conversationId, binding });
+    assert.equal(result.actionType, 'clarify', JSON.stringify(result));
+    assert.equal((await f.seedStore.list()).length, 2);
+    assert.deepEqual(f.writes, []);
   }
 });
 

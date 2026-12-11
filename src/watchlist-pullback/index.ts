@@ -6,16 +6,17 @@ export type AdvanceWatchlistPullbackInput = {
   seedStore?: SeedLiteStore;
   seedItems: SeedLiteItem[];
   today: string;
+  preserveActive?: boolean;
 };
 
-// 推进过期待安排/待提醒事项的拉回状态：当天最多记一次，两次后自动进入搁置区。
+// 过期待办每天最多记录一次。微信继续显示这些事项，由用户决定是否划掉。
 export async function advanceWatchlistPullback(input: AdvanceWatchlistPullbackInput): Promise<SeedLiteItem[]> {
   if (!input.seedStore || !isDateText(input.today)) return input.seedItems;
   // 判断日期和写回进度必须读取同一份最新快照，不能把用户刚改的事项搁置。
   if (input.seedStore.updateLatest) {
     return input.seedStore.updateLatest(items => items.map(item => {
       if (!shouldAdvancePullback(item, input.today)) return item;
-      if ((item.pullbackCount || 0) >= 2) return { ...item, status: "shelved" };
+      if (!input.preserveActive && (item.pullbackCount || 0) >= 2) return { ...item, status: "shelved" };
       return { ...item, pullbackCount: (item.pullbackCount || 0) + 1, lastPullbackAt: input.today };
     }));
   }

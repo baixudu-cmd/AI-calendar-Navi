@@ -48,7 +48,8 @@ function actionDescription(modules, toolName) {
     'assistant.manage_memory': '新增、修改或撤回日程习惯时先生成预览。历史和推测不能当已确认偏好。',
     'calendar.plan_range': '用户要安排多天的待办时保留日期、时段、用时和截止日。续改使用现有方案与任务真实编号。',
     'calendar.propose_schedule': '如果用户交代在某具体时刻以后、以前或某两个钟点之间安排事项，带上已知日期、时段及场次名称，把明确边界填进 preferredStartTime 和 preferredEndTime，由服务查冲突并生成确认前的方案。',
-    'assistant.manage_todos': '微信待办列表按 state.seed_items 的顺序统一编号。用户只说第几个时填 itemNumber，不填 group。只有用户明确指定分组时才使用组内编号。按标题选择可使用结构化状态里的真实 seedId。',
+    'assistant.remember_todo': '用户明确要求在某个时刻提醒他做一件独立待办时，将该时刻填入 reminderAt（YYYY-MM-DD HH:mm）。已订日程的提醒用日历提醒动作；宽泛时间不要填成自选钟点。',
+    'assistant.manage_todos': '用户说某项已经做完，选 complete；明确说取消那项、无需再做，选 delete。按标题或描述找到唯一事项时用真实 seedId，多个相似事项无法区分就追问。说“第 2 和第 4 个”填 itemNumbers，说单个序号填 itemNumber，不填 group。序号优先沿用上次展示的完整列表。',
     'assistant.status_overview': '仅覆盖未完成事项，不读取已排日历，不能单独回答已排与待排事项的完整状态。',
     'assistant.review_agenda': '覆盖范围内已排日历、待办和未确认方案；混合状态总结必须同时保留已排和待排两类事实。',
     'assistant.reply': '消息仍有事实询问时使用discuss回答，即使同时表示接受或保持原样；acknowledge只用于没有待答问题的纯确认。',
@@ -254,7 +255,7 @@ function confirmsPendingDeletion(clauses, deletionClauses, pending, itemNumbers)
 }
 
 // 每轮创建独立SDK实例与预算，避免把其他用户或其他请求留在进程级Agent里。
-export function createAgentDecisionClient({ modules, complete, calendar, seedStore, memoryStore, mode = 'auto', focus = {mode:'all',revision:0}, inputOrigin = { type: 'text', captureRequested: false }, limits = {}, modelRequest, onTrace = () => {}, signal, beforeRead = async () => {} }) {
+export function createAgentDecisionClient({ modules, complete, calendar, seedStore, memoryStore, reminderFollowUp, mode = 'auto', focus = {mode:'all',revision:0}, inputOrigin = { type: 'text', captureRequested: false }, limits = {}, modelRequest, onTrace = () => {}, signal, beforeRead = async () => {} }) {
   const completeInFocus = focus.mode === 'all' ? complete : (payload, options) => complete({
     ...payload, messages: [{ role: 'system', content: focusInstructions(focus) }, ...payload.messages],
   }, options);
@@ -275,6 +276,8 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       if (request.state.last_event?.reminderContext) {
         context.lastReminderInstruction = 'last_event 是刚收到的微信提醒。承接这场日程的相对改期用 last_event；取消会议先预览确认。只要求过一会儿再提醒时，使用 snooze 工具并抄录原文间隔，保留会议时间。若用户另指一场，按原话找该场。';
       }
+      const todoReminder = reminderFollowUp?.todo && reminderFollowUp;
+      if (todoReminder) context.lastTodoReminder = { title: todoReminder.title, time: todoReminder.start };
       // 完整恢复意图留在服务器；模型使用下方剩余摘要，避免重复注入原文和已完成步骤。
       if (context.state?.turn_receipts) context.state.turn_receipts = context.state.turn_receipts.map(({updateAndCreateRecovery, ...receipt}) => receipt);
       if(focus.mode!=='all')context.focusPolicy={mode:focus.mode,instruction:focusInstructions(focus)};
@@ -305,13 +308,15 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       const copyRequest = reuseRequest?.event && reuseRequest.source && !reuseRequest.continuation ? undefined :
         modules.api.calendarCopyForDecision?.(request.text,request.state,slotClock);
       const canUndo = Boolean(undo && !compound.length && !openGroup && inputOrigin?.type !== 'image_text' && focus.mode === 'all');
-      const canSnooze = Boolean(!compound.length && !openGroup && !copyRequest && !reuseRequest
-        && inputOrigin?.type === 'text' && request.state.last_event?.reminderContext && !hasStandaloneShift(request.text));
+      const reminderReply = !compound.length && !openGroup && !copyRequest && !reuseRequest && inputOrigin?.type === 'text';
+      const canFinishTodoReminder = Boolean(reminderReply && todoReminder);
+      const canSnooze = Boolean(reminderReply && (todoReminder || request.state.last_event?.reminderContext) && !hasStandaloneShift(request.text));
       const canReuse = Boolean(reuseRequest && !copyRequest && inputOrigin?.type !== 'image_text');
       const canCopy = Boolean(copyRequest && inputOrigin?.type !== 'image_text');
       const canCompareDuration = !compound.length && !openGroup && !copyRequest && !reuseRequest && likelyDuration(request.text);
       context.specialActionAvailability = {
-        undo: canUndo, snooze: canSnooze, reuseSlot: canReuse, copyEvent: canCopy, compareDuration: canCompareDuration,
+        undo: canUndo, snooze: canSnooze, finishTodoReminder: canFinishTodoReminder,
+        reuseSlot: canReuse, copyEvent: canCopy, compareDuration: canCompareDuration,
       };
       // 只有整句都能核对成单一条件新建时才直接选候选；执行器仍查询真实忙闲并核对冲突。
       const confirmedMemory = context.secretaryContext?.confirmedMemory;
@@ -501,7 +506,7 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
         }),
         tool({
           name:'select_calendar_snooze_reminder',
-          description:'只在 specialActionAvailability.snooze 为 true 且原话明确要求再提醒一次时使用。单独说“推迟”或“提前”指调整会议，选日程修改。evidence 抄录原文给出的数字和时间单位。',
+          description:'只在 specialActionAvailability.snooze 为 true、原话明确要过一会儿再提醒当前日程或待办时使用。单独说“推迟”或“提前”会议用日程修改。evidence 抄录原话给出的数字和单位。',
           parameters:{type:'object',properties:{minutes:{type:'integer',minimum:1,maximum:MAX_SNOOZE_MINUTES},evidence:{type:'string',maxLength:40}},required:['minutes','evidence'],additionalProperties:false},
           strict:false,
           execute:async args=>{
@@ -511,12 +516,30 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
                 !validatesSnoozeDuration(request.text,args.evidence,args.minutes))
               return reject('calendar.snooze_reminder','INVALID_SNOOZE','请核对原文给出的再提醒间隔。');
             const action={type:'snooze_reminder',minutes:args.minutes,evidence:args.evidence};
-            if (!focusAllowsAction(focus,action)) {
-              onTrace({event:'action_rejected',toolName:'calendar.snooze_reminder',code:'FOCUS_RESTRICTED',focusOperation:'calendar_reminder'});
+            const scopedAction = todoReminder ? { type: 'manage_todos', operation: 'update' } : action;
+            if (!focusAllowsAction(focus,scopedAction)) {
+              onTrace({ event:'action_rejected',toolName:'calendar.snooze_reminder',code:'FOCUS_RESTRICTED',focusOperation:todoReminder ? 'todo_write' : 'calendar_reminder' });
               selected={type:'scope_decline'}; selectedTool='assistant.scope_decline';
               return {ok:false,selected:true,code:'FOCUS_RESTRICTED'};
             }
             selected=action; selectedTool='calendar.snooze_reminder'; return {ok:true,selected:true};
+          },
+        }),
+        tool({ name: 'select_todo_finish_reminder',
+          description: '只有 specialActionAvailability.finishTodoReminder 为 true 且用户明确做完或取消刚收到提醒的待办时，选择 complete 或 delete。服务从已送达回执取得目标，其他待办仍用 select_assistant_manage_todos。',
+          parameters: { type: 'object', properties: { operation: { type: 'string', enum: ['complete', 'delete'] } }, required: ['operation'], additionalProperties: false },
+          execute: async args => {
+            if (selected) return { ok: false, selected: true, code: 'ACTION_ALREADY_SELECTED' };
+            if (!canFinishTodoReminder) return reject('todo.finish_reminder', 'TODO_REMINDER_UNAVAILABLE', '当前没有可接着处理的待办提醒。请核对用户说的是哪件事。');
+            if (!['complete', 'delete'].includes(args?.operation)) return reject('todo.finish_reminder', 'INVALID_TODO_OPERATION', '请保留用户是做完了还是取消这件事。');
+            const action = { type: 'manage_todos', operation: args.operation, target: { seedId: todoReminder.todo.seedId } };
+            if (!focusAllowsAction(focus, action)) {
+              onTrace({ event: 'action_rejected', toolName: 'todo.finish_reminder', code: 'FOCUS_RESTRICTED', focusOperation: 'todo_write' });
+              selected = { type: 'scope_decline' }; selectedTool = 'assistant.scope_decline';
+              return { ok: false, selected: true, code: 'FOCUS_RESTRICTED' };
+            }
+            selected = action; selectedTool = 'todo.finish_reminder';
+            return { ok: true, selected: true };
           },
         }),
         durationTool,

@@ -1,4 +1,4 @@
-// 早晚报复用原只读生成器，按个人时区调度；真实发送与拉回进度通过持久回执衔接。
+// 早晚报按个人时区调度，发送成功后才保存待办编号和晚报问题。
 import { createHash } from 'node:crypto';
 import { createDeliveryService } from './index.mjs';
 import { createCoreStores } from '../core/stores.mjs';
@@ -58,11 +58,38 @@ export function createBriefingWorker({ repository, modules, calendars, identity,
       if (prior) { if (prior.data.key !== key || prior.data.status !== 'sent') throw Error('早晚报去重资料需要核对'); return; }
       const owner = (await tx.get('core_user', 'reminder_owner'))?.data;
       if (sameOwner(owner, row.data.target)) {
+        const payload = row.data.payload;
+        const sessionId = 'session_' + fingerprint(payload.conversationId || BRIEFING_DEFAULTS.conversationId);
+        const listed = payload.todoList;
+        if (Array.isArray(listed?.ids) && Number.isFinite(Date.parse(listed.shownAt))) {
+          const previous = await tx.get('core_todo_view', sessionId);
+          if (!(Date.parse(previous?.data.shownAt) > Date.parse(listed.shownAt))) {
+            await tx.put('core_todo_view', sessionId, listed, { expectedRevision: previous?.revision || 0 });
+          }
+        }
         const todos = await tx.get('core_user', 'todos');
         if (todos && Array.isArray(todos.data)) {
-          const progress = new Map((row.data.payload.seedProgress || []).map(item => [item.seedId, item]));
-          const updated = todos.data.map(item => { const patch = progress.get(item.seedId); return patch && fingerprint(item) === patch.beforeHash ? { ...item, ...patch.after } : item; });
+          const progress = new Map((payload.seedProgress || []).map(item => [item.seedId, item]));
+          const review = payload.eveningReview;
+          const shownAt = new Date(row.data.sentAt).toISOString();
+          let reviewSent = false;
+          const updated = todos.data.map(item => {
+            const patch = progress.get(item.seedId);
+            const reviewItem = item.seedId === review?.seedId;
+            if (!patch && !reviewItem) return item;
+            const before = fingerprint(item);
+            const after = patch && before === patch.beforeHash ? { ...item, ...patch.after } : item;
+            if (!reviewItem || before !== review.beforeHash || after.status === 'shelved') return after;
+            reviewSent = true;
+            return { ...after, lastEveningReviewAt: shownAt };
+          });
           if (fingerprint(updated) !== fingerprint(todos.data)) await tx.put('core_user', 'todos', updated, { expectedRevision: todos.revision });
+          if (reviewSent) {
+            const previous = await tx.get('core_todo_review', sessionId);
+            if (!(Date.parse(previous?.data.shownAt) > row.data.sentAt)) {
+              await tx.put('core_todo_review', sessionId, { seedId: review.seedId, shownAt }, { expectedRevision: previous?.revision || 0 });
+            }
+          }
         }
       }
       await tx.put('proactive_sent', id, { key, status: 'sent', sentAt: row.data.sentAt, deliveryId: row.id }, { expectedRevision: 0 });
@@ -114,7 +141,13 @@ export function createBriefingWorker({ repository, modules, calendars, identity,
       const patch = Object.fromEntries(['pullbackCount', 'lastPullbackAt', 'status'].filter(field => updated[field] !== undefined && updated[field] !== item[field]).map(field => [field, updated[field]]));
       if (Object.keys(patch).length) seedProgress.push({ seedId: item.seedId, beforeHash: fingerprint(original), after: patch });
     }
-    return { kind: 'briefing', key: message.key, mode, date: targetDate, timezone: config.timezone, configDigest: fingerprint(config), factsDigest: digest, message: message.message, seedProgress };
+    const reviewedItem = result.eveningReviewId && raw.find(item => item.seedId === result.eveningReviewId);
+    return {
+      kind: 'briefing', key: message.key, mode, date: targetDate, timezone: config.timezone, conversationId: config.conversationId,
+      configDigest: fingerprint(config), factsDigest: digest, message: message.message, seedProgress,
+      ...(result.todoList ? { todoList: result.todoList } : {}),
+      ...(reviewedItem ? { eveningReview: { seedId: reviewedItem.seedId, beforeHash: fingerprint(reviewedItem) } } : {}),
+    };
   }
 
   // 每个人沿原一分钟频率扫描，窗口外不读日历；同日同模式跨进程始终使用同一投递编号。

@@ -22,6 +22,8 @@ export type WechatReminderJob = {
   title: string;
   start: string;
   location?: string;
+  // 待办提醒使用独立来源和绑定代际，不能按日历日程操作。
+  todo?: { seedId: string; bindingId: string; epoch: string };
   // 只保留这次微信补提醒对应的真实发送编号与日历来源。
   snooze?: { receiptId: string; calendarId: string; bindingId: string; epoch: string };
   timezone?: string;
@@ -260,7 +262,9 @@ export async function inspectWechatReminderStatus(input: { store: WechatReminder
 }
 
 export function formatWechatReminderMessage(job: WechatReminderJob, now?: string): string {
-  const event = `「${job.title.replace(/\s+/gu, " ").trim()}」`;
+  const title = job.title.replace(/\s+/gu, " ").trim();
+  if (job.todo) return `提醒你，${title}`;
+  const event = `「${title}」`;
   const location = job.location ? `，${/^(?:腾讯会议|飞书会议|Zoom|Teams|会议号)(?:\s|[：:]|$)/iu.test(job.location) ? job.location : `在${job.location}`}` : "";
   const remainingMinutes = readRemainingMinutes(job,now);
   if (job.snooze && remainingMinutes === 0) return `刚才说好再提醒你，${event}${location}`;
@@ -372,6 +376,7 @@ function dedupeActiveJobsByMessage(jobs: WechatReminderJob[]): WechatReminderJob
 }
 
 function reminderMessageKey(job: WechatReminderJob): string {
+  if (job.todo) return job.jobId;
   if (job.snooze) return job.jobId;
   return [job.title.trim(), job.start.trim(), job.leadMinutes].join("\n");
 }
@@ -386,6 +391,10 @@ function normalizeJob(value: unknown): WechatReminderJob | null {
   if (!isNonEmptyString(value.start) || !isNonEmptyString(value.dueAt) || !isValidStoredLeadMinute(value.leadMinutes, value.leadSource)) return null;
   const snooze = value.snooze;
   if (snooze !== undefined && (!isRecord(snooze) || !["receiptId", "calendarId", "bindingId", "epoch"].every(key => isNonEmptyString(snooze[key])))) return null;
+  const todo = value.todo;
+  if (todo !== undefined && (!isRecord(todo) || value.eventId !== todo.seedId || !value.eventId.startsWith('seed_') ||
+      !isNonEmptyString(todo.bindingId) || !isNonEmptyString(todo.epoch) || snooze !== undefined ||
+      value.leadMinutes !== 0 || value.leadSource !== 'at_start')) return null;
   const migratedDefault = migrateLegacyDefaultLead(value);
   if (!migratedDefault && Number(value.leadMinutes) !== DEFAULT_WECHAT_REMINDER_LEAD_MINUTES[0] && value.leadSource !== "explicit" && value.leadSource !== "at_start") return null;
   const leadMinutes = migratedDefault?.leadMinutes ?? Number(value.leadMinutes);
@@ -396,6 +405,7 @@ function normalizeJob(value: unknown): WechatReminderJob | null {
     start: value.start,
     ...optionalReminderLocation({ location: typeof value.location === "string" ? value.location : undefined }),
     ...(snooze && { snooze: { receiptId: String(snooze.receiptId), calendarId: String(snooze.calendarId), bindingId: String(snooze.bindingId), epoch: String(snooze.epoch) } }),
+    ...(todo && { todo: { seedId: value.eventId, bindingId: String(todo.bindingId), epoch: String(todo.epoch) } }),
     ...(isNonEmptyString(value.timezone) && {timezone:value.timezone}),
     leadMinutes,
     ...(value.leadSource === "explicit" || value.leadSource === "at_start" ? { leadSource: value.leadSource as "explicit" | "at_start" } : {}),

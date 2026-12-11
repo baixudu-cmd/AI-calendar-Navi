@@ -12,6 +12,7 @@ import { normalizeRecurrenceRule } from "../contract/recurrence.js";
 import {normalizeRangePlan,type PendingRangePlan} from "./range-plan.js";
 import { normalizeConversation, type ConversationState } from "./conversation.js";
 import type { SeedLiteItem } from "../seed-lite/index.js";
+import type { MobileTodoView } from "../watchlist-pullback/mobile-list.js";
 import {normalizeTodoNotes} from '../contract/todo-notes.js';
 import {normalizeTurnReceipts,type TurnReceipt} from './turn-receipts.js';
 import {validDurationHold,type DurationHold} from '../agent-api/duration-continuation.js';
@@ -154,6 +155,7 @@ export type ShortTermState = {
   pending_schedule?: PendingScheduleState;
   pending_image_draft?: EventDraft;
   seed_items?: SeedLiteItem[];
+  todo_list_view?: MobileTodoView;
   pending_reminder_seed_items?: SeedLiteItem[];
   pending_schedule_seed_items?: SeedLiteItem[];
   pending_todo_seed_items?: SeedLiteItem[];
@@ -247,6 +249,8 @@ function sanitizeState(value: Record<string, unknown>): ShortTermState {
     const seedItems = value.seed_items.map(normalizeSeedItem).filter((item): item is SeedLiteItem => Boolean(item));
     if (seedItems.length > 0) next.seed_items = seedItems;
   }
+  const todoList = normalizeTodoListView(value.todo_list_view);
+  if (todoList) next.todo_list_view = todoList;
   if (Array.isArray(value.pending_reminder_seed_items)) {
     const seedItems = value.pending_reminder_seed_items.map(normalizeSeedItem).filter((item): item is SeedLiteItem => Boolean(item));
     if (seedItems.length > 0) next.pending_reminder_seed_items = seedItems;
@@ -544,6 +548,15 @@ function normalizePendingConflictItem(value: unknown): PendingConflictItemState 
     title: value.title,
     start: value.start,
   };
+}
+
+// 按展示序号保存待办引用，拒绝损坏的旧列表和重复序号。
+function normalizeTodoListView(value: unknown): MobileTodoView | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const { ids, shownAt } = value as Record<string, unknown>;
+  if (!Array.isArray(ids) || typeof shownAt !== 'string' || !Number.isFinite(Date.parse(shownAt))) return;
+  if (!ids.every(id => typeof id === 'string' && id.trim()) || new Set(ids).size !== ids.length) return;
+  return { ids: [...ids], shownAt };
 }
 
 function normalizeSeedItem(value: unknown): SeedLiteItem | null {

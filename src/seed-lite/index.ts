@@ -30,6 +30,8 @@ export type SeedLiteItem = SeedPlanningFields & {
   pullbackCount?: number;
   lastPullbackAt?: string;
   createdAt?: string;
+  updatedAt?: string;
+  lastEveningReviewAt?: string;
   sourceText?: string;
 };
 
@@ -59,6 +61,7 @@ export type SeedLitePatch = Omit<SeedPlanningFields, "deadline" | "preferredWind
   status?: "active" | "shelved";
   pullbackCount?: number;
   lastPullbackAt?: string;
+  updatedAt?: string;
 };
 
 export type SeedLiteStore = {
@@ -66,6 +69,8 @@ export type SeedLiteStore = {
   add(input: SeedLiteInput): Promise<SeedLiteItem>;
   complete(seedIds: string[]): Promise<SeedLiteItem[]>;
   update(seedIds: string[], patch: SeedLitePatch): Promise<SeedLiteItem[]>;
+  // 微信服务从真实投递任务核对提醒是否已登记；旧入口仍可只保存待办。
+  getTodoReminder?(seedId: string): Promise<{ dueAt: string; status: 'scheduled' | 'sent' | 'uncertain' } | undefined>;
   // 基于最新事项同步计算整批更新；可选方法兼容旧自定义 store。
   updateLatest?(transform: (items: SeedLiteItem[]) => SeedLiteItem[]): Promise<SeedLiteItem[]>;
 };
@@ -81,7 +86,7 @@ export function createMemorySeedLiteStore(initialItems: SeedLiteItem[] = []): Se
       const item = createSeedLiteItem(input);
       const existing = items.find((candidate) => candidate.title === item.title);
       if (existing) {
-        const updated = applySeedPlanningPatch(existing, { notes: input.notes });
+        const updated = refreshCapturedSeed(existing, input);
         items = items.map(candidate => candidate.seedId === existing.seedId ? updated : candidate);
         return structuredClone(updated);
       }
@@ -119,7 +124,7 @@ export function createFileSeedLiteStore(filePath: string): SeedLiteStore {
         const item = createSeedLiteItem(input);
         const existing = items.find((candidate) => candidate.title === item.title);
         if (existing) {
-          const updated = applySeedPlanningPatch(existing, { notes: input.notes });
+          const updated = refreshCapturedSeed(existing, input);
           await writeSeedLiteItems(filePath, items.map(candidate => candidate.seedId === existing.seedId ? updated : candidate));
           return updated;
         }
@@ -172,6 +177,15 @@ export function createSeedLiteItem(input: SeedLiteInput, _legacyIndex?: number):
     ...(input.createdAt ? { createdAt: input.createdAt } : {}),
     ...(input.sourceText ? { sourceText: input.sourceText } : {}),
   };
+}
+
+// 用户重提一个已有事项时保留同一编号，并更新明确补充的备注和提醒。
+function refreshCapturedSeed(item: SeedLiteItem, input: SeedLiteInput): SeedLiteItem {
+  const notesChanged = input.notes !== undefined && (input.notes || undefined) !== item.notes;
+  const reminderChanged = input.reminderAt !== undefined && input.reminderAt !== item.reminderAt;
+  if (!notesChanged && !reminderChanged) return item;
+  const updated = applySeedPlanningPatch(item, { notes: input.notes, updatedAt: input.createdAt });
+  return input.reminderAt ? { ...updated, reminderAt: input.reminderAt } : updated;
 }
 
 // 生成早晚报里的待推进片段。
@@ -285,6 +299,8 @@ function normalizeSeedLiteItem(value: unknown): SeedLiteItem | null {
     ...(Number.isInteger(value.pullbackCount) && Number(value.pullbackCount) >= 0 ? { pullbackCount: Number(value.pullbackCount) } : {}),
     ...(isDateText(value.lastPullbackAt) ? { lastPullbackAt: value.lastPullbackAt } : {}),
     ...(isNonEmptyString(value.createdAt) ? { createdAt: value.createdAt } : {}),
+    ...(isActivityTime(value.updatedAt) ? { updatedAt: value.updatedAt } : {}),
+    ...(isActivityTime(value.lastEveningReviewAt) ? { lastEveningReviewAt: value.lastEveningReviewAt } : {}),
     ...(isNonEmptyString(value.sourceText) ? { sourceText: value.sourceText } : {}),
   };
 }
@@ -325,6 +341,9 @@ export function applySeedPlanningPatch(item: SeedLiteItem, patch: SeedLitePatch)
   if (!notes) throw new Error("待办备注需要不超过2000字的文本，未更新事项。");
   const incoming = normalizeSeedPlanningFields({ ...patch, deadline: patch.deadline === null ? undefined : patch.deadline, preferredWindow: patch.preferredWindow === null ? undefined : patch.preferredWindow });
   const next = { ...item, ...incoming };
+  if (isActivityTime(patch.updatedAt) && (!next.updatedAt || Date.parse(patch.updatedAt) > Date.parse(next.updatedAt))) {
+    next.updatedAt = patch.updatedAt;
+  }
   if (notes.notes !== undefined) {
     if (notes.notes === "") delete next.notes;
     else next.notes = notes.notes;
@@ -341,6 +360,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+// 活动时间必须带时区，旧记录缺字段时仍可根据创建日期判断。
+function isActivityTime(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
+    isDateText(value.slice(0, 10)) && Number.isFinite(Date.parse(value));
 }
 
 function isDateText(value: unknown): value is string {

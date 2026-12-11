@@ -162,7 +162,7 @@ export async function createRuntime(configuration, ports = {}) {
         };
         return Object.assign(dispatch,modelPolicy);
       };
-      core = createNaviCore({ modules, repository, calendarDirectory: calendars, completionFor: scopedCompletion, deferExecution: roles.deferExecution, wechatDebounceMs: config.queue?.wechatDebounceMs ?? DEFAULT_WECHAT_DEBOUNCE_MS, onTiming: ports.onTiming, onTimingError: onError, clock: () => new Date(now()).toISOString(), profileSource: ports.profileSource, vocabularySource: ports.vocabularySource, authorize: async (scope, authorization) => { await authorize(scope, { authorization }); await onboarding?.assertActive(scope, { authorization }); return true; } });
+      core = createNaviCore({ modules, repository, calendarDirectory: calendars, completionFor: scopedCompletion, deferExecution: roles.deferExecution, wechatDebounceMs: config.queue?.wechatDebounceMs ?? DEFAULT_WECHAT_DEBOUNCE_MS, todoRemindersEnabled: config.reminders?.enabled === true, onTiming: ports.onTiming, onTimingError: onError, clock: () => new Date(now()).toISOString(), profileSource: ports.profileSource, vocabularySource: ports.vocabularySource, authorize: async (scope, authorization) => { await authorize(scope, { authorization }); await onboarding?.assertActive(scope, { authorization }); return true; } });
     }
     const memoryDreamEnabled = roles.notify && config.memoryDream?.enabled !== false;
     if (roles.notify && (config.reminders?.enabled || config.briefings?.enabled) || memoryDreamEnabled || roles.sync && config.sync?.enabled) modules ||= await loadLegacyCore(config.legacyDirectory);

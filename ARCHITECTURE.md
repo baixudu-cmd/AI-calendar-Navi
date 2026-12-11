@@ -40,11 +40,11 @@ Decision prompts have a small common section and optional instructions selected 
 
 Each tool definition stays the same across sessions. Current event references are supplied at the end of the request and checked on the server. Routine actions use the fast route. The runner can expand the tool set when a turn requires planning or additional facts. A trusted gateway can opt in to JSON responses and a reasoning budget per route.
 
-The WeChat ingress records each verified message and deduplicates its original ID before building a short batch. The queue claims only a consecutive prefix for the same conversation and binding under one lease. A batch has one visible reply and separate durable receipts for each original message. Chat, status and briefings use the same complete todo list. Its numbers follow the stored order and resolve against active todos.
+The WeChat ingress records each verified message and deduplicates its original ID before building a short batch. The queue claims only a consecutive prefix for the same conversation and binding under one lease. A batch has one visible reply and separate durable receipts for each original message. Chat, status and briefings share one date-ordered todo list. Numbered changes resolve against the last displayed list and check that each selected todo still exists. A briefing only publishes its list after delivery succeeds.
 
 The queue wakes at the persisted batch deadline. The direct bridge keeps a local reply journal and recovers replies saved before the send attempt. If WeChat might already have accepted a reply, the bridge holds the outcome for review.
 
-The reminder worker records the latest delivered event for that WeChat binding and conversation. The service checks its original calendar before using it to handle a follow-up. Snoozing adds a single WeChat delivery under the existing lease and leaves the calendar event and its reminder settings intact.
+The reminder worker records the latest delivered item for that WeChat binding and conversation. Calendar follow-ups verify the original calendar. Todo follow-ups verify the exact todo and sent receipt. The scoped store changes a todo and its pending notification in the same transaction. A late completion clears its pending notification. The evening briefing asks about an untouched todo after five days and waits for the user's decision.
 
 Undo stores the most recent verified single-event write and its source calendar. A complete calendar read must still match that snapshot before the existing executor can reverse it. Undoing a creation uses the same deletion confirmation and reminder cleanup as a regular deletion.
 

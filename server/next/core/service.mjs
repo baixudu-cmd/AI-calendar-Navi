@@ -5,12 +5,13 @@ import { createCoreStores, createCoreMemoryStore } from './stores.mjs';
 import { createAgentDecisionClient, isWechatBurstBoundary } from '../agent/runner.mjs';
 import { restoreBindings, recoveryTarget, targetForAction, updateBindings } from './targets.mjs';
 import { effectiveSessionState } from './session.mjs';
+import { resolveEveningTodoReview } from './evening-todo-review.mjs';
 import { loadQueue, readQueue, enqueueTurn, shiftTurns, breakWechatBurst } from './queue.mjs';
 import { completeWechatFollowers, silentWechatResult, wechatBurst, wechatBurstBinding } from './wechat-burst.mjs';
 import { createTurnTiming } from './timing.mjs';
 import {assertPersonalOpenInTransaction} from '../product/personal-contracts.mjs';
 import {focusCommand,focusRecordId,readFocus,applyFocusCommand,focusAllowsAction,focusRestrictionReply,assertFocusCalendarWrite} from './focus.mjs';
-import { isReminderTarget, recentSentReminder, REMINDER_SOURCE_UNAVAILABLE, scheduleSnooze, stateWithReminder, verifyReminderEvent } from './reminder-follow-up.mjs';
+import { isReminderTarget, recentSentReminder, REMINDER_SOURCE_UNAVAILABLE, scheduleSnooze, scheduleTodoSnooze, stateWithReminder, verifyReminderEvent } from './reminder-follow-up.mjs';
 import { validatesSnoozeDuration } from '../legacy/agent-api/update-shift-source.js';
 
 const json = value => JSON.parse(JSON.stringify(value));
@@ -25,7 +26,7 @@ function validateInput(input) {
 }
 
 // 统一入口不启动服务或载入授权，所有外部能力都由宿主注入。
-export function createNaviCore({ modules, repository, calendarDirectory, complete, completionFor, clock = () => new Date().toISOString(), leaseMs = 180000, decisionFactory, profileSource, vocabularySource, authorize = async () => true, deferExecution = false, wechatDebounceMs = 0, onTiming, onTimingError }) {
+export function createNaviCore({ modules, repository, calendarDirectory, complete, completionFor, clock = () => new Date().toISOString(), leaseMs = 180000, decisionFactory, profileSource, vocabularySource, authorize = async () => true, deferExecution = false, wechatDebounceMs = 0, todoRemindersEnabled = false, onTiming, onTimingError }) {
   const pending = new Map();
   const queues = new Map();
 
@@ -150,9 +151,19 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       session = await repository.read(scope, 'core_state', sessionId);
       if (session?.data.migration?.requiresReview) throw Object.assign(Error('历史事项还需要核对，暂未恢复执行'), { code: 'MIGRATION_REVIEW_REQUIRED' });
       state = modules.state.createShortTermStateStore(effectiveSessionState(modules, session?.data, now));
+      if (input.authorization?.kind === 'wechat') {
+        const proactiveView = (await repository.read(scope, 'core_todo_view', sessionId))?.data;
+        const shownAt = Date.parse(proactiveView?.shownAt);
+        const manualShownAt = Date.parse(state.snapshot().todo_list_view?.shownAt);
+        // 只有用户发消息前已见到的列表才能成为编号来源。
+        if (Number.isFinite(shownAt) && shownAt <= Date.parse(reserved.acceptedAt) &&
+            (!Number.isFinite(manualShownAt) || shownAt > manualShownAt)) state.update({ todo_list_view: proactiveView });
+      }
       const originalState = state.snapshot(), bindings = restoreBindings(session?.data, originalState);
       const reminder = await recentSentReminder(repository, scope, input, originalState, reserved.acceptedAt);
-      const conversationState = stateWithReminder(state, reminder);
+      const review = !reminder && input.authorization?.kind === 'wechat'
+        ? await resolveEveningTodoReview(repository, scope, sessionId, originalState, reserved.acceptedAt) : undefined;
+      const conversationState = stateWithReminder(review ? stateWithEveningReview(state, review) : state, reminder);
       target = await calendarDirectory.getDefaultTarget(scope);
       if (!target) throw Object.assign(Error('先连接日历，选一下新日程要记到哪里。'), { code: 'CALENDAR_REQUIRED' });
       const defaultTarget = target, recovery = recoveryTarget(originalState, bindings), adapters = new Map();
@@ -182,10 +193,14 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         await beforeWrite();
         return reminderRead ??= timing.measure('calendar.reminder_source', () => verifyReminderEvent(calendarDirectory, scope, reminder));
       };
-      const snoozeReminder = async (minutes, evidence) => validatesSnoozeDuration(input.text, evidence, minutes)
-        ? scheduleSnooze({ repository, scope, reminder, minutes, clock, guardTransaction, verify: verifyReminder })
-        : { ok: false, reply: '我还没核实隔多久再提醒。你可以再发一次具体的间隔。' };
-      const stores = createCoreStores({ modules, repository, scope, guardTransaction, measure: timing.measure }), memoryStore = createCoreMemoryStore({ modules, repository, scope, guardTransaction });
+      const snoozeReminder = async (minutes, evidence) => {
+        if (!validatesSnoozeDuration(input.text, evidence, minutes)) {
+          return { ok: false, reply: '你想过多久再提醒？可以直接说“半小时后”。' };
+        }
+        if (reminder?.todo) return scheduleTodoSnooze({ repository, scope, modules, reminder, minutes, clock, guardTransaction, enabled: todoRemindersEnabled });
+        return scheduleSnooze({ repository, scope, reminder, minutes, clock, guardTransaction, verify: verifyReminder });
+      };
+      const stores = createCoreStores({ modules, repository, scope, guardTransaction, clock, timezone: defaultTarget.timezone || 'Asia/Shanghai', todoRemindersEnabled, measure: timing.measure }), memoryStore = createCoreMemoryStore({ modules, repository, scope, guardTransaction });
       const save = async () => {
         return timing.measure('state.save', () => repository.transaction(scope, async tx => {
           await assertLeaseTx(tx, generation, true);
@@ -218,7 +233,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       };
       const client = decisionFactory
         ? decisionFactory({ ...input, modules, calendar, ...stores, memoryStore, focus })
-        : createAgentDecisionClient({ modules, complete: turnComplete, modelRequest: upstreamComplete?.modelRequest, calendar, seedStore: stores.seedStore, memoryStore,
+        : createAgentDecisionClient({ modules, complete: turnComplete, modelRequest: upstreamComplete?.modelRequest, calendar, seedStore: stores.seedStore, memoryStore, reminderFollowUp: reminder,
             mode, focus, inputOrigin, onTrace, beforeRead: () => assertLease(scope, generation, input.authorization, true) });
       for (const [method, phase] of [['replyToTurn', 'reply'], ['analyzeSchedule', 'analysis']]) if (typeof client[method] === 'function') {
         const call = client[method].bind(client); client[method] = (...args) => timing.measure(phase, () => call(...args));
@@ -229,7 +244,8 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         deciding = true; target = defaultTarget; reminderTarget = false;
         const action = await timing.measure('decision', () => decide(request)), metadata = modules.metadata?.getPreparedToolMetadata?.(action);
         if (action?.failureKind === 'unavailable') modelUnavailable = true;
-        if(!focusAllowsAction(focus,action)){focusBlocked=true;return {type:'scope_decline'};}
+        const scopedAction = reminder?.todo && action?.type === 'snooze_reminder' ? { type: 'manage_todos', operation: 'update' } : action;
+        if(!focusAllowsAction(focus,scopedAction)){focusBlocked=true;return {type:'scope_decline'};}
         if(focusSelectionRejected){focusBlocked=true;return {type:'scope_decline'};}
         const singleReminderAction = ['request_delete_event', 'update_event'].includes(action?.type) && isReminderTarget(action.target, request.state, reminder, now);
         const combinedReminderAction = action?.type === 'update_and_create_events' && action.updates?.some(update => isReminderTarget(update.target, request.state, reminder, now));
@@ -376,4 +392,14 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
   }
   return { handle: async input => (await run(input, !deferExecution)).result, history, status, result, resumeQueued,
     breakWechatBurst: scope => wechatDebounceMs ? repository.transaction(scope, breakWechatBurst) : undefined };
+}
+
+// 晚报带来的指代只供当前对话使用，业务动作写入自己的活动事项后立即交回原会话状态。
+function stateWithEveningReview(base, review) {
+  let visible = true;
+  return {
+    ...base,
+    snapshot() { const state = base.snapshot(); return visible ? { ...state, active_todo: review } : state; },
+    update(patch) { if (Object.hasOwn(patch, 'active_todo')) visible = false; base.update(patch); },
+  };
 }

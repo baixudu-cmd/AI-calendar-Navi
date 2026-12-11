@@ -13,6 +13,7 @@ const MEMORY = '已确认简称只取当前有效映射；历史相似名称和�
 const IMAGE = '只相信服务器传入的 inputOrigin。图片有附言时听本轮附言；默认录入时读取图片主体，缺哪个字段只问那个。状态栏时钟和应用名不能作为日程时间和标题。';
 const CONTINUATION = '补充时只续原对象，保留原话里的日期、时段、用时和提醒。改为先放待办时用原 continuationId。取消单个追问同样带编号，未知写入不能当普通追问清理。';
 const COMBINATION = '用 pendingCombinedOperations 中的 recoveryId 续办。target 只用于当前未执行的更新；已办部分不重做。新交代不能冒用旧编号。';
+const TODO_REMINDER = 'lastTodoReminder 是刚送到的微信待办提醒。用户接着说做完了或算了，就用 select_todo_finish_reminder；接着说晚一点再提醒，就用 select_calendar_snooze_reminder，照抄时间间隔。明确指向其他事项时照办原话；泛泛说可以或确认，不等于待办做完。';
 
 // 场景由可信状态、规范化消息类型识别；多人忙闲的细则由专用工具描述提供。
 export function decisionScenarioInstructions(context) {
@@ -23,6 +24,7 @@ export function decisionScenarioInstructions(context) {
   if (context.inputOrigin?.type === 'image_text') sections.push(IMAGE);
   if (context.conversation?.pending?.length || context.unfinishedSteps?.members?.length) sections.push(CONTINUATION);
   if (context.pendingCombinedOperations?.length) sections.push(COMBINATION);
+  if (context.lastTodoReminder) sections.push(TODO_REMINDER);
   return sections;
 }
 

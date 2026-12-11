@@ -20,6 +20,7 @@ import { DIALOGUE_LIMITS } from '../dialogue/budget.js';
 import { normalizeDialogueQuery } from '../dialogue/contracts.js';
 import { canSupplementDiscussion, nextDiscussionWindow } from './discussion-coverage.js';
 import { directNamedAlternatives, directReadMatches } from './direct-calendar-read.js';
+import { formatMobileTodoList, rememberMobileTodoList } from '../watchlist-pullback/mobile-list.js';
 // 日历仍按日期读取。答复拿到时段和筛选结果，观察记录仍保留供应商原始覆盖。
 function scopedReplyQueries(queries: ConversationQueryRecord[], read: DirectCalendarRead | undefined,
     visibleIds: ReadonlySet<string>): DialogueReplyInput['queries'] {
@@ -56,6 +57,14 @@ export async function completeDialogueTurn(input: CalendarAgentRequest, result: 
     if(action.type==='conversation_reply'&&action.kind==='acknowledge')return {...result,reply:'好。',dialogue:metadata()};
     let todos=trace.todos||input.state.snapshot().seed_items||[],todoCoverage=trace.todoCoverage||'unavailable';
     if(!trace.todos&&input.seedStore){try{todos=await input.seedStore.list();todoCoverage='complete';}catch{todoCoverage='unavailable';}}
+    // 讨论或总览附带了完整待办时，下一轮也使用这次回复的编号。
+    const finish = (reply: string): CalendarAgentResponse => {
+        if (input.presentation === 'wechat' && reply.includes('待办\n')) {
+            const list = formatMobileTodoList(todos, input);
+            if (list && reply.includes(list)) rememberMobileTodoList(input.state, todos, input);
+        }
+        return { ...result, reply, dialogue: metadata() };
+    };
     let reminderJobs: WechatReminderJob[] | undefined;
     let reminderCoverage: 'complete' | 'unavailable' = 'unavailable';
     let reminderReadAt: string | undefined;
@@ -103,7 +112,7 @@ export async function completeDialogueTurn(input: CalendarAgentRequest, result: 
     const needsReasoning=action.type==='review_agenda'||action.type==='compose_turn'&&action.actions.some(action=>action.type==='review_agenda')||action.type==='conversation_reply'&&action.kind==='discuss';
     if (!needsReasoning) {
         const { facts } = build();
-        return {...result,reply:action.type==='compose_turn'?finishDialogueReply(facts,buildDialogueLayout(facts),[]):renderDialogueFacts(facts),dialogue:metadata()};
+        return finish(action.type==='compose_turn' ? finishDialogueReply(facts,buildDialogueLayout(facts),[]) : renderDialogueFacts(facts));
     }
     const readOnlyDiscussion = action.type === 'conversation_reply' && action.kind === 'discuss' && !observed.writes().length && operations.every(op => op.type === 'conversation_reply' && !op.calendarChanged);
     const lastTurn = input.state.snapshot().conversation_context?.turns.at(-1);
@@ -148,9 +157,9 @@ export async function completeDialogueTurn(input: CalendarAgentRequest, result: 
             answer = await input.decisionClient.replyToTurn(facts);
         }
         catch {
-            return {...result,reply,dialogue:metadata()};
+            return finish(reply);
         }
-        if(!answer.ok)return {...result,reply,dialogue:metadata()};
+        if(!answer.ok)return finish(reply);
         if (answer.readRequest) {
             if (trace.directRead?.window) return {...result,reply,dialogue:metadata()};
             const query=normalizeDialogueQuery(answer.readRequest);
@@ -169,5 +178,5 @@ export async function completeDialogueTurn(input: CalendarAgentRequest, result: 
         break;
     }
     for(const warning of operations.flatMap(op=>op.warnings||[]))if(!reply.includes(warning))reply+=warning;
-    return {...result,reply,dialogue:metadata()};
+    return finish(reply);
 }

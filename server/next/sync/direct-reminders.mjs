@@ -63,6 +63,7 @@ export function createDirectReminderService({ repository, calendarDirectory, mod
     // 原因只包含内部编号与固定分类，不携带日程正文或供应商错误。
     const hold = (job, code) => { report.held++; if (report.reasons.length < maxJobs) report.reasons.push({ jobId: job.jobId, code }); };
     for (const job of [...record.data.jobs].sort((a,b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))) {
+      if (job.todo) { report.skipped++; continue; }
       const dueAt = Date.parse(job.dueAt);
       if (!['pending', 'failed'].includes(job.status) || !Number.isFinite(dueAt) || dueAt < at - lookBehindMs || dueAt > at + lookAheadMs) { report.skipped++; continue; }
       const found = locate(job, state); if (!found.managed) { report.skipped++; continue; }

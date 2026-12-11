@@ -13,6 +13,7 @@ import {getPreparedToolMetadata,setPreparedToolMetadata} from "../state/prepared
 import {normalizeDialogueQuery,normalizeConversationReply,type ConversationReplyArguments,COMPOSABLE_ACTIONS} from "../dialogue/contracts.js";
 import {normalizeTodoConstraints,type TodoConstraints} from "../contract/todo-constraints.js";
 import {normalizeTodoNotes} from "../contract/todo-notes.js";
+import { normalizeTodoReminderAt } from "../contract/todo-reminder.js";
 import {toolCallToCalendarAction} from "./adapter.js";
 import {normalizeBusinessResolution,normalizeTimeAdjustment,type ContextEventReference,type TimeAdjustment} from "../state/business-resolution.js";
 import {resolveClarifyDraft,unqualifiedDraftFields,type ClarifyEventDraft} from "../contract/clarify-draft.js";
@@ -132,6 +133,7 @@ export type CalendarToolCall =
         preferredWindow?: SchedulePreferredWindow;
         startTime?: string;
         recurrence?: RecurrenceRuleDraft;
+        reminderAt?: string;
         reminderAtStart?: boolean;
       };
     }
@@ -234,7 +236,7 @@ export function validateToolCall(value: unknown, options: ToolValidationOptions 
     case "calendar.confirm_schedule":
       return validateConfirmSchedule(value.arguments);
     case "assistant.remember_todo":
-      return validateRememberTodo(value.arguments);
+      return validateRememberTodo(value.arguments, options);
     case "assistant.manage_todos":
       return validateManageTodos(value.arguments);
     case "calendar.delete_event":
@@ -616,7 +618,7 @@ function isScheduleContextRef(value: unknown): value is ScheduleContextRef {
   return value === "pending_schedule";
 }
 
-function validateRememberTodo(value: Record<string, unknown>): ToolValidationResult {
+function validateRememberTodo(value: Record<string, unknown>, options: ToolValidationOptions): ToolValidationResult {
   const notes=normalizeTodoNotes(value);if(!notes)return fail("invalid_arguments","待办备注需要不超过2000字的文本。");
   const constraints=normalizeTodoConstraints(value);if(!constraints)return fail("invalid_arguments","待办时长、截止日或优先顺序无效。");
   if (!isNonEmptyString(value.title)) return fail("missing_arguments", "待推进事项需要 title。");
@@ -631,6 +633,12 @@ function validateRememberTodo(value: Record<string, unknown>): ToolValidationRes
   }
   const recurrence = normalizeRecurrenceRule(value.recurrence, typeof value.date === "string" ? value.date : undefined);
   if (value.recurrence !== undefined && !recurrence) return fail("invalid_arguments", "待推进事项的 recurrence 不合法。");
+  const reminderAt = normalizeTodoReminderAt(value.reminderAt);
+  if (value.reminderAt !== undefined && (!reminderAt || recurrence))
+    return fail("invalid_arguments", "单次提醒时间需要合法的日期和钟点。");
+  if (reminderAt && options.sourceText !== undefined &&
+      !hasStartTimeEvidence({ startTime: reminderAt.slice(11), startTimeEvidence: value.startTimeEvidence || options.sourceText }, options.sourceText, { bareClockEvidence: options.bareClockEvidence }))
+    return fail("guard_rejected", "设置提醒前请核对用户原话里的钟点。");
   return {
     ok: true,
     call: {
@@ -644,6 +652,7 @@ function validateRememberTodo(value: Record<string, unknown>): ToolValidationRes
         ...(isSchedulePreferredWindow(value.preferredWindow) ? { preferredWindow: value.preferredWindow } : {}),
         ...(isNonEmptyString(value.startTime) && isValidTime(value.startTime) ? { startTime: value.startTime } : {}),
         ...(recurrence ? { recurrence } : {}),
+        ...(reminderAt ? { reminderAt } : {}),
         ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
       },
     },
@@ -855,12 +864,14 @@ function normalizeTodoPatch(value: Record<string, unknown>): ToolTodoPatch | nul
   if (value.targetDate !== undefined && (!isNonEmptyString(value.targetDate) || !isValidDate(value.targetDate))) {
     return null;
   }
+  const reminderAt = normalizeTodoReminderAt(value.reminderAt);
+  if (value.reminderAt !== undefined && (!reminderAt || value.clearReminder === true)) return null;
   const patch: ToolTodoPatch = {
     ...notes,
     ...constraints,
     ...(isNonEmptyString(value.title) ? { title: value.title.trim() } : {}),
     ...(isNonEmptyString(value.targetDate) ? { targetDate: value.targetDate } : {}),
-    ...(isNonEmptyString(value.reminderAt) ? { reminderAt: value.reminderAt.trim() } : {}),
+    ...(reminderAt ? { reminderAt } : {}),
     ...(value.clearReminder === true ? { clearReminder: true } : {}),
   };
   return Object.keys(patch).length > 0 ? patch : null;

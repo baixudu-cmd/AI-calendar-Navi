@@ -18,7 +18,7 @@ function label(value) { if(typeof value!=='string'||!value.trim()||value.length>
 // 错误说明限制长度，不保存异常堆栈或底层凭据。
 function reason(value, fallback) { return typeof value==='string'&&value.trim()?value.slice(0,500):fallback; }
 // 构造投递服务不发送消息；宿主必须明确提供权限核对函数才能开始发送。
-export function createDeliveryService({repository,clock=Date.now,authorize,onSettled,leaseMs=30000}={}) {
+export function createDeliveryService({repository,clock=Date.now,authorize,authorizeTransaction,onSettled,leaseMs=30000}={}) {
   if(!repository?.transaction||!repository?.read||!repository?.list)throw new RepositoryError('INVALID_REPOSITORY','投递需要持久仓库。');
   const duration=value=>{if(!Number.isSafeInteger(value)||value<1||value>3600000)throw new RepositoryError('INVALID_LEASE','领取期限无效。');return value;};
   duration(leaseMs);
@@ -29,7 +29,13 @@ export function createDeliveryService({repository,clock=Date.now,authorize,onSet
     if(!data||!claim||record.id!==claim.id||data.ownerId!==claim.workerId||data.generation!==claim.generation||data.claimToken!==claim.token||!statuses.includes(data.status)||data.leaseUntil<=instant())throw new DeliveryOwnershipError();
     return data;
   };
-  const change=async(scope,claim,statuses,update)=>repository.transaction(scope,async tx=>{if(statuses.includes('claimed'))await assertPersonalOpenInTransaction(tx);const record=await tx.get(COLLECTION,assertName(claim?.id));const data=owned(record,claim,statuses);return tx.put(COLLECTION,record.id,update(cloneData(data)),{expectedRevision:record.revision});});
+  // 更新前在同一事务核对领取代际，更新函数可以读取关联的业务记录。
+  const change = async (scope, claim, statuses, update) => repository.transaction(scope, async tx => {
+    if (statuses.includes('claimed')) await assertPersonalOpenInTransaction(tx);
+    const record = await tx.get(COLLECTION, assertName(claim?.id));
+    const data = owned(record, claim, statuses);
+    return tx.put(COLLECTION, record.id, await update(cloneData(data), tx), { expectedRevision: record.revision });
+  });
   const terminal=(data,status,extra={})=>{const next={...data,status,updatedAt:instant(),...extra};delete next.ownerId;delete next.claimToken;delete next.leaseUntil;return next;};
   // 原发送请求收到明确回执后，将回执和提醒状态一起保存；迟到的回执只认原请求编号。
   async function finishDispatch(scope, started, result) {
@@ -118,7 +124,16 @@ export function createDeliveryService({repository,clock=Date.now,authorize,onSet
       }
       if(allowed?.deferred===true){const deferred=await change(scope,claim,['claimed'],data=>terminal(data,'pending',{dueAt:instant()+1000,reason:'本人已暂停，尚未发送。'}));return {allowed:false,record:deferred};}
       if(allowed!==true){const denied=await change(scope,claim,['claimed'],data=>terminal(data,'cancelled',{reason:'发送权限已失效，本次未发送。'}));return {allowed:false,record:denied};}
-      const sending=await change(scope,claim,['claimed'],data=>({...data,status:'sending',attemptId:randomUUID(),attempts:(data.attempts||0)+1,startedAt:instant(),updatedAt:instant()}));return {allowed:true,record:sending};
+      const sending = await change(scope, claim, ['claimed'], async (data, tx) => {
+        // 发信权限若依赖同仓库的业务记录，在越过发送边界的事务中再次检查。
+        if (authorizeTransaction) {
+          const allowed = await authorizeTransaction(tx, data);
+          if (allowed?.deferred === true) return terminal(data, 'pending', { dueAt: instant() + 1000, reason: '本人已暂停，尚未发送。' });
+          if (allowed !== true) return terminal(data, 'cancelled', { reason: '发送权限已失效，本次未发送。' });
+        }
+        return { ...data, status: 'sending', attemptId: randomUUID(), attempts: (data.attempts || 0) + 1, startedAt: instant(), updatedAt: instant() };
+      });
+      return { allowed: sending.data.status === 'sending', record: sending };
     },
     async dispatch(scope,claim,send){
       if(typeof send!=='function')throw new RepositoryError('INVALID_SENDER','需要宿主提供发送函数。');

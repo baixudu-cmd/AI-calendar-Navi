@@ -326,7 +326,7 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
   },
   "assistant.remember_todo": {
     toolName: "assistant.remember_todo",
-    description: "记录一个没有明确开始时间的待推进事项；默认只记事项，autoSchedule 为 true 时只展示推荐，确认后才写日历。",
+    description: "记下一件要做的事。用户明确要在某一时刻收到通知时填 reminderAt，这不会创建日历事件。autoSchedule 为 true 时只展示排期建议。",
     parameters: {
       type: "object",
       required: ["title"],
@@ -343,6 +343,8 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
         date: { type: "string", format: "date" },
         preferredWindow: { type: "string", enum: ["morning", "afternoon", "evening", "later"] },
         startTime: { type: "string", format: "time" },
+        reminderAt: { type: "string", description: "一次性通知的本地日期和钟点，格式 YYYY-MM-DD HH:mm。" },
+        startTimeEvidence: { type: "string", description: "设置通知时照抄用户原话里的钟点，包含上午、下午等时段。" },
         recurrence: RECURRENCE_PARAMETERS,
         reminderAtStart: { type: "boolean" },
       },

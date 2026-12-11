@@ -9,6 +9,8 @@ import type { SeedLiteItem, SeedLiteStore } from "../seed-lite/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import type { ShortTermState } from "../state/index.js";
 import { advanceWatchlistPullback } from "../watchlist-pullback/index.js";
+import { formatEveningTodoReview, selectEveningTodoReview } from "../watchlist-pullback/evening-review.js";
+import { mobileTodoSnapshot, type MobileTodoView } from "../watchlist-pullback/mobile-list.js";
 import type { ProactiveDelivery, ProactiveDeliveryMode } from "./proactive-delivery.js";
 export { createFileProactiveMessageStore } from "./proactive-store.js";
 
@@ -43,6 +45,8 @@ export type ProactiveBriefingResult =
       key: string;
       message: string;
       deliveryMode?: ProactiveDeliveryMode;
+      todoList?: MobileTodoView;
+      eveningReviewId?: string;
     }
   | {
       ok: true;
@@ -108,19 +112,27 @@ async function runDailyBriefing(input: ProactiveBriefingInput): Promise<Proactiv
   if (!listed.ok) return { ok: false, mode: input.mode, sent: false, message: `没有发送成功：${listed.message}` };
   const events = input.presentation === 'wechat' ? listed.data : sortEventsByStart(listed.data);
   const listedSeedItems = input.seedStore ? await input.seedStore.list() : [];
-  const seedItems = await advanceWatchlistPullback({ seedStore: input.seedStore, seedItems: listedSeedItems, today: input.today });
+  const wechat = input.presentation === 'wechat';
+  const seedItems = await advanceWatchlistPullback({
+    seedStore: input.seedStore, seedItems: listedSeedItems, today: input.today, preserveActive: wechat,
+  });
   const watchlistSection = formatWatchlistSection(input, seedItems);
+  const todoList = wechat ? mobileTodoSnapshot(seedItems, input) : undefined;
+  const review = wechat && input.mode === "evening" ? selectEveningTodoReview(seedItems, input) : undefined;
   const title = `${input.mode === "morning" ? "早报" : "晚报"}｜${formatCalendarDateLabel(targetDate)}`;
   const agenda = input.presentation === 'wechat' ? formatWechatBriefingAgenda(events, targetDate, input.today, { ...input, completeCalendar: hasCompleteCalendarList(listed) })
     : events.length ? events.map((event, index) => formatBriefingEventLine(event, index + 1, targetDate, input)).join('\n')
     : input.mode === 'morning' ? '今天没有日程。' : '明天没有安排日程。';
-  const message = [`${title}\n${agenda}`, watchlistSection].filter(Boolean)
+  const message = [`${title}\n${agenda}`, watchlistSection, review && formatEveningTodoReview(review)].filter(Boolean)
     .join(input.presentation === 'wechat' ? '\n\n' : '\n');
   const delivery = await deliverProactiveMessage(input, { key, message, mode: input.mode });
   if (!delivery.ok) return { ok: false, mode: input.mode, sent: false, deliveryMode: delivery.mode, message: `没有发送成功：${delivery.message}` };
 
   if (input.commit) await input.store.markSent(key);
-  return { ok: true, mode: input.mode, sent: true, key, message, deliveryMode: delivery.mode };
+  return {
+    ok: true, mode: input.mode, sent: true, key, message, deliveryMode: delivery.mode,
+    ...(todoList ? { todoList } : {}), ...(review ? { eveningReviewId: review.seedId } : {}),
+  };
 }
 
 // 微信直接展示待补事项，独立入口继续提供原有报告分段。

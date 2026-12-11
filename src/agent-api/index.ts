@@ -38,7 +38,7 @@ import { protectIncomingMessage } from "../entry/index.js";
 import { runDecisionLoop } from "../loop/index.js";
 import { formatCalendarEventDetail, formatCalendarEventLine, formatUnchangedUpdateReply } from "../reply/event-format.js";
 import { buildActionReply, WECHAT_CHECK_CALENDAR_REPLY } from "../reply/index.js";
-import { formatMobileTodoList, isMobileTodoListRequest } from '../watchlist-pullback/mobile-list.js';
+import { formatMobileTodoList, isMobileTodoListRequest, orderMobileTodos, rememberMobileTodoList } from '../watchlist-pullback/mobile-list.js';
 import { buildSettingsSummary } from "../settings-summary/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import { briefingItemStateFromCalendarEvent, lastEventStateFromCalendarEvent } from "../state/calendar-event.js";
@@ -194,7 +194,8 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     }
     if (input.presentation === 'wechat' && isMobileTodoListRequest(protectedInput.message.text)) {
         const seedItems = input.seedStore ? await input.seedStore.list() : input.state.snapshot().seed_items || [];
-        if (input.seedStore) syncSeedItemsForDecision(input.state, seedItems);
+        syncSeedItemsForDecision(input.state, seedItems, input);
+        rememberMobileTodoList(input.state, seedItems, input);
         return { ok: true, actionType: 'status_overview', requestId,
             reply: formatMobileTodoList(seedItems, input) || '手头没有待办。' };
     }
@@ -211,7 +212,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
         calendarCopyForDecision(protectedInput.message.text,input.state.snapshot(),copyClock);
     const deferred = deferDecisionState(input.state);
     if (input.seedStore) {
-    syncSeedItemsForDecision(deferred.state, await input.seedStore.list());
+    syncSeedItemsForDecision(deferred.state, await input.seedStore.list(), input);
   }
     input.secretaryContext ||= await loadSecretaryContext(input);
     trace.secretaryContext=input.secretaryContext;
@@ -473,6 +474,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
       ...normalizeTodoConstraints(loopResult.action),
       startTime: loopResult.action.startTime,
       recurrence: loopResult.action.recurrence,
+      reminderAt: loopResult.action.reminderAt,
       reminderAtStart: loopResult.action.reminderAtStart,
       state: input.state,
       seedStore: input.seedStore,
@@ -488,7 +490,10 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
         requestId,
       });
     }
-        return { ok: true, reply: formatSeedCaptureReply(seed, { now: input.now, timezone: input.timezone, presentation: input.presentation }), actionType: "seed_lite", requestId };
+        const reminder = input.presentation === 'wechat' && seed.reminderAt
+          ? await input.seedStore?.getTodoReminder?.(seed.seedId) : undefined;
+        const scheduledAt = reminder?.status === 'scheduled' ? reminder.dueAt : undefined;
+        return { ok: true, reply: formatSeedCaptureReply(seed, { now: input.now, timezone: input.timezone, presentation: input.presentation, scheduledAt }), actionType: "seed_lite", requestId };
     }
     if (loopResult.action.type === "manage_todos") {
     const result = await executeTodoInboxAction(loopResult.action, input.seedStore, input.state, input);
@@ -632,8 +637,9 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     if(loopResult.action.type==="plan_range"){const result=await proposeRangePlan({action:loopResult.action,state:input.state,calendar:input.calendar,seedStore:input.seedStore,now:input.now,timezone:input.timezone});return {...result,requestId};}
     if(loopResult.action.type==="confirm_plan"){const result=await confirmRangePlan({action:loopResult.action,state:input.state,calendar:input.calendar,seedStore:input.seedStore,now:input.now,timezone:input.timezone,presentation:input.presentation,save:input.saveInteractionState,execute:event=>executeCalendarAgentAction({action:{type:"create_event",event},input,requestId,sourceText:protectedInput.message.text,confirmedRangePlan:true})});return {...result,requestId};}
     if (loopResult.action.type === "propose_schedule") {
-    const scheduleAction = await resolveScheduleTodoTargets(loopResult.action, input.seedStore, input.state, input.presentation === 'wechat');
+    const scheduleAction = await resolveScheduleTodoTargets(loopResult.action, input.seedStore, input.state, input);
     if (!scheduleAction.ok) {
+      rememberMobileTodoList(input.state, scheduleAction.items, input);
       return { ok: false, reply: formatTodoInboxFailureReply(scheduleAction.message, scheduleAction.items, input), actionType: "propose_schedule", requestId };
     }
     const proposal = await executeScheduleProposal({
@@ -697,7 +703,8 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
   }
     if (loopResult.action.type === "status_overview") {
         const seedItems = input.seedStore ? await input.seedStore.list() : undefined;
-        if (seedItems) syncSeedItemsForDecision(input.state, seedItems);
+        if (seedItems) syncSeedItemsForDecision(input.state, seedItems, input);
+        rememberMobileTodoList(input.state, seedItems || input.state.snapshot().seed_items || [], input);
         const reminderStatus = await reminderOverview(input.wechatReminderStore);
         return {
             ok: true,
@@ -736,10 +743,11 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
   });
 }
 function isStructuredSeedReminder(action: Extract<CalendarAction, { type: "remember_todo" }>): boolean {
-  return Boolean(action.reminderAtStart === true && action.startTime && action.recurrence);
+  return Boolean(action.reminderAt || (action.reminderAtStart === true && action.startTime && action.recurrence));
 }
-function syncSeedItemsForDecision(state: ShortTermStateStore, items: Awaited<ReturnType<SeedLiteStore["list"]>>) {
-  state.update(buildSeedLiteStatePatch(items));
+function syncSeedItemsForDecision(state: ShortTermStateStore, items: Awaited<ReturnType<SeedLiteStore["list"]>>, input: CalendarAgentRequest) {
+  const patch = buildSeedLiteStatePatch(items);
+  state.update({ ...patch, ...(input.presentation === 'wechat' ? { seed_items: orderMobileTodos(items, input) } : {}) });
 }
 function clearPendingContext(state: ShortTermStateStore) {
     const snapshot = state.snapshot(), unresolved = retainUncertainContext(snapshot);

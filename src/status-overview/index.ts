@@ -39,7 +39,7 @@ export function buildStatusOverview(input: StatusOverviewInput): string {
     wechat && isExpiredPlan(state, input.now) ? formatExpiredPlan(state) : '',
     ...seedSections,
   ].filter((section): section is string => Boolean(section));
-  const shelvedHint = formatShelvedHint(allSeedItems);
+  const shelvedHint = wechat ? '' : formatShelvedHint(allSeedItems);
   const partialHint = !wechat && buildConversationContext(state).partial ? "部分较早记录未进入本次上下文，请指定要核对的事项；不能据此认定所有事项已经处理完。" : "";
 
   if (sections.length === 0 && partialHint) return [EMPTY_STATUS_REPLY, partialHint, shelvedHint].filter(Boolean).join("\n");

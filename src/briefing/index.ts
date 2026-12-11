@@ -12,6 +12,8 @@ import { briefingItemStateFromCalendarEvent } from "../state/calendar-event.js";
 import type { ShortTermState, ShortTermStateStore } from "../state/index.js";
 import { advanceWatchlistPullback } from "../watchlist-pullback/index.js";
 import type { ReplyPresentation } from "../dialogue/reply-types.js";
+import { rememberMobileTodoList } from '../watchlist-pullback/mobile-list.js';
+import { selectEveningTodoReview, formatEveningTodoReview } from '../watchlist-pullback/evening-review.js';
 
 export type ExecuteDailyBriefingInput = {
   briefingType: "morning" | "evening";
@@ -35,7 +37,7 @@ export async function executeDailyBriefing(input: ExecuteDailyBriefingInput): Pr
 
   if (!listResult.ok) return { ok: false, reply: `没有成功：${listResult.message}` };
   const listedSeedItems = input.seedStore ? await input.seedStore.list() : [];
-  const seedItems = await advanceWatchlistPullback({ seedStore: input.seedStore, seedItems: listedSeedItems, today: input.today });
+  const seedItems = await advanceWatchlistPullback({ seedStore: input.seedStore, seedItems: listedSeedItems, today: input.today, preserveActive: input.presentation === 'wechat' });
 
   const numberedItems = listResult.data.map((event, index) => briefingItemStateFromCalendarEvent(event, index + 1, targetDate));
   input.state.update(buildSeedLiteStatePatch(seedItems, {
@@ -46,8 +48,11 @@ export async function executeDailyBriefing(input: ExecuteDailyBriefingInput): Pr
   const title = `${input.briefingType === "morning" ? "早报" : "晚报"}｜${formatCalendarDateLabel(targetDate)}`;
   const watchlistSection = formatWatchlistSection(input.state.snapshot(), seedItems, input);
   if (input.presentation === 'wechat') {
+    rememberMobileTodoList(input.state, seedItems, input);
     const agenda = formatWechatBriefingAgenda(listResult.data, targetDate, input.today, { ...input, completeCalendar: hasCompleteCalendarList(listResult) });
-    return { ok: true, reply: [`${title}\n${agenda}`, watchlistSection].filter(Boolean).join('\n\n') };
+    const stale = input.briefingType === 'evening' && input.now
+      ? selectEveningTodoReview(seedItems, { today: input.today, now: input.now, timezone: input.timezone }) : undefined;
+    return { ok: true, reply: [`${title}\n${agenda}`, watchlistSection, stale && formatEveningTodoReview(stale)].filter(Boolean).join('\n\n') };
   }
   if (listResult.data.length === 0 && !watchlistSection) {
     return { ok: true, reply: `${title}\n这一天没有日程。` };

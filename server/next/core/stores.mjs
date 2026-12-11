@@ -1,4 +1,6 @@
 // 将既有待办、提醒和经验算法接到个人仓库，模型不能指定其他人的存储范围。
+import { getTodoReminder, reconcileTodoReminders } from './todo-reminders.mjs';
+
 const clean = value => JSON.parse(JSON.stringify(value));
 
 // 在短事务内重新读取最新快照，调用原纯内存算法并保存结果。
@@ -18,9 +20,38 @@ function wrappedStore({ repository, scope, id, create, snapshot, readonly, mutat
   return output;
 }
 
+// 同一个事务同步待办与提醒；调用方可以先在这个事务验证送达回执。
+export async function mutateSeedStoreInTransaction({ tx, modules, method, args, now, timezone, todoRemindersEnabled }) {
+  const record = await tx.get('core_user', 'todos');
+  const store = modules.seed.createMemorySeedLiteStore(record?.data || []);
+  const before = await store.list();
+  const result = await store[method](...args);
+  const after = await store.list();
+  const explicitlySet = new Set();
+  if (method === 'add' && args[0].reminderAt) explicitlySet.add(result.seedId);
+  if (method === 'update' && args[1].reminderAt && !args[1].clearReminder) args[0].forEach(id => explicitlySet.add(id));
+  await reconcileTodoReminders({ tx, before, after, explicitlySet, now, timezone, enabled: todoRemindersEnabled });
+  await tx.put('core_user', 'todos', clean(after), { expectedRevision: record?.revision || 0 });
+  return result;
+}
+
 // 待办与提醒属于个人，同一人的不同会话共享真实收件箱和提醒任务。
-export function createCoreStores({ modules, repository, scope, guardTransaction, measure = (_phase, action) => action() }) {
-  const seedStore = wrappedStore({ repository, scope, guardTransaction, measure, id: 'todos', create: data => modules.seed.createMemorySeedLiteStore(data || []), snapshot: store => store.list(), readonly: ['list'], mutating: ['add', 'complete', 'update', 'updateLatest'] });
+export function createCoreStores({ modules, repository, scope, guardTransaction = async () => {}, clock = Date.now, timezone, todoRemindersEnabled = false, measure = (_phase, action) => action() }) {
+  const seedStore = {
+    list: () => measure('todos.read', async () => {
+      const record = await repository.read(scope, 'core_user', 'todos');
+      return modules.seed.createMemorySeedLiteStore(record?.data || []).list();
+    }),
+    ...(todoRemindersEnabled && {
+      getTodoReminder: seedId => measure('todos.read', () => repository.transaction(scope, tx => getTodoReminder(tx, seedId), { readOnly: true })),
+    }),
+  };
+  for (const method of ['add', 'complete', 'update', 'updateLatest']) {
+    seedStore[method] = (...args) => measure('todos.write', () => repository.transaction(scope, async tx => {
+      await guardTransaction(tx);
+      return mutateSeedStoreInTransaction({ tx, modules, method, args, now: clock(), timezone, todoRemindersEnabled });
+    }));
+  }
   const reminderStore = wrappedStore({ repository, scope, guardTransaction, measure, id: 'reminders',
     create: data => modules.reminders.createMemoryWechatReminderStore(data?.jobs || [], data?.series || [], data?.eventSettings),
     snapshot: async store => {

@@ -57,6 +57,7 @@ export function createMirrorReminderReconciler({ repository, calendarDirectory, 
     const pairs = new Map(pairsList.map(row => [row.id, row])), references = new Map((pair.nativeSeriesVersion === 1 ? nativeRefs : refs).map(row => [row.id, row])), reads = new Map(), proposals = [];
     let work = 0;
     for (const job of record.data.jobs) {
+      if (job.todo) { report.skipped++; continue; }
       const found = mapping(job, links, sourceRefs, pairs), relevant = found.matches.filter(match => match.link.data.pairId === pairId);
       if (!relevant.length) { report.skipped++; continue; }
       report.examined++;

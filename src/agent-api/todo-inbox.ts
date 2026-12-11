@@ -8,7 +8,7 @@ import type { ShortTermStateStore } from "../state/index.js";
 import { filterWatchlistGroup, WATCHLIST_GROUPS } from "../watchlist-pullback/groups.js";
 import {seedScheduleItem,inheritScheduleConstraints} from './todo-schedule-constraints.js';
 import {createActiveTodo,reconcileActiveTodo} from '../state/active-todo.js';
-import { formatMobileTodoList } from '../watchlist-pullback/mobile-list.js';
+import { formatMobileTodoList, rememberMobileTodoList, orderMobileTodos } from '../watchlist-pullback/mobile-list.js';
 import type { CalendarEventFormatOptions } from '../reply/event-format.js';
 export {formatSeedCaptureReply} from './todo-receipt.js';
 
@@ -24,45 +24,64 @@ export async function executeTodoInboxAction(
   options: CalendarEventFormatOptions = {},
 ): Promise<{ ok: boolean; reply: string }> {
   const items = await readCurrentSeedLiteItems(seedStore, state);
-  const activeItems = filterActiveSeedItems(items);
+  const globalNumbers = options.presentation === 'wechat';
+  const activeItems = globalNumbers ? orderMobileTodos(items, options) : filterActiveSeedItems(items);
   if (action.operation === "list") {
     const limit = action.limit && action.limit > 0 ? Math.min(action.limit, 20) : undefined;
-    const visible = limit ? activeItems.slice(0, limit) : activeItems;
-    return { ok: true, reply: options.presentation === 'wechat'
+    const visible = !globalNumbers && limit ? activeItems.slice(0, limit) : activeItems;
+    rememberMobileTodoList(state, visible, options);
+    return { ok: true, reply: globalNumbers
       ? formatMobileTodoList(visible, options) || '手头没有待办。'
       : formatTodoInboxReply(visible, filterShelvedSeedItems(items).length) };
   }
   if (action.operation === "list_shelved") {
     const shelvedItems = filterShelvedSeedItems(items);
     const limit = action.limit && action.limit > 0 ? Math.min(action.limit, 20) : undefined;
+    if (globalNumbers) {
+      const list = shelvedItems.map(item => '· ' + item.title).join('\n');
+      return { ok: true, reply: list ? '之前说先放一放的事\n' + list : '没有先放一放的事。' };
+    }
     return { ok: true, reply: formatShelvedTodoInboxReply(limit ? shelvedItems.slice(0, limit) : shelvedItems, activeItems.length) };
   }
 
   const isRestore = action.operation === "restore";
   const targetItems = isRestore ? filterShelvedSeedItems(items) : activeItems;
-  const globalNumbers = options.presentation === 'wechat';
-  const resolved = resolveTodoTargets(targetItems, action.target, isRestore ? "搁置项" : "待推进", globalNumbers);
-  if (!resolved.ok) return { ok: false, reply: isRestore ? formatShelvedTodoInboxFailureReply(resolved.message, targetItems)
-    : formatTodoInboxFailureReply(resolved.message, targetItems, options) };
+  const view = globalNumbers && !isRestore ? state.snapshot().todo_list_view : undefined;
+  const resolved = resolveTodoTargets(targetItems, action.target, globalNumbers ? "待办" : isRestore ? "搁置项" : "待推进", globalNumbers, view?.ids);
+  if (!resolved.ok) {
+    if (!isRestore) rememberMobileTodoList(state, targetItems, options);
+    return { ok: false, reply: isRestore && !globalNumbers ? formatShelvedTodoInboxFailureReply(resolved.message, targetItems)
+      : formatTodoInboxFailureReply(resolved.message, targetItems, options) };
+  }
   const seedIds = resolved.items.map((item) => item.seedId);
 
   if (action.operation === "update") {
-    const nextItems = await updateSeedLiteItems(seedStore, state, seedIds, action.patch);
-    const reply = formatTodoUpdateReply(resolved.items,nextItems,action.patch);
+    const nextItems = await updateSeedLiteItems(seedStore, state, seedIds, { ...action.patch, ...(globalNumbers && options.now ? { updatedAt: options.now } : {}) });
+    const scheduled = new Map<string, string>();
+    if (globalNumbers && action.patch.reminderAt && seedStore?.getTodoReminder) {
+      for (const id of seedIds) {
+        const reminder = await seedStore.getTodoReminder(id);
+        if (reminder?.status === 'scheduled') scheduled.set(id, reminder.dueAt);
+      }
+    }
+    const reply = formatTodoUpdateReply(resolved.items, nextItems, action.patch, { ...options, scheduled });
     return { ok: true, reply };
   }
 
   if (action.operation === "shelve") {
-    await updateSeedLiteItems(seedStore, state, seedIds, { status: "shelved" });
-    return { ok: true, reply: `已搁置待推进：${resolved.items.map((item) => item.title).join("、")}` };
+    await updateSeedLiteItems(seedStore, state, seedIds, { status: "shelved", ...(globalNumbers && options.now ? { updatedAt: options.now } : {}) });
+    return { ok: true, reply: globalNumbers ? `好，「${resolved.items.map(item => item.title).join('、')}」先放一放。`
+      : `已搁置待推进：${resolved.items.map((item) => item.title).join("、")}` };
   }
 
   if (action.operation === "restore") {
-    await updateSeedLiteItems(seedStore, state, seedIds, { status: "active" });
-    return { ok: true, reply: `已恢复待推进：${resolved.items.map((item) => item.title).join("、")}` };
+    await updateSeedLiteItems(seedStore, state, seedIds, { status: "active", ...(globalNumbers && options.now ? { updatedAt: options.now } : {}) });
+    return { ok: true, reply: globalNumbers ? `好，我接着帮你记着「${resolved.items.map(item => item.title).join('、')}」。`
+      : `已恢复待推进：${resolved.items.map((item) => item.title).join("、")}` };
   }
 
   const nextItems = await removeSeedLiteItems(seedStore, state, seedIds);
+  if (globalNumbers) return { ok: true, reply: formatWechatTodoRemoval(action.operation, resolved.items, nextItems) };
   const verb = action.operation === "complete" ? "已完成待推进" : "已取消待推进";
   return { ok: true, reply: formatTodoRemovalSuccessReply(verb, resolved.items, nextItems) };
 }
@@ -76,6 +95,7 @@ export async function captureSeedLite(input: SeedPlanningFields & {
   targetDate?: string;
   startTime?: string;
   recurrence?: SeedLiteItem["recurrence"];
+  reminderAt?: string;
   reminderAtStart?: boolean;
   state: ShortTermStateStore;
   seedStore: SeedLiteStore | undefined;
@@ -88,6 +108,7 @@ export async function captureSeedLite(input: SeedPlanningFields & {
       targetDate: input.targetDate,
       startTime: input.startTime,
       recurrence: input.recurrence,
+      reminderAt: input.reminderAt,
       reminderAtStart: input.reminderAtStart,
       createdAt: input.createdAt,
       sourceText: input.sourceText,
@@ -99,7 +120,7 @@ export async function captureSeedLite(input: SeedPlanningFields & {
   const current = readSeedItemsFromState(input.state);
   const existing = current.find((item) => item.title === input.title.trim());
   const item =
-    (existing ? applySeedPlanningPatch(existing, { notes: input.notes }) : undefined) ||
+    (existing ? applySeedLitePatch(existing, { notes: input.notes, reminderAt: input.reminderAt, updatedAt: input.createdAt }) : undefined) ||
     createSeedLiteItem(
       {
         ...normalizeSeedPlanningFields(input),
@@ -108,13 +129,14 @@ export async function captureSeedLite(input: SeedPlanningFields & {
         targetDate: input.targetDate,
         startTime: input.startTime,
         recurrence: input.recurrence,
+        reminderAt: input.reminderAt,
         reminderAtStart: input.reminderAtStart,
         createdAt: input.createdAt,
         sourceText: input.sourceText,
       },
       current.length + 1,
     );
-  syncSeedLiteState(input.state, existing ? current.map(candidate => candidate.seedId === existing.seedId ? item : candidate) : [...current, item].slice(-20), { pending_clarification: undefined,active_todo:createActiveTodo(item,input.state.snapshot(),input.createdAt) });
+  syncSeedLiteState(input.state, existing ? current.map(candidate => candidate.seedId === existing.seedId ? item : candidate) : [...current, item], { pending_clarification: undefined,active_todo:createActiveTodo(item,input.state.snapshot(),input.createdAt) });
   return item;
 }
 
@@ -131,10 +153,13 @@ export async function resolveScheduleTodoTargets(
   action: Extract<CalendarAction, { type: "propose_schedule" }>,
   seedStore: SeedLiteStore | undefined,
   state: ShortTermStateStore,
-  globalNumbers = false,
+  options: CalendarEventFormatOptions = {},
 ): Promise<ScheduleTodoTargetResolution> {
   if (!action.items.some((item) => item.target)) return { ok: true, action };
-  const items = filterActiveSeedItems(await readCurrentSeedLiteItems(seedStore, state));
+  const stored = await readCurrentSeedLiteItems(seedStore, state);
+  const globalNumbers = options.presentation === 'wechat';
+  const items = globalNumbers ? orderMobileTodos(stored, options) : filterActiveSeedItems(stored);
+  const view = globalNumbers ? state.snapshot().todo_list_view : undefined;
   const targetDates: string[] = [];
   const reminderStartTimes: string[] = [];
   const resolvedItems: ScheduleItemDraft[] = [];
@@ -145,7 +170,7 @@ export async function resolveScheduleTodoTargets(
       continue;
     }
 
-    const resolved = resolveTodoTargets(items, item.target, '待推进', globalNumbers);
+    const resolved = resolveTodoTargets(items, item.target, globalNumbers ? '待办' : '待推进', globalNumbers, view?.ids);
     if (!resolved.ok) return { ok: false, message: resolved.message, items };
     const { target, ...rest } = item;
     for (const resolvedItem of resolved.items) {
@@ -212,6 +237,14 @@ function formatTodoRemovalSuccessReply(verb: string, removedItems: SeedLiteItem[
   const remaining = filterActiveSeedItems(nextItems).length;
   if (remaining === 0) return base;
   return `${base}\n还有 ${remaining} 件待推进。`;
+}
+
+// 微信只说划掉了哪些事。如果回读还有该事项，保留未确认的事实。
+function formatWechatTodoRemoval(operation: string, removed: SeedLiteItem[], remaining: SeedLiteItem[]): string {
+  const titles = removed.map(item => `「${item.title}」`).join('、');
+  const ids = new Set(remaining.map(item => item.seedId));
+  if (removed.some(item => ids.has(item.seedId))) return `我还没核对到${titles}已划掉。回“查看待办”可以看看现在的记录。`;
+  return operation === 'complete' ? `好，${titles}做完了，我划掉了。` : `好，${titles}划掉了。`;
 }
 
 async function readCurrentSeedLiteItems(seedStore: SeedLiteStore | undefined, state: ShortTermStateStore): Promise<SeedLiteItem[]> {
@@ -289,7 +322,7 @@ function filterShelvedSeedItems(items: SeedLiteItem[]): SeedLiteItem[] {
   return items.filter((item) => item.status === "shelved");
 }
 
-function resolveTodoTargets(items: SeedLiteItem[], target: TodoTarget, itemLabel = "待推进", globalNumbers = false): { ok: true; items: SeedLiteItem[] } | { ok: false; message: string } {
+function resolveTodoTargets(items: SeedLiteItem[], target: TodoTarget, itemLabel = "待推进", globalNumbers = false, displayedIds?: readonly string[]): { ok: true; items: SeedLiteItem[] } | { ok: false; message: string } {
   if (target.group) {
     const grouped = filterTodoTargetGroup(items, target.group);
     if (grouped.length === 0) return { ok: false, message: formatEmptyGroupMessage(target.group) };
@@ -303,10 +336,12 @@ function resolveTodoTargets(items: SeedLiteItem[], target: TodoTarget, itemLabel
     return { ok: false, message: "这里有不同分组，请说“待推进第几个”“待安排第几个”或“待提醒第几个”。" };
   }
 
-  if (target.itemNumbers) {
+  const numbers = target.itemNumbers || (target.itemNumber ? [target.itemNumber] : undefined);
+  if (numbers && (displayedIds || target.itemNumbers)) {
     const resolved: SeedLiteItem[] = [];
-    for (const itemNumber of target.itemNumbers) {
-      const item = items[itemNumber - 1];
+    const byId = displayedIds && new Map(items.map(item => [item.seedId, item]));
+    for (const itemNumber of numbers) {
+      const item = byId ? byId.get(displayedIds![itemNumber - 1]) : items[itemNumber - 1];
       if (!item) return { ok: false, message: `没有找到第 ${itemNumber} 个${itemLabel}。` };
       if (!resolved.some((candidate) => candidate.seedId === item.seedId)) resolved.push(item);
     }
@@ -352,11 +387,14 @@ function resolveTodoTarget(items: SeedLiteItem[], target: TodoTarget, itemLabel 
   const query = target.title.trim();
   const exact = items.filter((item) => item.title === query);
   if (exact.length === 1) return { ok: true, item: exact[0] };
-  if (exact.length > 1) return { ok: false, message: `找到多个${itemLabel}：${exact.map((item) => item.title).join("、")}。请说对应分组里的第几个。` };
+  const ambiguous = (matches: SeedLiteItem[]) => itemLabel === '待办'
+    ? '有几件事看起来都像。你说的是下面第几件？'
+    : `找到多个${itemLabel}：${matches.map(item => item.title).join("、")}。请说对应分组里的第几个。`;
+  if (exact.length > 1) return { ok: false, message: ambiguous(exact) };
 
   const fuzzy = items.filter((item) => item.title.includes(query) || query.includes(item.title));
   if (fuzzy.length === 1) return { ok: true, item: fuzzy[0] };
-  if (fuzzy.length > 1) return { ok: false, message: `找到多个${itemLabel}：${fuzzy.map((item) => item.title).join("、")}。请说对应分组里的第几个。` };
+  if (fuzzy.length > 1) return { ok: false, message: ambiguous(fuzzy) };
   return { ok: false, message: `没有找到这个${itemLabel}。` };
 }
 

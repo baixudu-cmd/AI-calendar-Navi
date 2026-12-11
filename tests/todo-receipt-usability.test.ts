@@ -4,6 +4,7 @@ import {formatSeedCaptureReply,executeTodoInboxAction} from '../src/agent-api/to
 import {handleCalendarAgentRequest} from '../src/agent-api/index.js';
 import {createShortTermStateStore} from '../src/state/index.js';
 import {createMemorySeedLiteStore,type SeedLiteItem} from '../src/seed-lite/index.js';
+import {validateToolCall} from '../src/tool-contract/index.js';
 
 // 固定业务决策只执行一次；所有日历写入都立即失败，防止测试误用外部能力。
 async function capture(title:string,fields:Record<string,unknown>={},existing:SeedLiteItem[]=[]){
@@ -21,6 +22,48 @@ describe('待办新增的简短回执',()=>{
   it('重复提醒保留间隔和次数，不把每两天误写成每天',()=>{const reply=formatSeedCaptureReply({seedId:'seed',title:'喝水',targetDate:'2026-11-02',startTime:'09:00',reminderAtStart:true,recurrence:{frequency:'daily',interval:2,count:5}} as any);expect(reply).toContain('每2天');expect(reply).toContain('09:00');expect(reply).toContain('共5次');expect(reply).not.toContain('每天');});
   it('每周多个时刻保留星期与重复次数',()=>{const reply=formatSeedCaptureReply({title:'复习',startTime:'20:00',reminderAtStart:true,recurrence:{frequency:'weekly',byWeekday:['MO','WE'],interval:2,count:6}});expect(reply).toContain('每2周的周一、周三 20:00，共6次');expect(reply).toContain('尚未创建日历日程');});
   it('不能拆分时不附上已经不适用的分段要求',()=>{const item={title:'读材料',durationMinutes:90,splitAllowed:false,minBlockMinutes:30};const reply=formatSeedCaptureReply(item);expect(reply).toContain('一次做完');expect(reply).not.toContain('每段');expect(item.minBlockMinutes).toBe(30);});
+});
+
+describe('微信待办提醒回执', () => {
+  const context = { presentation: 'wechat' as const, now: '2026-10-31T08:00:00+08:00', timezone: 'Asia/Shanghai' };
+  const args = { title: '给财务打电话', reminderAt: '2026-11-01 10:00', startTimeEvidence: '上午10点' };
+  const text = '明天上午10点提醒我给财务打电话';
+
+  it('用用户的明确钟点设置提醒，拒绝不存在的日期和未经说明的钟点', () => {
+    const validate = (reminderAt: string) => validateToolCall({
+      toolName: 'assistant.remember_todo', arguments: { ...args, reminderAt },
+    }, { sourceText: text });
+    expect(validate(args.reminderAt)).toMatchObject({ ok: true, call: { arguments: { reminderAt: args.reminderAt } } });
+    expect(validate('2026-02-30 10:00')).toMatchObject({ ok: false, reason: 'invalid_arguments' });
+    expect(validate('2026-11-01 14:00')).toMatchObject({ ok: false, reason: 'guard_rejected' });
+    expect(validateToolCall({ toolName: 'assistant.manage_todos', arguments: {
+      operation: 'update', target: { itemNumber: 1 }, patch: { reminderAt: '今天下午' },
+    } })).toMatchObject({ ok: false });
+  });
+
+  it.each([true, false])('提醒投递成功预约=%s 时按实际回执说话', async scheduled => {
+    const store = createMemorySeedLiteStore();
+    const seedStore = { ...store, async getTodoReminder(id: string) {
+      const item = (await store.list()).find(item => item.seedId === id);
+      return scheduled && item?.reminderAt === args.reminderAt
+        ? { status: 'scheduled' as const, dueAt: '2026-11-01T02:00:00.000Z' } : undefined;
+    } };
+    let writes = 0;
+    const deny = async () => { writes++; throw Error('不写日历'); };
+    const result = await handleCalendarAgentRequest({
+      ...context, text, state: createShortTermStateStore(), seedStore,
+      decisionClient: { decide: async () => ({ type: 'remember_todo', ...args }) },
+      calendar: { listEvents: async () => ({ ok: true, data: [] }), createEvent: deny, updateEvent: deny, deleteEvent: deny },
+    });
+    expect(result).toMatchObject({ ok: true, actionType: 'seed_lite',
+      reply: scheduled ? '记着了，明天 10:00提醒你给财务打电话。' : '记下了「给财务打电话」。微信提醒没设上。' });
+    expect(await seedStore.list()).toMatchObject([{ title: args.title, reminderAt: args.reminderAt }]);
+    expect(writes).toBe(0);
+  });
+
+  it('随手记一件事时只回一句', () => {
+    expect(formatSeedCaptureReply({ title: '代取信件', priority: 2, splitAllowed: false }, context)).toBe('记下了，回头别忘。');
+  });
 });
 
 describe('待办操作成功只确认结果',()=>{
