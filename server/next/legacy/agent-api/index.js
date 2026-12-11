@@ -36,8 +36,8 @@ import { captureSeedLite, buildSeedLiteStatePatch, executeTodoInboxAction, forma
 import { parseEventStart } from "./event-query.js";
 import { resolvePendingDelete, resolvePendingBatchDelete, executeDeleteConfirmation, formatPendingDeleteForReply, formatPendingDeleteItemsForReply } from "./delete-flow.js";
 import { resolveExecutableAction, verifyUpdateExecutionResult } from "./update-flow.js";
-import { durationContinuation } from './duration-continuation.js';
-import { durationRequest, prepareDurationSelection } from './duration-selection.js';
+import { durationContinuation, durationChoice } from './duration-continuation.js';
+import { durationRequest, prepareDurationSelection, replacementDurationRequest } from './duration-selection.js';
 import { requiresOrdinalSource, resolveOrdinalReply, resolveOrdinalUpdate } from './update-selection.js';
 import { comparisonNeedsTarget, UPDATE_COMPARISON_TARGET_REQUIRED } from './update-comparison-guard.js';
 import {directCalendarRead,hasUnspecifiedMeetingParty,ordinaryCalendarWindow} from './direct-calendar-read.js';
@@ -217,20 +217,26 @@ async function handleCalendarAgentRequestCore(input, requestId, trace, recovered
         const text = protectedInput.message.text;
         let duration = durationRequest(text,input,loopResult.action);
         const hold = input.state.snapshot().pending_duration_selection;
-        if (hold && duration?.patch) {
+        const replacement=replacementDurationRequest(hold,text,input,loopResult.action);
+        if (replacement) duration=replacement;
+        if (!replacement && hold && duration?.patch) {
             const old = durationRequest(hold.text,{...input,now:hold.now,timezone:hold.timezone},hold.selector ? {type:'calendar_duration_selection',selector:hold.selector} : loopResult.action);
             if (old?.held) duration = {...old,edit:true};
             else if (old?.participant && !duration.participant) duration = {...duration,participant:old.participant};
         }
-        const continuation = !duration && durationContinuation(hold,text,loopResult.action);
-        if (continuation?.dismiss || continuation?.independent) input.state.update({pending_duration_selection:undefined});
+        const choice=!duration && durationChoice(hold,text,input.state.snapshot(),input.now);
+        const continuation = !duration && (choice?.chosen ? {repeat:true} : durationContinuation(hold,text,loopResult.action));
+        if (continuation?.dismiss || continuation?.independent) input.state.update({pending_duration_selection:undefined,...(hold?.choice && !input.state.snapshot().pending_resolution?.status && {pending_resolution:undefined})});
         if (continuation?.dismiss) {
             trace.action = {type:'analyze_schedule'};
             return {ok:true,reply:'好，这次先不改。',actionType:'duration_dismissed',requestId};
         }
         if (continuation?.repeat) {
             const age = Date.parse(input.now)-Date.parse(hold.now);
-            duration = age>=0 && age<20*60_000 && durationRequest(hold.text,{...input,now:hold.now,timezone:hold.timezone},hold.selector ? {type:'calendar_duration_selection',selector:hold.selector} : loopResult.action);
+            const previousAction=hold.selector ? {type:'calendar_duration_selection',selector:hold.selector} :
+                hold.choice ? {patch:{startTime:hold.sourceTime}} : loopResult.action;
+            duration = age>=0 && age<20*60_000 && durationRequest(hold.text,{...input,now:hold.now,timezone:hold.timezone},previousAction);
+            if (choice && duration?.patch) duration={...duration,selection:choice};
             duration ||= {held:'之前那场还没核实。请重新说明要比较的日期和条件。',edit:true};
         }
         if (duration) {
@@ -238,7 +244,13 @@ async function handleCalendarAgentRequestCore(input, requestId, trace, recovered
             const prepared = await prepareDurationSelection(duration, input);
             if (duration.edit && !prepared.action && !prepared.choice && !hold)
                 input.state.update({pending_duration_selection:{text,now:input.now,timezone:input.timezone || 'Asia/Shanghai',...(loopResult.action?.selector&&{selector:loopResult.action.selector})}});
-            if (prepared.action || prepared.choice) input.state.update({pending_duration_selection:undefined});
+            if (prepared.choice) {
+                const origin=duration.selection && hold || {text,now:input.now,timezone:input.timezone || 'Asia/Shanghai',
+                    ...(loopResult.action?.selector && {selector:loopResult.action.selector}),
+                    ...(duration.patch.startTime && {sourceTime:duration.patch.startTime})};
+                input.state.update({pending_duration_selection:{...origin,choice:true}});
+            }
+            if (prepared.action) input.state.update({pending_duration_selection:undefined});
             if (prepared.action) {
                 trace.action = prepared.action;
                 expirePendingInteractionState(input.state, prepared.action);
