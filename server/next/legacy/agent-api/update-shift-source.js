@@ -5,7 +5,7 @@ const enNumber = String.raw`(?:\d{1,4}|(?:${Object.keys(englishNumbers).join('|'
 const enAmount = String.raw`(?:(?:a half|half an|half one) hour|${enNumber} (?:hours?|minutes?|mins?))`;
 const enQuantity = new RegExp(String.raw`^(?:(back|later|earlier|forward) )?(?:by )?(${enAmount})(?: (earlier|later))?$`,'u');
 const zhAmount = String.raw`(?:半(?:个)?小时|(?:\d{1,4}|[一二两三四五六七八九十]{1,3})\s*(?:个?小时|分钟))`;
-const zhDirection = String.raw`(?:推迟|延后|提前|往后[移挪放调]?|往前[移挪放调]?)`;
+const zhDirection = String.raw`(?:推迟|延后|顺延|提前|往后[移挪放调]?|往前[移挪放调]?)`;
 const zhQuantity = new RegExp(String.raw`^(${zhDirection})\s*(${zhAmount})$`,'u');
 
 // 英中文数量仅在完整数字和受支持的时间单位同时出现时换算。

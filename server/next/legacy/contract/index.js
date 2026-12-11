@@ -312,7 +312,12 @@ export function normalizeCreateClarification(value) {
     if (invalidEventDateTime(draft, ["date", "endDate", "startTime", "endTime"]))
         return null;
     try {
-        return { question: businessQuestionForMissing(value.missing), missing: [...value.missing], createDraft: { ...resolveClarifyDraft({}, { ...normalizePatch(draft), ...(draft.durationMinutes !== undefined ? { durationMinutes: draft.durationMinutes } : {}) }), title: draft.title } };
+        // 前面已核对草案的时段枚举。普通日历补丁不含时段，待补草案要单独保留。
+        return { question: businessQuestionForMissing(value.missing), missing: [...value.missing], createDraft: { ...resolveClarifyDraft({}, {
+            ...normalizePatch(draft),
+            ...(draft.preferredWindow !== undefined ? { preferredWindow: draft.preferredWindow } : {}),
+            ...(draft.durationMinutes !== undefined ? { durationMinutes: draft.durationMinutes } : {}),
+        }), title: draft.title } };
     }
     catch {
         return null;

@@ -5,9 +5,35 @@ const unchanged = /^(?:leave (?:all )?(?:the )?other (?:events|meetings|appointm
 const separators=/[，,。.;；!！?？\n]/u;
 const softEnd=/(?:就好|就行|即可|一下|吧|哦|哈|吗|呢|呀|啊)$/u;
 
+// 只识别末尾独立的展示要求。人员、地点和任何修饰字段的条件都留给原筛选器。
+const fieldRequest=/^(?:请|麻烦你?)?(?:顺便|另外|再|也)?(?:只(?:要|用|需)?|我只想)?(?:看|说(?:一下|下)?|报(?:一下|下)?|列出|告诉我|给我|我想知道|想知道)?(?:它|那场|这场)?(?:的)?(会名|(?:会议|日程)?(?:名称|标题|名字)|(?:开始|结束|散会)(?:时间|时刻)|(?:几[点时]|什么时候)(?:开(?:始|会)?|结束|散(?:会)?)|(?:总共|一共)?(?:开|持续)?多久|时长)$/u;
+export function displayRequest(source) {
+    const text=source.trim().replace(/[。.!！?？]+$/u,'');
+    const clause=text.split(separators).at(-1);
+    if (!clause || clause===text) return;
+    const match=fieldRequest.exec(clause.trim().replace(softEnd,''));
+    if (!match) return;
+    return {
+        clause:clause.trim(),
+        titleOnly:/只/u.test(clause) && /名|标题/u.test(match[1]),
+        subject:text.slice(0,-clause.length-1).trim(),
+    };
+}
+
+// 整场平移必须同时改变两个端点。单独提及开始或结束时，让用户明确变更范围。
+const bothEnds=/(?:起止|开始(?:时间|时刻)?(?:和|与|及|、)结束|开场(?:和|与|及|、)散场)(?:时间|时刻)?(?:都|也)?(?:一起|同时|同步|一并)?$/u;
+export function wholeEventSubject(prefix) {
+    const base=prefix.trim().replace(bothEnds,'').trim();
+    if (/(?:开始|结束|散会|开场|散场|起始|截止)(?:时间|时刻)?(?:都|也)?(?:只|要|需要|一起|同时|同步|一并)?$/u.test(base) ||
+        /(?:别|不|先别|暂缓|暂停|取消|无需|禁止|放弃)(?:再|把|将)?$/u.test(base) ||
+        /\b(?:start|end|finish)(?:ing)?(?: time)?(?: by| to)?$/iu.test(base)) return;
+    return base;
+}
+
 // “时长”本身没说明要保留还是修改，只有明确说沿用原时长才可跳过。
 export function unchangedClause(source) {
-    const part=source.trim().replace(softEnd,'').trim();
+    const part=source.trim().replace(/[。.!！?？]+$/u,'').replace(softEnd,'').trim();
+    if (/^(?:开|用|持续)多久(?:照旧|不变|和原来一样)$/u.test(part)) return true;
     return scope.test(part) || unchanged.test(part) ||
         (duration.test(part) && /保持|保留|维持|沿用|原|仍|还是|继续|不变|照旧|别改|不改|不调整|一起|跟着|相应|同步/u.test(part));
 }

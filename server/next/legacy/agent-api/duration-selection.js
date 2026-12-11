@@ -1,4 +1,4 @@
-import { durationActionSource, durationTitleKind, unchangedClause, exactReplacementName, replacementInstruction } from './duration-evidence.js';
+import { displayRequest, durationActionSource, durationTitleKind, unchangedClause, exactReplacementName, replacementInstruction, wholeEventSubject } from './duration-evidence.js';
 import { likelyDuration } from '../contract/duration-tool.js';
 // 日程时长比较根据当前账号的实际场次筛选，查询和改期共用相同的范围、分类和时长计算。
 import { participantFacts } from '../../connectors/participant-facts.mjs';
@@ -18,8 +18,8 @@ const periods = /上午|早上|下午|晚上|\b(?:morning|afternoon|evening)\b/g
 const uncertainty = '我没能核实所有候选的类型或起止时间，还不能确定哪场符合。';
 const unsupported = '你想比较哪一天、哪类日程？我还没能核实你说的筛选条件。';
 const speak = /(?:开(?:得|的)|持续(?:的)?|耗了|花了|总共|大概|到底|分别|之中|那(?:一)?[场个次项条]?|请(?:问|你)?|麻烦(?:你)?|帮我|给我|我想知道|我想看看|查(?:一下|查)?|看(?:一下|看)?|告诉我|帮忙|能不能|能否|能|把|将|哪(?:一)?[个场次项条]|哪场|什么|几[点时]|什么时候|有多长|多长时间|多久|开始|结束|占用|占了|占|用时|时长|时间|耗时|持续|的|我(?:的)?|我们|那(?:一)?[场个次项条]|这(?:一)?[场个次项条]|一[场个次项条]|了|是|里(?:面)?|中|啊|呀|吧|吗|呢)|\b(?:please|me|just|you|check|look|up|happens|happened|actually|exactly|among|out|all|can|could|would|you|tell|show|check|find|identify|which|what|when|how|long|is|was|are|does|did|do|my|our|the|i|have|has|of|on|for|in|at|one|take|last|start|end|takes|lasts|took|calendar|by|time|duration|scheduled|it|s)\b|[\s,，。.!！?？'’]/giu;
-const noEdit = /先不|不(?:要|用|必|想|能|可以)|无需|先别|别(?:动|改|挪|调|把|将|移)|只(?:查|看|问|需知道)|假(?:如|设)|要是|会怎样|会怎么样|会如何|如果|除非|倘若|don['’]?t|do not|hold off|just (?:tell|check|show)|read[- ]only|what would|hypothetically|unless|\bif\b/iu;
-const modify = /推迟|延后|提前|往[前后]|(?:移|挪|改|调)(?:到|至|成|为)|\b(?:move|shift|push|reschedule|postpone|delay|advance)\b/iu;
+const noEdit = /先不|不(?:要|用|必|想|能|可以)|无需|先别|别(?:动|改|挪|调|把|将|移|顺延|提前|延后|推迟)|只(?:查|看|问|需知道)|假(?:如|设)|要是|会怎样|会怎么样|会如何|如果|除非|倘若|don['’]?t|do not|hold off|just (?:tell|check|show)|read[- ]only|what would|hypothetically|unless|\bif\b/iu;
+const modify = /推迟|延后|顺延|提前|往[前后]|(?:移|挪|改|调整?)(?:到|至|成|为)|\b(?:move|shift|push|reschedule|postpone|delay|advance)\b/iu;
 const clockTime = /^(?:(?:凌晨|清晨|上午|早上|中午|下午|晚上|傍晚)?\s*(?:\d{1,2}:\d{2}|(?:\d{1,2}|[零一二两三四五六七八九十]+)点(?:半|一刻|三刻|(?:\d{1,2}|[零一二两三四五六七八九十]+)分?)?)|\d{1,2}(?::\d{2})?\s*(?:am|pm))$/iu;
 
 // 末尾只要求核实可行性时先列出候选，不把询问当作同意写入。
@@ -51,12 +51,15 @@ function updateClause(text, modelAction, clock) {
     text=durationActionSource(text);
     const moves=[...text.matchAll(new RegExp(modify.source,'giu'))];
     if (moves.length>1) return;
-    const absolute = /(?:改[到为至成]|[挪移调][到至]|\bto\s+)\s*(.+)$/iu.exec(text);
+    const absolute = /(?:(?:改|调整?)[到为至成]|[挪移][到至]|\bto\s+)\s*(.+)$/iu.exec(text);
     if (absolute) {
-        let value = absolute[1].trim();
+        const base=wholeEventSubject(text.slice(0,absolute.index));
+        if (base===undefined) return;
+        let value = absolute[1].trim().replace(/(?:开始|开场|开会)$/u,'').trim();
         const dates = [...value.matchAll(singleDate)];
         if (dates.length > 1) return;
         if (dates.length) value = value.replace(dates[0][0], '').trim().replace(/^at\s+/u,'');
+        else value=value.replace(/^(?:当天|同一天|当日)\s*/u,'');
         const date = dates.length && readCopyDate(dates[0][0], clock);
         const english = /^(\d{1,2})(?::([0-5]\d))?\s*(am|pm)$/u.exec(value);
         const literal = english && +english[1]>=1 && +english[1]<=12 ?
@@ -65,14 +68,16 @@ function updateClause(text, modelAction, clock) {
         if (literal && modelAction?.patch?.startTime && literal!==modelAction.patch.startTime) return;
         if ((!dates.length || date) && time && clockTime.test(value) &&
             (literal || hasStartTimeEvidence({startTime:time,startTimeEvidence:value},text)))
-            return {base:text.slice(0,absolute.index),evidence:value, patch:{startTime:time,...(date && {date})}};
+            return {base,evidence:value, patch:{startTime:time,...(date && {date})}};
         return;
     }
-    const relative = /(?:推迟|延后|提前|往[前后]|\b(?:back|earlier|later|by)\s+).+$/iu.exec(text);
+    const relative = /(?:推迟|延后|顺延|提前|往[前后]|\b(?:back|earlier|later|by)\s+).+$/iu.exec(text);
     const verb = text.match(/\b(?:move|shift|push|reschedule|postpone|delay|advance)\b/iu)?.[0];
     const minutes = relative && shiftFromSource(relative[0].trim(), verb);
-    if (Number.isInteger(minutes) && Math.abs(minutes) <= 1440)
-        return {base:text.slice(0,relative.index), patch:{}, adjustment:{kind:'shift',minutes}};
+    if (Number.isInteger(minutes) && Math.abs(minutes) <= 1440) {
+        const base=wholeEventSubject(text.slice(0,relative.index));
+        if (base!==undefined) return {base, patch:{}, adjustment:{kind:'shift',minutes}};
+    }
 }
 
 // 仅当一句话只含一个可核实的比较条件时才接管。动作来源与时间片段分别核对。
@@ -81,7 +86,9 @@ export function durationRequest(source, input, modelAction) {
         const structured = groundedDurationSelector(source,input,modelAction.selector);
         if (structured) return structured;
     }
-    const text = durationActionSource(source.normalize('NFKC').toLowerCase());
+    const original=source.normalize('NFKC').toLowerCase();
+    const display=!modify.test(original) && displayRequest(original);
+    const text = durationActionSource(display?.subject || original);
     const orders = [...text.matchAll(orderWord)];
     const last = input.state?.snapshot().conversation_context?.turns?.at(-1);
     const follow = last?.actionType==='duration_comparison' && last.status==='complete' && Date.parse(input.now)-Date.parse(last.time)<20*60000 && Date.parse(input.now)>=Date.parse(last.time);
@@ -120,14 +127,15 @@ export function durationRequest(source, input, modelAction) {
         else return {held:unsupported,edit:positive};
     }
     if (!kinds.length || new Set(kinds).size !== 1) return {held:unsupported,edit:positive};
-    return {query,edit:positive,participant,title,location,order:/短|最少|shortest/u.test(orders[0][0])?'min':'max', category:kinds[0], period:period[0]?.[0],
+    return {query,edit:positive,participant,title,location,titleOnly:display?.titleOnly,order:/短|最少|shortest/u.test(orders[0][0])?'min':'max', category:kinds[0], period:period[0]?.[0],
         ...(change && {patch:change.patch,adjustment:change.adjustment})};
 }
 
 // 模型识别口语的意思，服务端重新绑定原文里的日期、参加人和改动，模型不能指定胜出场次。
 function groundedDurationSelector(source,input,selector) {
     const raw=source.normalize('NFKC').toLowerCase().trim(), probe=feasibility.test(raw);
-    const text=durationActionSource(raw.replace(feasibility,'')), literal=value=>value?.normalize('NFKC').toLowerCase().trim();
+    const display=selector.operation==='read' && !modify.test(raw) && displayRequest(raw);
+    const text=durationActionSource(display?.subject || raw.replace(feasibility,'')), literal=value=>value?.normalize('NFKC').toLowerCase().trim();
     const orderText=literal(selector.orderText);
     if (!text.includes(orderText) || !likelyDuration(text)) return;
     const edit=selector.operation!=='read';
@@ -140,7 +148,9 @@ function groundedDurationSelector(source,input,selector) {
         return hold('你要比较用时最多还是最少的那一场？');
     if ([selector.dayText,selector.throughText,selector.participant,selector.location,selector.titleContains,selector.extraConstraint,selector.changeText]
         .some(value=>value&&!raw.includes(literal(value)))) return hold('有一项筛选条件没能核实。你想用什么条件选这场？');
-    if (selector.extraConstraint && !(edit && unchangedClause(literal(selector.extraConstraint)))) return hold('我还不能从日历核实“'+selector.extraConstraint+'”这个条件。');
+    const constraint=literal(selector.extraConstraint)?.replace(/[。.!！?？]+$/u,'').trim();
+    if (selector.extraConstraint && !(edit && unchangedClause(constraint)) &&
+        !(constraint && display?.clause === constraint)) return hold('我还不能从日历核实“'+selector.extraConstraint+'”这个条件。');
     const changeText=literal(selector.changeText);
     let change;
     if (edit) {
@@ -196,7 +206,7 @@ function groundedDurationSelector(source,input,selector) {
     if (selector.category!=='meeting' && /会议|例会|哪场会|\bmeetings?\b/iu.test(dateSource))
         return hold('你是想比较会议，还是所有日程？');
     return {edit:edit&&!probe,probe,query,order:selector.order==='longest'?'max':'min',category:selector.category,period:selector.period,participant,
-        location:selector.location,title:selector.titleContains,...(!probe&&change&&{patch:change.patch,adjustment:change.adjustment})};
+        location:selector.location,title:selector.titleContains,titleOnly:display?.titleOnly,...(!probe&&change&&{patch:change.patch,adjustment:change.adjustment})};
 }
 
 // 用户撤销人员条件并明确点名时保留原日期，要求原范围内的完整名称唯一匹配。
@@ -291,7 +301,18 @@ export function rankDurations(read,request,timezone) {
     const sort = request.order === 'min' ? 1 : -1;
     ranked.sort((a,b) => sort * (a.duration-b.duration) || a.event.start.localeCompare(b.event.start));
     const best = ranked[0]?.duration;
-    if (unknown.some(value => best === undefined || sort * (value-best) <= 0)) return {held:request.participant ? '日历没有提供足够的参会人信息，我还不能确认哪场符合。' : uncertainty};
+    if (unknown.some(value => best === undefined || sort * (value-best) <= 0)) {
+        // 只读时可说明已核实的范围。缺失分类的结果不能作为后续改期的目标。
+        if (request.edit===false && !request.probe && !request.patch && request.category==='meeting' &&
+            !request.location && !request.participant && !request.title && ranked.length && ranked[1]?.duration!==best) {
+            const first=ranked[0].event;
+            const label=request.order==='min'?'最短':'最长';
+            const finish=first.start.slice(0,10)===first.end.slice(0,10) ? first.end.slice(11) : first.end;
+            const clock=request.titleOnly?'':'（'+first.start+'–'+finish+'）';
+            return {held:'我能确认的会议里，“'+first.title+'”'+clock+'用时'+label+'。还有日程没标明类型。'};
+        }
+        return {held:request.participant ? '日历没有提供足够的参会人信息，我还不能确认哪场符合。' : uncertainty};
+    }
     return {events:ranked.filter(row=>row.duration===best).map(row=>row.event),duration:best};
 }
 
@@ -343,5 +364,6 @@ export async function prepareDurationSelection(request,input) {
     const answer = events.length===1 ? lines[0]+'，共 '+length+'。' :
         '有 '+events.length+' 场并列'+label+'，每场 '+length+'。\n'+lines.join('\n')+(listed.length<events.length?'\n还有其他并列场次。':'');
     input.state.update({recent_event_items:listed.map((event,i)=>briefingItemStateFromCalendarEvent(event,i+1))});
-    return {ok:true,reply:answer+(request.probe?'我还没改时间。':'')+(request.patch?'\n你想改哪一场？':''),ids:listed.map(event=>event.id)};
+    const reply=request.titleOnly && events.length===1 && !request.patch ? events[0].title : answer;
+    return {ok:true,reply:reply+(request.probe?'我还没改时间。':'')+(request.patch?'\n你想改哪一场？':''),ids:listed.map(event=>event.id)};
 }

@@ -1,12 +1,15 @@
 // 微信组合交代只从用户原文提取操作类别；模型和既有工具负责识别对象、校验日期及执行。
-const update = /\b(?:move|reschedule|shift|push|postpone|rename|extend|shorten|update|change)\b|(?:改到|改成|改为|挪到|挪至|推到|推迟|提前到|延后|顺延|改期|改时间|改一下时间|往后挪|往前挪)/iu;
-const create = /\b(?:schedule|book|create|add|arrange|set up|put .+? (?:on|in) (?:my|the) calendar)\b|(?:新建|新增|另建|再加|加一|另约|再约|另外约|安排|约个|约一|定个|定一|排个|排一|加到(?:我|日历)|记一下)/iu;
+import { draftPeriodEvidence, validClarifyWindow } from './clarify-draft.js';
+
+const update = /\b(?:move|reschedule|shift|push|postpone|rename|extend|shorten|update|change)\b|(?:改|挪|移|调|调整|换|推)(?:到|成|为|至)|推迟|延后|顺延|改期|改(?:一下)?时间|(?:往|向)(?:后|前)(?:挪|移|推)|提前(?=到|至|\s*(?:半|[零一二两三四五六七八九十\d]+)\s*(?:个?小时|分钟|刻钟))/iu;
+const create = /\b(?:schedule|book|create|add|arrange|set up|put .+? (?:on|in) (?:my|the) calendar)\b|新建|新增|另建|再加|另加|另约|再约|另外约|安排|(?:约|定|订|排|添|记|加|补)(?:上|下)?(?:一?[个场次节堂项趟笔条]|一(?=份|段))|加到(?:我|日历)|记一下/iu;
 const todo = /\b(?:add (?:a |the )?to-?do|make a note|note down)\b|(?:记(?:个|下|一条)?待办|加入待办|加个待办)/iu;
 const read = /\b(?:show|list|look up|check (?:my|the) (?:agenda|calendar))\b|(?:查一下|查查|列出|看看.{0,6}(?:安排|日程))/iu;
 const unsafe = /\b(?:unless|if|instead|or|don't|not|cancel|delete|invite|email|send|copy|repeat)\b|(?:如果|要是|否则|或者|不要|不用|取消|删除|先别|复制|重复|邀请|转发)/iu;
 const modifier = /(?:\b(?:add|change|update|set)\b.{0,25}\b(?:note|description|location|participant|attendee|notification|reminder|title|duration|colour|color)s?\b|(?:加|改|补|设).{0,8}(?:备注|参会人|参与人|地点|地址|标题|标签|提前提醒|通知))/iu;
 const conditional = /\b(?:after (?:it|that|the|my)|before (?:it|that|the|my)|in its place)\b|(?:在它|结束后|挪空的|空出来的|同一时段|原时段)/iu;
-const split = /[;；。！!\n]+|(?:[,，、]\s*)?(?:\b(?:and then|and also|and|also|separately|then)\b|另外|顺便|然后|同时|还要|以及|并且|并(?=把|将|安排|新建|挪|改)|(?<=，|,)(?=再|把|请|帮我|另))/iu;
+const split = /[;；。！!\n]+|(?:[,，、]\s*)?(?:\b(?:and then|and also|and|also|separately|then)\b|另外|顺便|然后|接着|同时|还有|还要|以及|并且|并(?=把|将|安排|新建|挪|改)|(?<=，|,)\s*(?=再|把|请|帮我|给我|另|新建|新增))/iu;
+const reminderChange = /(?:提前|到点|准时).{0,10}提醒|(?:加|添|记|设|改|调).{0,6}(?:提醒|闹钟|通知)/u;
 
 // 隐去引号内的活动名，避免把名称中的动作或连接词误认为另一项授权。
 function visible(text) {
@@ -15,7 +18,7 @@ function visible(text) {
 // 筛选具有明确日程动作的分句；歧义和条件交代照旧交给一般决策流程。
 export function compoundIntents(text) {
     const raw = visible(text);
-    if (unsafe.test(raw) || conditional.test(raw) || modifier.test(raw)) return [];
+    if (unsafe.test(raw) || conditional.test(raw) || modifier.test(raw) || reminderChange.test(raw)) return [];
     const parts = raw.split(split).filter(s => s.trim());
     const kinds = [];
     for (const part of parts) {
@@ -31,6 +34,9 @@ function temporalReply(text,title) {
     let raw=text.normalize('NFKC').trim().toLowerCase();
     const subject=title?.normalize('NFKC').trim().toLowerCase();
     if (subject && subject.length>=2 && raw.includes(subject)) raw=raw.replace(subject,'').replace(/(?:那场|这场|安排在|的时间|starts? at)/giu,'');
+    // 只去掉钟点前后的起始标记。结束时刻、条件和新的动作仍须交回正常决策。
+    raw=raw.replace(/^\s*(?:从|开始时间是|开始时间定在)/u,'')
+        .replace(/(?:开始|开场|开课)(?=\s*[吧啊哈。.!！,，]*$)/u,'');
     raw=raw.replace(/(\d)(?=am\b|pm\b|st\b|nd\b|rd\b|th\b)/giu,'$1 ');
     if (!raw || !/[0-9零一二两三四五六七八九十天周点午晚日号月]|today|tomorrow|tonight|day|noon|midnight/i.test(raw) || raw.length>140 || /[?？]/u.test(raw) || !/[\d年月日号周星期点时分天今明后早晚上下中午半刻一二三四五六七八九十]|\b(?:today|tomorrow|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/iu.test(raw)) return false;
     const residue=raw.replace(/\b(?:today|tomorrow|tonight|next|this|in|the|of|on|at|for|to|and|from|until|it'?s|would|be|please|both|same|day|morning|afternoon|evening|noon|midnight|am|pm|a\.m\.|p\.m\.|hours?|minutes?|monday|tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|april|may|june|july|august|september|october|november|december|st|nd|rd|th)\b/giu,'')
@@ -56,7 +62,7 @@ export function compoundContinuation(text, state, now, timezone='Asia/Shanghai')
     const source=[origin.text,...turns.slice(1).map(turn=>turn.text),text].join('\n');
     // 旧追问可能只有原话和缺项；分句明确时也能保留全文，让模型理解没有固定动词的事项。
     const raw=visible(origin.text), pieces=raw.split(split).filter(part=>part.trim().length>=3);
-    const separated=!unsafe.test(raw) && !conditional.test(raw) && !modifier.test(raw) && pieces.length>=2 && pieces.length<=4;
+    const separated=!unsafe.test(raw) && !conditional.test(raw) && !modifier.test(raw) && !reminderChange.test(raw) && pieces.length>=2 && pieces.length<=4;
     if ((kinds.length || separated) && source.length<=2000) return {id:item.id,kinds,source};
 }
 // 用工具合同的实际行数核对覆盖范围，避免只做最后听见的一件事。
@@ -95,19 +101,44 @@ export function openGroupReply(text,state,now,timezone='Asia/Shanghai') {
         && typeof item.draft?.title==='string' && item.draft.title.trim());
     if (!rows.length || rows.length!==pending.length || rows.length>4) return;
     const clean=text.trim().normalize('NFKC').toLowerCase();
-    const named=rows.map(row=>({row,i:clean.indexOf(row.draft.title.normalize('NFKC').toLowerCase())})).filter(hit=>hit.i>=0).sort((a,b)=>a.i-b.i);
+    const named=rows.flatMap(row=>{
+        const title=row.draft.title.trim().normalize('NFKC').toLowerCase();
+        const short=title.replace(/(?:会议|课程|活动|预约|课|会)$/u,'');
+        const label=clean.includes(title) ? title :
+            short!==title && /^[\p{Script=Han}]{2,}$/u.test(short) && clean.includes(short) ? short : undefined;
+        return label ? [{row,label,i:clean.indexOf(label)}] : [];
+    }).sort((a,b)=>a.i-b.i);
     let requested;
     if (named.length) {
         if (named[0].i>8) return;
-        requested=named.map(({row,i},k)=>({row,evidence:clean.slice(k===0?0:i,named[k+1]?.i)}));
-        if (requested.some(({row,evidence})=>!temporalReply(evidence,row.draft.title))) return;
+        if (named.some(({i},k)=>k && i<named[k-1].i+named[k-1].label.length)) {
+            // 名称重叠时不选取其中一项，尤其不能让简称代替两个不同的待补编号。
+            if (!temporalReply(clean,named[0].label)) return;
+            return {ambiguous:true,titles:rows.map(row=>row.draft.title)};
+        }
+        requested=named.map(({row,i,label},k)=>({row,label,evidence:clean.slice(k===0?0:i,named[k+1]?.i)}));
+        if (requested.some(({label,evidence})=>!temporalReply(evidence,label))) return;
     } else {
         if (!temporalReply(clean)) return;
         const all=/两个都|两场都|都(?:是|放|在|定|按|改)?|\b(?:both|all)\b/iu.test(clean);
         if (rows.length>1 && !all) return {ambiguous:true,titles:rows.map(r=>r.draft.title)};
         requested=rows.map(row=>({row,evidence:clean}));
     }
-    return {members:requested.map(({row,evidence})=>({id:row.id,title:row.draft.title,date:row.draft.date,missing:row.missing,evidence}))};
+    return {members:requested.map(({row,evidence})=>({
+        id:row.id,title:row.draft.title,date:row.draft.date,missing:row.missing,evidence,
+        ...(!row.draft.unqualifiedStartTime && !row.missing.includes('timePeriod') && validClarifyWindow(row.draft.preferredWindow)
+            ? {preferredWindow:row.draft.preferredWindow} : {})
+    }))};
+}
+// 与会话层一样，只能从本事项继承粗时段。用户明确另说时段时先核对本轮原话。
+function matchesMemberClock(member,patch,hasTime) {
+    const explicit=/凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚/u;
+    if (!member.preferredWindow || explicit.test(member.evidence))
+        return hasTime(patch,member.evidence);
+    try {
+        draftPeriodEvidence(member.preferredWindow,patch,member.evidence);
+        return true;
+    } catch { return false; }
 }
 // 在模型选中工具时校验每个编号和已知字段。时间证据跟随对应草案，不能互借。
 export function coversOpenGroup(group,tool,parameters,hasTime) {
@@ -124,7 +155,7 @@ export function coversOpenGroup(group,tool,parameters,hasTime) {
         const patch=args.createDraft || args;
         if (patch.title && patch.title!==member.title) return false;
         if (patch.date && member.date && !member.missing.includes('date') && patch.date!==member.date) return false;
-        if (patch.startTime && member.missing.includes('startTime') && hasTime && !hasTime(patch,member.evidence)) return false;
+        if (patch.startTime && member.missing.includes('startTime') && hasTime && !matchesMemberClock(member,patch,hasTime)) return false;
     }
     return true;
 }
