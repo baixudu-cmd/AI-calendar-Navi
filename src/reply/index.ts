@@ -3,11 +3,12 @@
 import {formatClarification} from "./clarification.js";
 import {CALENDAR_CAPABILITIES} from "../config/calendar-capabilities.js";
 import type { CalendarExecutionResult } from "../calendar/action-executor.js";
+import { hasCompleteCalendarList } from "../calendar/read-completeness.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
 import type { CalendarAction } from "../contract/index.js";
 import { confirmsRecurrenceRule, recurrenceCadence } from "../contract/recurrence.js";
 import { businessQuestionForMissing, SCOPE_DECLINE_REPLY, type BusinessQuestionContext } from "../business-scope/index.js";
-import { formatCalendarDateLabel, formatCalendarEventDetail, formatCalendarEventLine, formatCalendarQueryLabel, type CalendarEventForReply, type CalendarEventFormatOptions } from "./event-format.js";
+import { formatCalendarDateLabel, formatCalendarEventDetail, formatCalendarEventLine, formatCalendarQueryLabel, formatWechatDayAgenda, singleCalendarDate, type CalendarEventForReply, type CalendarEventFormatOptions } from "./event-format.js";
 
 // 下一步只建议读取日历，避免把一次未确认的提交再执行一遍。
 export const WECHAT_CHECK_CALENDAR_REPLY = '我还没确认上次的操作结果。发“查一下”加日程名称和日期，我先查日历。';
@@ -18,7 +19,7 @@ export type ActionReplyOptions = CalendarEventFormatOptions & { contextual?: boo
 // 根据动作和工具结果生成回执；不能从用户原文猜测是否成功。
 export function buildActionReply(action: CalendarAction, result?: CalendarExecutionResult, options: ActionReplyOptions = {}): string {
   if (action.type === "scope_decline") return SCOPE_DECLINE_REPLY;
-  if (action.type === "clarify") return action.responseMode||action.createDraft?.preferredWindow||action.missing.includes("confirmed")?formatClarification(action,options):businessQuestionForMissing(action.missing, options.contextual ? { ...action.createDraft, ...options, ...options.clarification } : undefined);
+  if (action.type === "clarify") return options.presentation === 'wechat'||action.responseMode||action.createDraft?.preferredWindow||action.missing.includes("confirmed")?formatClarification(action,options):businessQuestionForMissing(action.missing, options.contextual ? { ...action.createDraft, ...options, ...options.clarification } : undefined);
   if (!result) return options.presentation === "wechat" ? "这次还没写入日历。" : "没有执行日历工具。";
   if (!result.ok) {
     if ("partialData" in result) {
@@ -38,6 +39,11 @@ export function buildActionReply(action: CalendarAction, result?: CalendarExecut
 
   if (Array.isArray(result.data)) {
     if (action.type === "create_events") return formatCreatedEventList(result.data, options);
+    const day = action.type === 'list_events' && singleCalendarDate(action);
+    if (options.presentation === 'wechat' && day) {
+      const label = formatCalendarQueryLabel({ date: day }, { ...options, natural: true });
+      return formatWechatDayAgenda(result.data, day, label, { ...options, completeCalendar: hasCompleteCalendarList(result) });
+    }
     return formatEventList(result.data, action.type === "list_events" ? action.date : undefined, options, action.type === "list_events" ? action.range : undefined);
   }
 

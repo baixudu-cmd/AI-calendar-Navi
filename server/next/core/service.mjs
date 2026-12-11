@@ -27,7 +27,7 @@ function validateInput(input) {
 }
 
 // 统一入口不启动服务或载入授权，所有外部能力都由宿主注入。
-export function createNaviCore({ modules, repository, calendarDirectory, complete, completionFor, clock = () => new Date().toISOString(), leaseMs = 180000, decisionFactory, profileSource, vocabularySource, authorize = async () => true, deferExecution = false, wechatDebounceMs = 0, todoRemindersEnabled = false, onTiming, onTimingError }) {
+export function createNaviCore({ modules, repository, calendarDirectory, complete, completionFor, clock = () => new Date().toISOString(), leaseMs = 180000, decisionFactory, profileSource, vocabularySource, authorize = async () => true, deferExecution = false, deferWechatExecution = false, wechatDebounceMs = 0, todoRemindersEnabled = false, onTiming, onTimingError }) {
   const pending = new Map();
   const queues = new Map();
 
@@ -300,6 +300,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         confirmedMemoryStore: memoryStore, secretaryProfileSource: profileSource?.(scope),
         businessVocabularySource: vocabularySource?.(scope), saveInteractionState: save,
         now, timezone: target.timezone || 'Asia/Shanghai', imagePreviewOnly: input.inputMode === 'image_text',
+        voiceTranscript: input.inputMode === 'voice_text',
         // 确认草案时沿用预览原来的个人日历，默认日历变更只影响新的交代。
         selectImageDraftCalendar() {
           if (!focusAllowsAction(focus, { type: 'create_event' })) { focusBlocked = true; return false; }
@@ -402,7 +403,9 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       }
     }
     if (row.data.status === 'processing' && row.data.mergedInto) return silentWechatResult(row.data, 'pending', true);
-    if (['queued', 'processing'].includes(row.data.status)) return { ok: true, status: 'pending', conversationId, messageId, reply: '我还在处理刚才那条，稍等一下。' };
+    if (['queued', 'processing'].includes(row.data.status)) return { ok: true, status: 'pending', conversationId, messageId,
+      reply: '我还在处理刚才那条，稍等一下。',
+      ...(row.data.status === 'processing' && row.data.input?.authorization?.kind === 'wechat' ? { progressEligible: true } : {}) };
     if (row.data.result) return json(row.data.result);
     return { ok: false, status: row.data.status === 'historical' ? 'historical' : 'uncertain', conversationId, messageId, reply: row.data.status === 'historical' ? '这是一条旧消息。你可以发具体的日期，我帮你查现在的安排。' : WECHAT_CHECK_CALENDAR_REPLY };
   }
@@ -413,7 +416,9 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
     const stores = createCoreStores({ modules, repository, scope });
     return { ok: true, focus: await readFocus(repository,scope,conversationId), state: effectiveSessionState(modules, session?.data, clock()), todos: await stores.seedStore.list(), reminders: await stores.reminderStore.list(), memory: await createCoreMemoryStore({ modules, repository, scope }).load() };
   }
-  return { handle: async input => (await run(input, !deferExecution)).result, history, status, result, resumeQueued,
+  // 合并宿主的微信也先发入队回执，桌面接口继续等待最终结果。
+  const executeInline = input => !(deferExecution || deferWechatExecution && input.authorization?.kind === 'wechat');
+  return { handle: async input => (await run(input, executeInline(input))).result, history, status, result, resumeQueued,
     breakWechatBurst: scope => wechatDebounceMs ? repository.transaction(scope, breakWechatBurst) : undefined };
 }
 

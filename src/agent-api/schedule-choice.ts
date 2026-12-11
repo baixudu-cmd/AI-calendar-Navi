@@ -28,6 +28,20 @@ export function supportsScheduleTimeChange(time: string, source: string) {
     const text = source.normalize("NFKC");
     return [...text.matchAll(clockRef)].some(match => hasStartTimeEvidence({ startTime: time, startTimeEvidence: match[0].trim() }, text));
 }
+
+// 只取原话中实际出现的编号和钟点，不替模型判定用户的意图。
+export function readScheduleChoiceEvidence(source: string) {
+    const text = source.normalize("NFKC").trim();
+    const numbers = [...new Set([...text.matchAll(optionRef)].map(match => numberWords[match[1]] ?? Number(match[1])))];
+    if (numbers.length === 0 && ['1', '2', '一', '二', '两'].includes(text)) numbers.push(numberWords[text] ?? Number(text));
+    const clockMatches = [...text.matchAll(clockRef)];
+    const clocks = clockMatches.map(match => match[0].trim());
+    const range = clockMatches.length === 2 &&
+        /^\s*(?:[-–—~]|到|至)\s*$/u.test(text.slice(clockMatches[0].index + clockMatches[0][0].length, clockMatches[1].index));
+    return { numbers, clocks, range, matchesClock(time: string, literal: string) {
+        return hasStartTimeEvidence({ startTime: time, startTimeEvidence: literal }, text);
+    } };
+}
 // 只有原话能唯一指向一个方案时才返回编号，同一钟点的多个方案仍需用编号选择。
 export function resolveScheduleOption(source: string, pending: PendingScheduleState): number | undefined {
     const text = source.normalize("NFKC").trim();

@@ -18,6 +18,7 @@ import {normalizeTurnReceipts,type TurnReceipt} from './turn-receipts.js';
 import {validDurationHold,type DurationHold} from '../agent-api/duration-continuation.js';
 import {reconcilePendingContext} from './pending-context.js';
 import { normalizePendingImagePreview, type ImagePreview } from './image-preview.js';
+import { DEFAULT_EVENT_DURATION_MINUTES } from '../calendar/time-interval.js';
 
 export type LastEventState = {
   recurringSeries?:boolean;
@@ -98,7 +99,10 @@ export type PendingConflictState = {
     | Extract<CalendarAction, { type: "create_recurring_event" }>
     | Extract<CalendarAction, { type: "create_events" }>;
   conflicts: PendingConflictItemState[];
+  alternatives?: PendingConflictSlot[];
 };
+
+export type PendingConflictSlot = { startTime: string; endTime: string };
 
 export type PendingConflictItemState = {
   existingEventId?: string;
@@ -429,10 +433,28 @@ function normalizePendingConflict(value: unknown): PendingConflictState | null {
 
   const {combinationChildMessageId} = value;
   return { action, conflicts,
+    ...(action.type === 'create_event' && Array.isArray(value.alternatives) ? {
+      alternatives: normalizeConflictSlots(value.alternatives, action.event),
+    } : {}),
     ...(typeof combinationChildMessageId === 'string' && /^update-create:[a-f0-9-]{36}:[0-9]$/.test(combinationChildMessageId) ? {combinationChildMessageId} : {}),
     ...(isNonEmptyString(value.continuationId) && /^ctx:[A-Za-z0-9_.:-]{1,200}$/.test(value.continuationId) ? { continuationId: value.continuationId } : {}) };
 }
 
+// 只恢复同一天且与原事项同长的两个以内备选。
+function normalizeConflictSlots(values: unknown[], event: EventDraft): PendingConflictSlot[] {
+  const minute = (value: string) => Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
+  const duration = event.endTime ? minute(event.endTime) - minute(event.startTime) : DEFAULT_EVENT_DURATION_MINUTES;
+  if (event.endDate && event.endDate !== event.date || values.length > 2 || duration <= 0) return [];
+  const options: PendingConflictSlot[] = [];
+  for (const value of values) {
+    if (!isRecord(value) || typeof value.startTime !== 'string' || typeof value.endTime !== 'string' ||
+        !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value.startTime) || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value.endTime) ||
+        value.startTime === event.startTime || minute(value.endTime) - minute(value.startTime) !== duration ||
+        options.some(slot => slot.startTime === value.startTime)) return [];
+    options.push({ startTime: value.startTime, endTime: value.endTime });
+  }
+  return options;
+}
 function normalizePendingSchedule(value: unknown): PendingScheduleState | null {
   if (!isRecord(value) || !isNonEmptyString(value.date) || !isValidDate(value.date) || !Array.isArray(value.options)) return null;
   const options = value.options.map(normalizePendingScheduleOption).filter((option): option is PendingScheduleOptionState => Boolean(option));

@@ -9,10 +9,10 @@ import type { CalendarAction, EventDraft } from "../contract/index.js";
 import type { PendingConflictItemState } from "../state/index.js";
 
 type ProposedEvent = { title: string; interval: CalendarTimeInterval; excludeId?: string };
-export type CreateConflictCheckResult = { ok: true; conflicts: PendingConflictItemState[]; baselineIds?: string[] } | { ok: false; message: string };
+export type CreateConflictCheckResult = { ok: true; conflicts: PendingConflictItemState[]; baselineIds?: string[]; dayEvents?: FeishuCalendarEvent[] } | { ok: false; message: string };
 
 // 继续使用既有创建确认合同；修改冲突只阻止本次修改，不伪造已写入状态。
-export async function detectCreateConflicts(action: CalendarAction, calendar: CalendarAdapter): Promise<CreateConflictCheckResult> {
+export async function detectCreateConflicts(action: CalendarAction, calendar: CalendarAdapter, includeVerifiedDay = false): Promise<CreateConflictCheckResult> {
   const prepared = proposedEvents(action);
   if (!prepared.ok) return prepared;
   const proposed = prepared.events;
@@ -38,7 +38,10 @@ export async function detectCreateConflicts(action: CalendarAction, calendar: Ca
     }
   }
   if (action.type === "update_event" && conflicts.length > 0) return { ok: false, message: `修改后的时间与“${conflicts[0].title}”（${conflicts[0].start}）冲突，尚未修改，请选择其他时间。` };
-  return { ok: true, conflicts: dedupeConflicts(conflicts), baselineIds: listed.data.map(event=>event.id) };
+  return {
+    ok: true, conflicts: dedupeConflicts(conflicts), baselineIds: listed.data.map(event => event.id),
+    ...(includeVerifiedDay && startDate === endDate && listed.complete === true ? { dayEvents: listed.data } : {}),
+  };
 }
 
 // 只处理已经由上游补齐的日期与时间，不在这里猜测自然语言含义。

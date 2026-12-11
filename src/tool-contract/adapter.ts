@@ -120,7 +120,7 @@ export function toolCallToCalendarAction(call: AdaptableCalendarToolCall): Calen
     case "calendar.confirm_delete":
       return { type: "confirm_delete", confirmed: call.arguments.confirmed, ...(call.arguments.itemNumbers ? { itemNumbers: call.arguments.itemNumbers } : {}) };
     case "calendar.confirm_create":
-      return { type: "confirm_create", confirmed: call.arguments.confirmed };
+      return { type: "confirm_create", ...call.arguments };
     case "calendar.daily_briefing":
       return { type: "daily_briefing", briefingType: call.arguments.briefingType, ...(call.arguments.date ? { date: call.arguments.date } : {}) };
     case "assistant.scope_decline":

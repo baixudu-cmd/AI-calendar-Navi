@@ -31,6 +31,8 @@ import { recordBusinessResolution, markBusinessResolutionUncertain } from "../st
 import { executeDailyBriefing } from "../briefing/index.js";
 import { executeCalendarAction } from "../calendar/action-executor.js";
 import { detectCreateConflicts } from "../calendar/conflict-guard.js";
+import { conflictAlternatives, matchesConflictChoice, stillAvailableConflictSlot } from "./conflict-alternatives.js";
+import { confirmationContext } from "../state/confirmation-context.js";
 import { availabilityCreateDraft, explicitAvailabilityCondition } from './availability-create.js';
 export { availabilityCreateDraft } from './availability-create.js';
 import { bindClearanceToPreviews, checkClearBeforeCreate } from './clear-before-create.js';
@@ -561,7 +563,9 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
       });
     }
         // 组合子步骤没有独立消息编号；仍按原流程分别保留各自的追问。
-        const suggestion = input.messageId ? await suggestClarificationSlot(
+        // 语音里没听清的时间直接核对用户原意，不能用另一段空档代替。
+        const confirmHeardTime = input.voiceTranscript && loopResult.action.responseMode === 'ask';
+        const suggestion = input.messageId && !confirmHeardTime ? await suggestClarificationSlot(
           repairedDraft.createDraft || loopResult.action.createDraft,
           repairedDraft.missing || loopResult.action.missing,
           trace.continuationId || `ctx:${input.messageId || requestId}`,
@@ -649,7 +653,8 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
         const conflictContext = combinationConflictContext(input);
         const confirmation = await executePendingConflictControl({
             receiptContext: conflictContext,
-            confirmed: loopResult.action.confirmed,
+            confirmation: loopResult.action,
+            sourceText: protectedInput.message.text,
             state: input.state,
             calendar: input.calendar,
             seedStore: input.seedStore,
@@ -1109,6 +1114,9 @@ async function executeCalendarAgentAction(input: {
         .find(item=>item.id===input.continuationId)?.sourceText;
     const requireFreeSlot=normalizedAction.type==='create_event' &&
         Boolean(explicitAvailabilityCondition(input.sourceText)||explicitAvailabilityCondition(pendingSource));
+    const offerConflictSlots = input.input.presentation === 'wechat' && normalizedAction.type === 'create_event' &&
+        !input.confirmedRangePlan && !input.input.messageId?.startsWith('update-create:') &&
+        (!normalizedAction.event.endDate || normalizedAction.event.endDate === normalizedAction.event.date);
     let createConflicts:Awaited<ReturnType<typeof detectCreateConflicts>>;
     try {
         const calendar=input.selectedUpdate ? {...input.input.calendar,async listEvents(query: ListEventsInput) {
@@ -1117,7 +1125,7 @@ async function executeCalendarAgentAction(input: {
         }} : requireFreeSlot || input.copySlotOnly || input.reuseSlotOnly ? completeCopyRead(input.input.calendar,
             requireFreeSlot ? '这次没读全日历，还不能确认那段时间有空。日程没有添加。' :
             input.reuseSlotOnly ? '目标时段没有读全，新安排还没写。' : undefined) : input.input.calendar;
-        createConflicts = await detectCreateConflicts(normalizedAction, calendar);
+        createConflicts = await detectCreateConflicts(normalizedAction, calendar, offerConflictSlots);
     }
     catch {
         return {ok:false,reply:"这次未能完整读取日历，尚未提交日程，请稍后再试。",actionType:normalizedAction.type,requestId:input.requestId};
@@ -1136,13 +1144,12 @@ async function executeCalendarAgentAction(input: {
         // 用户选的是空档；出现新占用时保留候选，请用户换选或重新排程。
         if (input.confirmedSchedule)
             return { ok: false, reply: "这个时段刚多了一项安排。你可以选其他时段，或者我再找找空档。", actionType: "confirm_schedule", requestId: input.requestId };
-        input.input.state.update({
-      pending_conflict: {
-        action: normalizedAction,
-        conflicts: createConflicts.conflicts,
-      },
-    });
-        return { ok: true, reply: buildConflictReply(createConflicts.conflicts, normalizedAction, input.input.presentation), actionType: "create_conflict", requestId: input.requestId };
+        const pending: PendingConflictState = { action: normalizedAction, conflicts: createConflicts.conflicts };
+        if (offerConflictSlots && normalizedAction.type === 'create_event' && createConflicts.dayEvents) {
+            pending.alternatives = conflictAlternatives(normalizedAction.event, createConflicts.dayEvents, input.input);
+        }
+        input.input.state.update({ pending_conflict: pending });
+        return { ok: true, reply: buildConflictReply(pending, input.input.presentation), actionType: "create_conflict", requestId: input.requestId };
     }
     if(executableAction.adjustmentCandidate&&executableAction.expectedUpdate){
     markBusinessResolutionUncertain({state:input.input.state,candidate:executableAction.adjustmentCandidate,expected:executableAction.expectedUpdate,now:input.input.now});
@@ -1210,29 +1217,59 @@ async function executeCalendarAgentAction(input: {
     };
 }
 async function executePendingConflictControl(input: {
-  receiptContext?: CalendarAgentRequest;
-  confirmed: boolean;
+  receiptContext: CalendarAgentRequest;
+  confirmation: Extract<CalendarAction, { type: 'confirm_create' }>;
+  sourceText: string;
   state: ShortTermStateStore;
   calendar: CalendarAdapter;
   seedStore: SeedLiteStore | undefined;
   wechatReminderStore: WechatReminderStore | undefined;
   defaultWechatReminderLeadMinutes: number[];
 }) : Promise<{ ok: boolean; reply: string; actionType: string; calendarChanged?: boolean; postWriteWarning?: string; createdEvents?: MemoryDreamCreatedEvent[] }> {
-    const originalConflict = input.state.snapshot().pending_conflict;
+    const snapshot = input.state.snapshot();
+    const originalConflict = snapshot.pending_conflict;
     if (!originalConflict) return { ok: false, reply: "没有成功：没有待确认的创建。", actionType: "create_conflict" };
-    if (!input.confirmed) {
+    if (!input.confirmation.confirmed) {
     input.state.clearPendingConflict();
     return { ok: true, reply: "已取消创建。", actionType: "create_conflict_cancel" };
   }
-    const sourceNotes = await inheritCreationSourceDetails(originalConflict.action, input);
+    const { optionNumber, confirmationRef } = input.confirmation;
+    const currentRef = confirmationContext(snapshot, input.receiptContext.now).find(item => item.kind === 'conflict')?.ref;
+    const offered = originalConflict.alternatives;
+    if ((confirmationRef || offered) && confirmationRef !== currentRef)
+        return { ok: false, reply: '这份冲突预览有变化，可以先核对现在的候选。', actionType: 'create_conflict' };
+    if ((offered || optionNumber !== undefined) && !matchesConflictChoice(input.sourceText, originalConflict, optionNumber))
+        return { ok: false, reply: '要照原时间加，还是换一个空档？', actionType: 'create_conflict' };
+    const slot = optionNumber === undefined ? undefined : offered?.[optionNumber - 1];
+    const original = originalConflict.action;
+    const selectedAction = slot && original.type === 'create_event' ? {
+        ...original, event: { ...original.event, startTime: slot.startTime, endTime: slot.endTime },
+    } : original;
+    const sourceNotes = await inheritCreationSourceDetails(selectedAction, input);
     if (!sourceNotes.ok)
         return { ok: false, reply: sourceNotes.message, actionType: 'create_conflict' };
     if (!isCreateAction(sourceNotes.action)) return {ok:false,reply:'原日程草案已失效，请重新交代要新建的安排。',actionType:'create_conflict'};
     const pendingConflict = { ...originalConflict, action: sourceNotes.action };
     const context=input.receiptContext||{state:input.state};
     let baseline:Awaited<ReturnType<typeof detectCreateConflicts>>;
-    try{baseline=await detectCreateConflicts(pendingConflict.action,input.calendar);}catch{return {ok:false,reply:"未能完整读取日历，本次没有提交创建。",actionType:"create_conflict"};}
+    try{baseline=await detectCreateConflicts(pendingConflict.action,input.calendar,Boolean(offered));}catch{return {ok:false,reply:"未能完整读取日历，本次没有提交创建。",actionType:"create_conflict"};}
     if(!baseline.ok)return {ok:false,reply:baseline.message,actionType:"create_conflict"};
+    if (offered && original.type === 'create_event') {
+        if (!baseline.dayEvents) return { ok: false, reply: '刚才没能读全日历，等能核对后再加。', actionType: 'create_conflict' };
+        if (slot && (baseline.conflicts.length > 0 ||
+            !stillAvailableConflictSlot(original.event, slot, baseline.dayEvents, context.now, context.timezone))) {
+            const updated = { ...originalConflict, alternatives: conflictAlternatives(original.event, baseline.dayEvents, context) };
+            input.state.update({ pending_conflict: updated });
+            return { ok: false, reply: ['刚才那个空档有变化，我先没加。', formatConflictAlternatives(updated.alternatives)]
+                .filter(Boolean).join('\n'), actionType: 'create_conflict' };
+        }
+        if (!slot && baseline.conflicts.some(current => !originalConflict.conflicts.some(previous =>
+            current.existingEventId === previous.existingEventId && current.start === previous.start && current.title === previous.title))) {
+            const updated = { ...originalConflict, conflicts: baseline.conflicts, alternatives: conflictAlternatives(original.event, baseline.dayEvents, context) };
+            input.state.update({ pending_conflict: updated });
+            return { ok: false, reply: buildConflictReply(updated, context.presentation), actionType: 'create_conflict' };
+        }
+    }
     const claim = await beginCreateReceipt(context, { continuationId: pendingConflict.continuationId, action: pendingConflict.action, baselineIds: baseline.baselineIds, defaultReminderLeadMinutes: input.defaultWechatReminderLeadMinutes });
     if(!claim.ok)return {ok:false,reply:claim.reply,actionType:pendingConflict.action.type};
     let execution:Awaited<ReturnType<typeof executeCalendarAction>>;
@@ -1279,9 +1316,15 @@ async function executePendingConflictControl(input: {
         ...(createdEvents.length > 0 ? { createdEvents } : {}),
     };
 }
-function buildConflictReply(conflicts: PendingConflictState["conflicts"], action?: CalendarAction, presentation?: CalendarAgentRequest["presentation"]): string {
+function buildConflictReply(pending: PendingConflictState, presentation?: CalendarAgentRequest["presentation"]): string {
+  const { conflicts, action, alternatives } = pending;
+  const options = formatConflictAlternatives(alternatives);
+  if (presentation === 'wechat' && options) {
+    const titles = [...new Set(conflicts.map(conflict => '「' + conflict.title + '」'))];
+    return ['这个时间已有' + titles.slice(0, 3).join('、') + '。', options].join('\n');
+  }
   const lines = conflicts.map((conflict, index) => formatCalendarEventLine({ id: conflict.existingEventId || "", title: conflict.title, start: conflict.start }, index + 1));
-  const requestedLines = action ? formatRequestedCreateItems(action) : "";
+  const requestedLines = formatRequestedCreateItems(action);
   return [
     `这个时间已有日程：\n${lines.join("\n")}`,
     requestedLines,
@@ -1289,6 +1332,13 @@ function buildConflictReply(conflicts: PendingConflictState["conflicts"], action
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+// 微信里展示的序号与服务端保存的备选顺序一致。
+function formatConflictAlternatives(alternatives?: PendingConflictState['alternatives']): string {
+  if (!alternatives?.length) return '';
+  return ['我查到当天还有空档', ...alternatives.map((slot, index) => `${index + 1}. ${slot.startTime}–${slot.endTime}`),
+    alternatives.length === 1 ? '要改到这个时间，还是照原时间加进去？' : '要改到其中一段，还是照原时间加进去？'].join('\n');
 }
 function formatRequestedCreateItems(action: CalendarAction): string {
   if (action.type !== "create_event" && action.type !== "create_events") return "";

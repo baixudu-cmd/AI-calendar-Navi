@@ -2,6 +2,7 @@
   "agent-api/availability-create.js",
   "agent-api/availability-message.js",
   "agent-api/clarify-availability.js",
+  "agent-api/conflict-alternatives.js",
   "agent-api/calendar-copy.js",
   "agent-api/calendar-undo.js",
   "agent-api/clear-before-create.js",

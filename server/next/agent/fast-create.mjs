@@ -1,4 +1,6 @@
 // 微信队列判断是否跳过合并等待，并为已绑定的待补事项核对钟点。
+import { readCopyDate } from '../legacy/contract/copy-date.js';
+
 const clock = '(?:[0-9]{1,2}:[0-9]{2}|(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})点(?:半|一刻|三刻|(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})分?)?)';
 const period = '(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上)';
 // 保留既有的只读清单合并策略，决策工具及查询范围仍由模型选择。
@@ -37,6 +39,26 @@ function verifiedTime(token, evidence, source, hasEvidence) {
     .map(h => String(h).padStart(2,'0') + ':' + String(minute).padStart(2,'0'))
     .filter(startTime => hasEvidence({startTime,startTimeEvidence:evidence},source));
   return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+// 分行核对原话的钟点。范围、无证据时刻及有多个数字解释的钟点不标为已核实。
+export function verifiedClocksByLine(source, hasEvidence, clockContext) {
+  const pattern = new RegExp('(' + period + ')?\\s*(' + clock + ')', 'gu');
+  const datePattern = /\d{4}-\d{2}-\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|(?:下下|本|这|下|上)?(?:周|星期|礼拜)[一二三四五六日天]|今天|明天|后天|当天|当日|同一天/gu;
+  let previousDate;
+  return source.split(/\r?\n/u).flatMap((line, index) => {
+    const text = line.normalize('NFKC').replace(/[ \t]+/gu, '');
+    const dates = [...text.matchAll(datePattern)];
+    const literal = dates.length === 1 && dates[0].index === 0 ? dates[0][0] : undefined;
+    const date = literal && (['当天', '当日', '同一天'].includes(literal) ? previousDate : readCopyDate(literal, clockContext));
+    previousDate = date || undefined;
+    const times = [...text.matchAll(pattern)].flatMap(([, window, token]) => {
+      const evidence = (window || '') + token;
+      const time = verifiedTime(token, evidence, text, hasEvidence);
+      return time ? [{ time, evidence }] : [];
+    });
+    return times.length ? [{ line: index + 1, times, ...(date && { date }) }] : [];
+  });
 }
 
 // 过往、无效区间和只给边界的安排保留原业务，不把缺信息硬凑成日程。

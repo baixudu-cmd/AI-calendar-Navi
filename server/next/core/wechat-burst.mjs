@@ -2,8 +2,22 @@
 import { eligibleDayListPeriod } from '../agent/fast-create.mjs';
 
 const MAX_BURST_MESSAGES = 8, MAX_BURST_TEXT = 2000;
-export const DEFAULT_WECHAT_DEBOUNCE_MS = 1400;
+export const DEFAULT_WECHAT_DEBOUNCE_MS = 700;
 export const MAX_WECHAT_DEBOUNCE_MS = 10000;
+
+const DATE_FRAGMENT = /\d{4}-\d{2}-\d{2}|\d{1,2}[月/]\d{1,2}日?|(?:上|下|本|这)?(?:周|星期)[一二三四五六日天]|今天|明天|后天/gu;
+const CLOCK_FRAGMENT = /(?:[01]?\d|2[0-3]):[0-5]\d|(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})点(?:半|一刻|三刻|[0-9零〇一二两三四五六七八九十]{1,3}分?)?/gu;
+
+// 只按单句结构和明确日期、钟点放行，不借此选择业务动作或确认日程。
+function completeTimedSentence(raw) {
+  const text = raw.normalize('NFKC').trim();
+  if (/[\n\r]/u.test(text) || !/^[^。！？.!?]+[。！.!]$/u.test(text)) return false;
+  const dates = [...text.matchAll(DATE_FRAGMENT)];
+  const clocks = [...text.matchAll(CLOCK_FRAGMENT)];
+  if (dates.length !== 1 || clocks.length !== 1) return false;
+  const subject = text.replace(DATE_FRAGMENT, '').replace(CLOCK_FRAGMENT, '').match(/\p{Letter}/gu);
+  return (subject?.length || 0) >= 22;
+}
 
 // 确认和选择正等待答复时，让确认链逐条核对原话。
 function awaitsConfirmation(state = {}) {
@@ -28,15 +42,17 @@ export async function wechatBurst(tx, queue, leader, now, debounceMs, readContex
   const { state, readFocus } = await readContext();
   if (awaitsConfirmation(state)) return { followers: [] };
   let focus;
-  const completeDayList = async input => {
+  const skipWait = async input => {
     const period = eligibleDayListPeriod(
       { text: input.text, state, conversation: state.conversation_context },
       { type: input.inputMode, captureRequested: input.captureRequested },
       { mode: 'all' },
     );
-    return period && (focus ??= await readFocus()).mode === 'all';
+    const independent = !state.conversation_context?.pending?.length && !state.pending_clarification &&
+      !state.turn_receipts?.some(receipt => receipt.status !== 'complete');
+    return (period || independent && completeTimedSentence(input.text)) && (focus ??= await readFocus()).mode === 'all';
   };
-  if (await completeDayList(leader.data.input)) return { followers: [] };
+  if (await skipWait(leader.data.input)) return { followers: [] };
   const cutoff = Number.isSafeInteger(source.cutoff) && source.cutoff > at && source.cutoff - at <= MAX_WECHAT_DEBOUNCE_MS
     ? source.cutoff : at + debounceMs;
   if (Date.parse(now) < cutoff) return { waitUntil: cutoff };
@@ -48,7 +64,7 @@ export async function wechatBurst(tx, queue, leader, now, debounceMs, readContex
         next.input?.authorization?.kind !== 'wechat' || next.input.authorization.id !== source.binding ||
         next.conversationId !== leader.data.conversationId || next.input?.mode !== leader.data.input.mode) break;
     const accepted = Date.parse(next.acceptedAt);
-    if (!(accepted >= at && accepted < cutoff) || await completeDayList(next.input)) break;
+    if (!(accepted >= at && accepted < cutoff) || await skipWait(next.input)) break;
     length += 1 + [...next.input.text].length;
     if (length > MAX_BURST_TEXT) break;
     followers.push(row);

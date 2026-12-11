@@ -45,14 +45,6 @@ function projectPendingWriteChecks(state: DecisionRequest['state']) {
 export function buildModelDecisionContext(request: DecisionRequest) {
   const { state } = request;
   return {
-    text: request.text,
-    state: {
-      ...state,
-      active_todo: activeTodoForDecision(state, request.now),
-      pending_image_draft: activeImagePreview(state, request.now),
-      conversation_context: undefined,
-      turn_receipts: state.turn_receipts?.map(({ createRecovery, ...receipt }) => receipt),
-    },
     pendingWriteChecks: projectPendingWriteChecks(state),
     confirmationCandidates: confirmationContext(state, request.now),
     conversation: buildConversationContext(state),
@@ -60,7 +52,15 @@ export function buildModelDecisionContext(request: DecisionRequest) {
     secretaryContext: request.secretaryContext,
     calendarInspection: request.calendarInspection,
     ...(request.inputOrigin ? { inputOrigin: request.inputOrigin } : {}),
+    state: {
+      ...state,
+      active_todo: activeTodoForDecision(state, request.now),
+      pending_image_draft: activeImagePreview(state, request.now),
+      conversation_context: undefined,
+      turn_receipts: state.turn_receipts?.map(({ createRecovery, ...receipt }) => receipt),
+    },
     ...buildTimeContext(request),
+    text: request.text,
   };
 }
 

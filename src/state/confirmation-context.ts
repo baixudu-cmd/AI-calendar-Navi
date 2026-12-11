@@ -42,6 +42,11 @@ export function bindConfirmationCall<T extends {toolName:string;arguments?:Recor
     throw Error('确认对象已变化，请核对当前待确认事项。');
   if(all.length > 1 && args.confirmed === true && args.confirmationRef === undefined)
     throw Error('当前有多种待确认事项，请明确指向其中一项，不能默认确认旧删除。');
+  if (kind === 'conflict') {
+    if (args.confirmed === true && state.pending_conflict?.alternatives && (!target || args.confirmationRef !== target.ref))
+      throw Error('请使用当前冲突预览的引用。');
+    return value;
+  }
   const {confirmationRef, ...rest} = args;
   return {...value,arguments:rest};
 }

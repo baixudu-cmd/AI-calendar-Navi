@@ -112,7 +112,11 @@ test('会话编号只进上下文，工具定义保持相同，越界引用转�
   const names = payloads[0].tools.map(tool => tool.function.name);
   assert.ok(names.includes('inspect_calendar') && names.includes('select_calendar_confirm_delete')
     && names.includes('select_calendar_undo_write'));
-  assert.ok(!names.includes('select_calendar_confirm_plan') && !names.includes('select_compare_availability'));
+  for (const heavy of ['select_calendar_confirm_plan', 'select_compare_availability', 'select_assistant_manage_memory',
+    'select_calendar_copy_event', 'select_calendar_compare_duration', 'select_calendar_delete_events']) {
+    assert.ok(!names.includes(heavy), heavy);
+  }
+  assert.ok(names.includes('review_full_turn'));
   const refs = payload => JSON.parse(payload.messages.find(message => message.role === 'user').content).knownRefs;
   assert.equal(refs(payloads[0]).length, 1);
   assert.notDeepEqual(refs(payloads[0]), refs(payloads[2]));
@@ -143,12 +147,74 @@ test('静态工具不能撤回无回执的写入或确认不存在的删除', as
   }
 });
 
+test('低频入口可从常规档交给扩展档，同一轮仍读原消息', async () => {
+  const modules = await loadLegacyCore(fileURLToPath(new URL('../next/legacy/', import.meta.url)));
+  const { createAgentDecisionClient } = await import('../next/agent/runner.mjs');
+  const requests = [];
+  const client = createAgentDecisionClient({ modules, calendar: {}, async complete(payload) {
+    requests.push(payload);
+    const names = payload.tools.map(entry => entry.function.name);
+    const inExtended = names.includes('select_calendar_daily_briefing');
+    const name = inExtended ? 'select_calendar_daily_briefing' : 'review_full_turn';
+    assert.ok(names.includes(name));
+    const args = inExtended ? { briefingType: 'morning' } : { reason: 'other' };
+    return { id: 'fixture', object: 'chat.completion', model: 'fixture', choices: [{ index: 0, finish_reason: 'tool_calls',
+      message: { role: 'assistant', content: null, tool_calls: [{ id: 'briefing-' + requests.length, type: 'function',
+        function: { name, arguments: JSON.stringify(args) } }] } }] };
+  } });
+  const action = await client.decide({ text: '发我一份早报', state: {}, now: '2027-05-09T08:00:00+08:00', timezone: 'Asia/Shanghai' });
+  assert.equal(action.type, 'daily_briefing');
+  assert.deepEqual(requests.map(p => p.model), ['navi-fast', 'navi-thinking']);
+  assert.ok(requests[0].tools.length < requests[1].tools.length);
+  const original = payload => payload.messages.find(message => message.role === 'user').content;
+  assert.equal(original(requests[0]), original(requests[1]));
+});
+
+test('分行的明确钟点应随各自的事项提交，宽泛时段仍可追问', async () => {
+  const modules = await loadLegacyCore(fileURLToPath(new URL('../next/legacy/', import.meta.url)));
+  const { createAgentDecisionClient } = await import('../next/agent/runner.mjs');
+  const date = '2027-05-10';
+  const handover = { title: '交接目录', date, startTime: '09:45', startTimeEvidence: '上午九点四十五' };
+  const review = { title: '错别字复查', date, startTime: '14:25', startTimeEvidence: '14:25' };
+  const scheduled = '明天上午九点四十五交接目录。\n当天14:25错别字复查。';
+  for (const [text, rejection] of [
+    [scheduled, 'CLOCK_ALREADY_PRESENT'],
+    [scheduled, 'LINE_DATE_MISMATCH'],
+    ['明天上午九点四十五交接目录。\n当天最早14:25错别字复查。', undefined],
+  ]) {
+    const traces = [];
+    let calls = 0;
+    const client = createAgentDecisionClient({ modules, calendar: {}, onTrace: trace => traces.push(trace),
+      async complete(payload) {
+        calls++;
+        if (calls === 1 && rejection) {
+          const context = JSON.parse(payload.messages.find(message => message.role === 'user').content);
+          assert.deepEqual(context.clockEvidenceByLine.map(row => row.times[0].time), ['09:45', '14:25']);
+          assert.deepEqual(context.clockEvidenceByLine.map(row => row.date), [date, date]);
+        }
+        const partial = calls === 1 && rejection !== 'LINE_DATE_MISMATCH';
+        const args = partial ? { events: [handover], clarification: {
+          missing: ['startTime'], question: '几点复查？', createDraft: { title: review.title, date },
+        } } : { events: [handover, calls === 1 ? { ...review, date: '2027-05-09' } : review] };
+        const name = partial ? 'select_calendar_create_and_clarify' : 'select_calendar_create_events';
+        return { id: 'fixture', object: 'chat.completion', model: 'fixture', choices: [{ index: 0, finish_reason: 'tool_calls',
+          message: { role: 'assistant', content: null, tool_calls: [{ id: 'create-' + calls, type: 'function',
+            function: { name, arguments: JSON.stringify(args) } }] } }] };
+      } });
+    const result = await client.decide({ text, state: {}, now: '2027-05-09T08:00:00+08:00', timezone: 'Asia/Shanghai' });
+    assert.equal(result.type, rejection ? 'create_events' : 'create_and_clarify', JSON.stringify(traces));
+    assert.equal(calls, rejection ? 2 : 1);
+    assert.equal(traces.find(trace => trace.event === 'action_rejected')?.code, rejection);
+  }
+});
+
 test('固定会面追问、补时间和跨日改期的系统指令与完整工具字节相同', async () => {
   const modules = await loadLegacyCore(fileURLToPath(new URL('../next/legacy/', import.meta.url)));
   const { createNaviCore } = await import('../next/core/service.mjs');
   const { createMemoryRepository } = await import('../next/persistence/index.mjs');
   const { createSandbox } = await import('./sandbox.mjs');
   const now = '2026-12-10T09:00:00+08:00';
+  let tick = Date.parse(now);
   const date = '2026-12-11';
   const nextDate = '2026-12-12';
   const title = '彩排核对';
@@ -183,7 +249,7 @@ test('固定会面追问、补时间和跨日改期的系统指令与完整工�
     },
   ];
   const core = createNaviCore({
-    modules, repository, clock: () => now,
+    modules, repository, clock: () => new Date(tick).toISOString(),
     calendarDirectory: {
       async getDefaultTarget() { return { calendarId: 'memory', accountId: 'memory', provider: 'feishu', timezone: 'Asia/Shanghai' }; },
       async bindAdapter() { return sandbox.calendar; },
@@ -202,7 +268,10 @@ test('固定会面追问、补时间和跨日改期的系统指令与完整工�
           function: { name, arguments: JSON.stringify(args) } }] } }] };
     },
   });
-  const turn = (messageId, text) => core.handle({ scope, conversationId: 'cached', messageId, text });
+  const turn = (messageId, text) => {
+    tick += 5500;
+    return core.handle({ scope, conversationId: 'cached', messageId, text });
+  };
   const clarification = await turn('ask', '明天下午跟项目组彩排核对，预计半小时。');
   assert.equal(clarification.actionType, 'clarify');
   assert.equal(sandbox.events.length, 0);
@@ -222,5 +291,10 @@ test('固定会面追问、补时间和跨日改期的系统指令与完整工�
   });
   assert.equal(prefix(payloads[1]), prefix(payloads[0]));
   assert.equal(prefix(payloads[2]), prefix(payloads[0]));
-  assert.notEqual(payloads[0].messages.find(m => m.role === 'user').content, payloads[2].messages.find(m => m.role === 'user').content);
+  const turns = payloads.map(p => JSON.parse(p.messages.find(m => m.role === 'user').content));
+  assert.equal(new Set(turns.map(turn => turn.now)).size, 3);
+  assert.equal(new Set(turns.map(turn => turn.text)).size, 3);
+  for (const turn of turns) assert.deepEqual(Object.keys(turn).slice(-3), ['state', 'now', 'text']);
+  assert.match(prefix(payloads[0]), /clockInterpretationPolicy/u);
+  assert.ok(turns.every(turn => turn.clockInterpretationPolicy === undefined));
 });

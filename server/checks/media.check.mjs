@@ -19,6 +19,7 @@ import { createApplication } from '../next/api/application.mjs';
 import { createNaviCore } from '../next/core/service.mjs';
 import { loadLegacyCore, prepareCoreAction } from '../next/core/legacy-loader.mjs';
 import { createMemoryRepository } from '../next/persistence/memory.mjs';
+import { createSandbox } from './sandbox.mjs';
 
 const legacyDirectory = fileURLToPath(new URL('../next/legacy/', import.meta.url));
 const downloadedPng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -98,6 +99,97 @@ test('缺语音转写时才发云端，超时长或缺凭据时不上传，标�
   const unexpectedDownload = async () => assert.fail('已有微信转写不应下载录音');
   assert.deepEqual(await nativeOnly({ ...raw, text: '微信附带的转写', loadMedia: unexpectedDownload }),
     { ok: true, text: '微信附带的转写', inputMode: 'voice_text', captureRequested: false });
+  const placeholder = await createTrustedMediaResolver({ mediaDirectories: [], speech: f.speech,
+    fetch: async () => Response.json({ text: '[语音]' }) });
+  assert.equal((await placeholder(raw)).ok, false);
+});
+
+test('微信语音保留原话，接得上同音标题，听不清钟点时只追问并保留草案', async t => {
+  const f = await fixture(t), modules = await loadLegacyCore(legacyDirectory), repository = createMemoryRepository();
+  const scope = { tenantId: 'fixture-team', userId: 'synthetic-voice' };
+  const secret = 'fixture-voice-signature-secret';
+  const now = Date.parse('2027-05-09T08:00:00+08:00');
+  const date = '2027-05-10', target = { id: 'synthetic-calendar', timezone: 'Asia/Shanghai' };
+  const sandbox = createSandbox({ id: 'voice' }, {
+    createMemorySeedLiteStore: modules.seed.createMemorySeedLiteStore,
+    createMemoryWechatReminderStore: modules.reminders.createMemoryWechatReminderStore,
+  });
+  const nativeVoice = '呃，明天下午三点半，在试制间和工程部碰头。';
+  const moveVoice = '嗯，那场工程步的，挪到后天下午四点吧。';
+  const unclearVoice = '呃，明天样机走查，在南馆，半小时，时间是寺点半。';
+  const replies = [], transcribed = [moveVoice, unclearVoice], turns = [];
+  let attemptsAtUnclearTime = 0;
+  const draft = { title: '样机走查', date, location: '南馆', durationMinutes: 30 };
+  const core = createNaviCore({ modules, repository, clock: () => new Date(now).toISOString(), calendarDirectory: {
+    async getDefaultTarget() { return target; },
+    async bindAdapter() {
+      return { ...sandbox.calendar, async listEvents(query) { return { ...await sandbox.calendar.listEvents(query), complete: true }; } };
+    },
+  }, async complete(payload) {
+    const request = JSON.parse(payload.messages.find(message => message.role === 'user').content);
+    assert.ok(payload.tools, '语音常规处理不需要另调模型润色');
+    turns.push(request.text);
+    if (request.inputOrigin.type === 'voice_text') {
+      assert.match(request.scenarioInstructions.join('\n'), /微信语音转写.*同音字.*不能根据同音字推测钟点/u);
+    }
+    const pick = (name, args) => ({ model: 'synthetic', choices: [{ index: 0, finish_reason: 'tool_calls',
+      message: { role: 'assistant', content: null, tool_calls: [{ id: 'voice-fixture-' + turns.length, type: 'function',
+        function: { name, arguments: JSON.stringify(args) } }] } }] });
+    if (request.text === nativeVoice) return pick('select_calendar_create_event', {
+      title: '工程部碰头', date, location: '试制间', startTime: '15:30', startTimeEvidence: '下午三点半', endTime: '16:00',
+    });
+    if (request.text === moveVoice) {
+      assert.equal(request.state.last_event.title, '工程部碰头');
+      return pick('select_calendar_update_event', { target: { kind: 'last_event' }, patch: {
+        date: '2027-05-11', startTime: '16:00', startTimeEvidence: '下午四点',
+      } });
+    }
+    if (request.text === unclearVoice) {
+      if (attemptsAtUnclearTime++ === 0) return pick('select_calendar_create_event', {
+        ...draft, startTime: '16:30', startTimeEvidence: '寺点半',
+      });
+      assert.equal(sandbox.stats.writeCount, 2);
+      return pick('select_assistant_clarify', {
+        missing: ['startTime'], responseMode: 'ask', question: '这场样机走查想几点开始？', createDraft: draft,
+      });
+    }
+    assert.equal(request.text, '下午四点半。');
+    assert.doesNotMatch((request.scenarioInstructions || []).join('\n'), /微信语音转写/u);
+    const pending = request.conversation.pending.find(row => row.draft.title === draft.title);
+    assert.ok(pending && pending.draft.date === date);
+    return pick('select_calendar_create_event', { continuationId: pending.id, startTime: '16:30', startTimeEvidence: '下午四点半' });
+  } });
+  const verify = createWechatVerifier({ secrets: async () => secret, clock: () => now });
+  const api = createApplication({ core, identity: { async resolveWechat({ envelope }) {
+    await verify(envelope);
+    return { scope, authorization: { kind: 'wechat', id: 'fixture-voice-binding' } };
+  } } });
+  const resolveMedia = await createTrustedMediaResolver({ mediaDirectories: [], speech: f.speech,
+    fetch: async () => Response.json({ text: transcribed.shift() }) });
+  const bridge = await createNextDirectWeixinBridge({ endpoint: 'http://127.0.0.1/api', legacyDirectory,
+    journalPath: path.join(f.dir, 'voice-journal.json'), secretSource: async () => secret, now: () => now, resolveMedia,
+    fetch: async (_url, request) => Response.json(await api.request(JSON.parse(request.body))) });
+  const route = { accountId: 'fixture-bot', senderId: 'fixture-speaker', send: async reply => replies.push(reply) };
+  const voice = (messageId, text) => bridge({ ...route, messageId, text, mediaType: 'audio/wechat', loadMedia: async () => voiceWav() });
+  await voice('create', nativeVoice);
+  assert.equal(turns.length, 1);
+  assert.match(replies.at(-1), /15:30.*工程部碰头/u);
+  const originalId = sandbox.events[0]?.id;
+  await voice('move', '[语音]');
+  assert.equal(turns.length, 2);
+  assert.equal(sandbox.events[0].id, originalId);
+  assert.equal(sandbox.events[0].start, '2027-05-11 16:00');
+  await voice('unclear', '[语音]');
+  assert.equal(attemptsAtUnclearTime, 2);
+  assert.equal(sandbox.stats.writeAttempts, 2);
+  assert.match(replies.at(-1), /样机走查.*几点/u);
+  await bridge({ ...route, messageId: 'clarify', text: '下午四点半。' });
+  assert.equal(sandbox.stats.writeCount, 3);
+  assert.deepEqual(sandbox.events.map(({title, start, end, location}) => [title, start, end, location]), [
+    ['工程部碰头', '2027-05-11 16:00', '2027-05-11 16:30', '试制间'],
+    ['样机走查', '2027-05-10 16:30', '2027-05-10 17:00', '南馆'],
+  ]);
+  assert.deepEqual([sandbox.stats.realCalendarWrites, sandbox.stats.realWechatSends], [0, 0]);
 });
 
 test('JPG 和 PNG 按原格式发送，去掉元数据，不接收超限和截断媒体', () => {

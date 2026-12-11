@@ -198,7 +198,7 @@ export type CalendarAction =
   | { type: "snooze_reminder"; minutes: number; evidence: string }
   | { type: "undo_calendar_write" }
   | { type: "confirm_delete"; confirmed: boolean; itemNumbers?: number[] }
-  | { type: "confirm_create"; confirmed: boolean }
+  | { type: "confirm_create"; confirmed: boolean; optionNumber?: 1 | 2; confirmationRef?: string }
   | { type: "daily_briefing"; briefingType: "morning" | "evening"; date?: string }
   | { type: "scope_decline" }
   | { type: "settings_summary"; topic?: SettingsSummaryTopic }
@@ -710,7 +710,13 @@ function normalizeInternalDeleteConfirmation(value: Record<string, unknown>): Co
 
 function normalizeInternalCreateConfirmation(value: Record<string, unknown>): ContractResult {
   if (typeof value.confirmed !== "boolean") return clarify(["confirmed"]);
-  return { ok: true, action: { type: "confirm_create", confirmed: value.confirmed } };
+  const { confirmed, optionNumber, confirmationRef } = value;
+  if (optionNumber !== undefined && (!confirmed || optionNumber !== 1 && optionNumber !== 2)) return clarify(["confirmed"]);
+  if (confirmationRef !== undefined && (typeof confirmationRef !== "string" || !/^confirm:[a-f0-9]{24}$/.test(confirmationRef))) return clarify(["confirmed"]);
+  return { ok: true, action: { type: "confirm_create", confirmed,
+    ...(optionNumber !== undefined ? { optionNumber } : {}),
+    ...(confirmationRef ? { confirmationRef } : {}),
+  } };
 }
 
 function normalizeInternalTarget(value: Record<string, unknown>): EventReference | null {

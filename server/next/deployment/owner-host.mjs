@@ -76,7 +76,7 @@ async function main() {
   if (args.length !== 4 || args[0] !== '--config' || args[2] !== '--host-config') throw Error('业务宿主启动参数无效');
   const config = await loadConfig(args[1]);
   // 微信工作进程复用固定阶段计时，只记录超过一秒的阶段和不可反查的轮次编号。
-  const onTiming = config.role === 'chat-worker' ? ({ turnId, phase, startedMs, durationMs, outcome }) => {
+  const onTiming = ['chat-worker', 'combined'].includes(config.role ?? 'combined') ? ({ turnId, phase, startedMs, durationMs, outcome }) => {
     if (durationMs < 1000) return;
     console.info(JSON.stringify({ event: 'navi_turn_timing', turnId, phase, startedMs: Math.round(startedMs), durationMs: Math.round(durationMs), outcome }));
   } : undefined;

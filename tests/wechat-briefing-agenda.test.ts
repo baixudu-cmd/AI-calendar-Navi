@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { executeDailyBriefing } from '../src/briefing/index.js';
 import type { FeishuCalendarEvent } from '../src/calendar/feishu/types.js';
 import { runProactiveBriefing, createMemoryProactiveMessageStore } from '../src/live/proactive-briefing.js';
-import { findAgendaWarnings, formatBriefingEventLine } from '../src/reply/event-format.js';
+import { describeCalendarDay, findAgendaWarnings, formatBriefingEventLine } from '../src/reply/event-format.js';
 import { createShortTermStateStore } from '../src/state/index.js';
 
 const today = '2027-04-11';
@@ -35,7 +35,7 @@ describe('微信早晚报日程行', () => {
     const proactive = await runProactiveBriefing({ ...common, mode: 'morning', store: createMemoryProactiveMessageStore() });
     expect(morning.ok && proactive.ok).toBe(true);
     expect(morning.reply).toBe(proactive.message);
-    expect(morning.reply).toContain('今天有 4 项安排，最早 09:00 开始。\n1. 09:00—09:45 审材料 · 松风路展厅 二层');
+    expect(morning.reply).toContain('今天有 4 项安排，最早 09:00 开始，上午排得紧，下午 13:30–18:00 空着。\n1. 09:00—09:45 审材料 · 松风路展厅 二层');
     expect(morning.reply).toContain('2. 09:40—10:10 供应商电话 · 线上 · 会议号 123 456 789');
     expect(morning.reply).toContain('“审材料”和“供应商电话”的时间重叠。');
     expect(morning.reply).toContain('“看样”和“午餐”在不同地点，中间没留赶路时间。');
@@ -58,6 +58,34 @@ describe('微信早晚报日程行', () => {
     const result = await executeDailyBriefing({ today, now, calendar, presentation, state: createShortTermStateStore(), briefingType: 'morning' });
     expect(result.reply).toContain('这次只读到 1 项日程。\n1. 14:00—14:25 复核材料');
     expect(result.reply).not.toContain('今天有 1 项安排');
+  });
+
+  it('空日程直接说没有安排，只有一场时报出真实起点', () => {
+    expect(describeCalendarDay([], tomorrow, '明天')).toBe('明天没有日程。');
+    expect(describeCalendarDay([{ id: 'one', title: '复核材料', start: tomorrow + ' 14:00', end: tomorrow + ' 15:00' }], tomorrow, '明天'))
+      .toBe('明天只有一项安排，14:00 开始。');
+  });
+
+  it('全天排得紧时给一句节奏，日程清单继续显示全部序号', async () => {
+    const events = [
+      { id: 'a', title: '审核图纸', start: '09:00', end: '10:30' },
+      { id: 'b', title: '校对预算', start: '10:45', end: '12:00' },
+      { id: 'c', title: '走查现场', start: '13:30', end: '15:30' },
+      { id: 'd', title: '交付核对', start: '15:50', end: '18:00' },
+    ].map(event => ({ ...event, start: `${tomorrow} ${event.start}`, end: `${tomorrow} ${event.end}` }));
+    const result = await executeDailyBriefing({
+      today, now, calendar: calendarWith(events), presentation, state: createShortTermStateStore(), briefingType: 'evening',
+    });
+    expect(result.reply).toContain('明天有 4 项安排，最早 09:00 开始，上午和下午都排得紧。');
+    expect(result.reply).toContain('4. 15:50—18:00 交付核对');
+  });
+
+  it('缺少占用结束时间时不判断空档或日程密度', () => {
+    const events = [
+      { id: 'known', title: '核对样品', start: '09:00', end: '11:55' },
+      { id: 'unknown', title: '现场验收', start: '13:30' },
+    ];
+    expect(describeCalendarDay(events, today, '今天')).toBe('今天有 2 项安排，最早 09:00 开始。');
   });
 
   it('只提示有完整时间的冲突，零间隔的线上会议与同一地点无需赶场', () => {

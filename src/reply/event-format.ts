@@ -2,7 +2,9 @@
 
 import type { ReplyPresentation } from '../dialogue/reply-types.js';
 import { calendarDayInterval, calendarEventInterval, calendarIntervalsOverlap, type CalendarTimeInterval } from '../calendar/time-interval.js';
+import type { FeishuCalendarEvent } from '../calendar/feishu/types.js';
 import { offlinePlace } from '../calendar/offline-place.js';
+import { calendarFreeWindows, type CalendarFreeWindow } from '../scheduler/free-windows.js';
 
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
 
@@ -106,22 +108,59 @@ export function formatBriefingEventLine(event: CalendarEventForReply, index: num
 
 // 早晚报共用短行和风险提示，避免主动推送和用户主动查询说法不一致。
 export function formatWechatBriefingAgenda(
-  events: readonly CalendarEventForReply[], day: string, today: string,
+  events: readonly FeishuCalendarEvent[], day: string, today: string,
   options: CalendarEventFormatOptions & { completeCalendar?: boolean },
 ): string {
   const label = day === today ? '今天' : dateMinute(day) === (dateMinute(today) ?? -Infinity) + 1440 ? '明天' : '当天';
+  return formatWechatDayAgenda(events, day, label, options);
+}
+
+// 单日查询和早晚报使用同一份已核对日程，部分读取只报告看到的内容。
+export function formatWechatDayAgenda(
+  events: readonly FeishuCalendarEvent[], day: string, label: string,
+  options: CalendarEventFormatOptions & { completeCalendar?: boolean },
+): string {
   const complete = options.completeCalendar !== false;
-  if (!events.length) return complete ? `${label}没有日程。` : '这次没能读全日历。过会儿可以再查一次。';
+  if (!events.length) return complete ? describeCalendarDay(events, day, label) : '这次没能读全日历。过会儿可以再查一次。';
+  const summary = complete ? describeCalendarDay(events, day, label) : `这次只读到 ${events.length} 项日程。`;
+  const lines = events.map((event, index) => formatBriefingEventLine(event, index + 1, day, { ...options, presentation: 'wechat' }));
+  const warnings = findAgendaWarnings(events, { day }).map(formatAgendaWarning);
+  return [[summary, ...lines].join('\n'), warnings.join('\n')].filter(Boolean).join('\n\n');
+}
+
+// 只在日历完整时概括节奏。缺少忙碌日程起止时，退回已核对的数量和开始时间。
+export function describeCalendarDay(events: readonly FeishuCalendarEvent[], day: string, label: string): string {
+  if (!events.length) return `${label}没有日程。`;
+  if (events.length === 1 && dateMinute(events[0].start) !== undefined) return `${label}有一项全天安排。`;
   const starts = events.flatMap(event => {
     const start = readBriefingClock(event.start, day);
     return start?.day === day ? [start.clock] : [];
   });
-  const first = starts.length > 1 && starts.length === events.length ? starts.reduce((left, right) => left < right ? left : right) : undefined;
-  const rhythm = !first ? '' : first >= '12:00' ? `，上午空着，${first} 开始` : `，最早 ${first} 开始`;
-  const summary = complete ? `${label}有 ${events.length} 项安排${rhythm}。` : `这次只读到 ${events.length} 项日程。`;
-  const lines = events.map((event, index) => formatBriefingEventLine(event, index + 1, day, { ...options, presentation: 'wechat' }));
-  const warnings = findAgendaWarnings(events, { day }).map(formatAgendaWarning);
-  return [[summary, ...lines].join('\n'), warnings.join('\n')].filter(Boolean).join('\n\n');
+  const first = starts.length === events.length ? starts.sort()[0] : undefined;
+  const total = events.length === 1 ? `${label}只有一项安排` : `${label}有 ${events.length} 项安排`;
+  const start = first ? (events.length === 1 ? `${first} 开始` : `最早 ${first} 开始`) : '';
+  const rhythm = events.length > 1 ? workdayRhythm(events, day) : [];
+  return [total, start, ...rhythm].filter(Boolean).join('，') + '。';
+}
+
+// 使用工作日时段内的实际占用。整块空档至少两小时，排得紧表示一小时以内的空档。
+function workdayRhythm(events: readonly FeishuCalendarEvent[], date: string): string[] {
+  const halves = [
+    { label: '上午', startTime: '09:00', endTime: '12:00' },
+    { label: '下午', startTime: '13:30', endTime: '18:00' },
+  ];
+  const gaps = halves.map(({ startTime, endTime }) => calendarFreeWindows(events, { date, startTime, endTime }));
+  if (gaps.some(free => !free)) return [];
+  const longest = gaps.map(free => free?.reduce<CalendarFreeWindow | undefined>(
+    (best, gap) => !best || gap.durationMinutes > best.durationMinutes ? gap : best, undefined));
+  const packed = longest.map(gap => (gap?.durationMinutes ?? 0) < 60);
+  if (packed.every(Boolean)) return ['上午和下午都排得紧'];
+  const description = halves.flatMap(({ label }, index) => {
+    const gap = longest[index];
+    if (packed[index]) return [`${label}排得紧`];
+    return gap && gap.durationMinutes >= 120 ? [`${label} ${gap.startTime}–${gap.endTime} 空着`] : [];
+  });
+  return description.slice(0, packed.some(Boolean) ? 2 : 1);
 }
 
 export type AgendaWarning = {
@@ -271,6 +310,11 @@ export function naturalDateLabel(date: string, options: CalendarEventFormatOptio
     if (day >= monday + 7 * 1440 && day < monday + 14 * 1440) return `下周${weekday}（${monthDay}）`;
   }
   return `${current && current.slice(0, 4) === date.slice(0, 4) ? "" : value.getUTCFullYear() + "年"}${monthDay}（周${weekday}）`;
+}
+
+// 明确的单日日期和起止同日的查询使用同一份日程清单。
+export function singleCalendarDate(query: Parameters<typeof formatCalendarQueryLabel>[0]): string | undefined {
+  return query.date || (query.range && query.range.startDate === query.range.endDate ? query.range.startDate : undefined);
 }
 
 // 日期范围从实际查询参数生成，不能把空结果解释为整周都有空。

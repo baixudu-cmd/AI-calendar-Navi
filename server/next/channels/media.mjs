@@ -68,7 +68,7 @@ function mediaKind(type) {
   return undefined;
 }
 
-// 有真实转写时直接沿用原话，语音占位符不能充当日程内容。
+// 保留语音转写的字词和停顿供决策核对，语音占位符不能充当日程内容。
 export function resolveExistingVoiceTranscript(input) {
   if (mediaKind(input.mediaType) !== 'voice') return undefined;
   const text = typeof input.text === 'string' ? input.text.trim() : '';
@@ -202,7 +202,7 @@ export async function createTrustedMediaResolver({ legacyDirectory, envFile, med
       if (kind === 'voice') {
         const audio = await codec.voice(buffer, signal);
         const text = await readSpeech(audio, signal);
-        return [...text].length <= 2000 ? { ok: true, text, inputMode: 'voice_text', captureRequested: false } : { ok: false, reply: TOO_LONG };
+        return resolveExistingVoiceTranscript({ mediaType: input.mediaType, text }) ?? { ok: false, reply: failure };
       }
       let ocr;
       if (readVision) {

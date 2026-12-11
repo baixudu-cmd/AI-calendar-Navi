@@ -215,13 +215,40 @@ test('清楚的单日查询单独回复，仍排在早收到的事项之后', as
   assert.equal((await core().result(scope, { messageId: 'b' })).reply, '收到，后天有什么日程？');
 });
 
+test('700 毫秒内的短句继续合并，到截止的下一条保留独立回执', async () => {
+  const { request, core, received, advance } = fixture({ wechatDebounceMs: DEFAULT_WECHAT_DEBOUNCE_MS });
+  await request('first', '帮我留一场灯光调试');
+  advance(699);
+  await request('follow', '明天 16:10');
+  assert.equal((await core().resumeQueued(scope))[0].status, 'queued');
+  advance(1);
+  await request('next', '帮我核对空调报价');
+  await core().resumeQueued(scope);
+  assert.deepEqual(received, ['帮我留一场灯光调试\n明天 16:10']);
+  advance(700);
+  await core().resumeQueued(scope);
+  assert.deepEqual(received, ['帮我留一场灯光调试\n明天 16:10', '帮我核对空调报价']);
+});
+
+test('含日期和钟点的单句长消息可以跳过短窗，无完整句界时保留等待', async () => {
+  const { request, core, received, advance } = fixture({ wechatDebounceMs: DEFAULT_WECHAT_DEBOUNCE_MS });
+  const sentence = '下周三16:20和设备组在北区灯光工作台一起复核主控板故障清单。';
+  await request('complete', sentence);
+  assert.equal((await core().resumeQueued(scope))[0].status, 'complete');
+  await request('fragment', sentence.slice(0, -1));
+  assert.equal((await core().resumeQueued(scope))[0].status, 'queued');
+  advance(700);
+  await core().resumeQueued(scope);
+  assert.deepEqual(received, [sentence, sentence.slice(0, -1)]);
+});
+
 test('重启后的工作者按接收时保存的截止唤醒，早于下一次常规扫描', async t => {
-  assert.equal(DEFAULT_WECHAT_DEBOUNCE_MS, 1400);
+  assert.equal(DEFAULT_WECHAT_DEBOUNCE_MS, 700);
   const f = fixture({ wechatDebounceMs: DEFAULT_WECHAT_DEBOUNCE_MS });
   const identity = trackIdentity({ resolveSession: async () => ({ scope }), assertStoredScope: async () => {} }, f.repository);
   await identity.resolveSession();
   await f.request('a', '记录一个验收事项');
-  f.advance(1000);
+  f.advance(300);
 
   const firstSweep = Promise.withResolvers(), secondSweep = Promise.withResolvers();
   const waiting = [firstSweep, secondSweep];

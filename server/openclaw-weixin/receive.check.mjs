@@ -69,6 +69,20 @@ test('接收器重启继续已保存的原消息，回执编号不变且不会�
   assert.equal(fixture.stored().pending.length, 0);
 });
 
+test('朋友微信的进度与最终回执各用独立编号，沿用同一原始路由', async () => {
+  const fixture = syntheticPorts([textMessage()]);
+  await createReceiver({ ...fixture.ports, async bridge(input) {
+    await input.sendProgress('处理中', { signal: new AbortController().signal, timeoutMs: 1000 });
+    await input.send('已收到');
+  } })();
+  assert.deepEqual(fixture.receipts.map(({ to, contextToken, text }) => [to, contextToken, text]), [
+    [pairing.senderId, 'test-context-17', '处理中'], [pairing.senderId, 'test-context-17', '已收到'],
+  ]);
+  assert.match(fixture.receipts[0].clientId, /^navi-progress-[a-f0-9]{40}$/);
+  assert.notEqual(fixture.receipts[0].clientId, fixture.receipts[1].clientId);
+  assert.deepEqual(fixture.receipts.map(row => row.timeoutMs), [1000, undefined]);
+});
+
 test('持久队列身份不符时停止，保存失败时一条消息都不执行', async () => {
   const fixture = syntheticPorts([textMessage()]);
   await assert.rejects(createReceiver({ ...fixture.ports, readState: async () => ({ ...owner, version: 1, cursor: '', pending: [] }) })(), /STATE_ROUTE_MISMATCH/);

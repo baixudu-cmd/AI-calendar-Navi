@@ -81,6 +81,27 @@ test('早报可以建议次日空档，次日不完整则照常发早报而不�
   assert.doesNotMatch(incomplete.sent[0].payload.message, /可以用来处理/u);
 });
 
+test('主动早晚报先说实际节奏，再写日程与待办', async () => {
+  const todos = [{ seedId: 'seed_open', title: '检查寄件地址' }];
+  const empty = await briefingFixture({ todos });
+  assert.equal((await empty.worker.tick(scope)).sent, 1);
+  assert.match(empty.sent[0].payload.message, /^早报[^\n]+\n今天没有日程。\n\n[\s\S]*检查寄件地址/u);
+  const busyMorning = [
+    { id: 'audit', title: '核对样品', start: '2026-12-12 09:00', end: '2026-12-12 10:30' },
+    { id: 'site', title: '现场验收', start: '2026-12-12 10:45', end: '2026-12-12 12:00' },
+  ];
+  const next = await briefingFixture({ start: evening, todos, getEvents: date => date === '2026-12-12' ? busyMorning : [] });
+  assert.equal((await next.worker.tick(scope)).sent, 1);
+  assert.match(next.sent[0].payload.message, /^晚报[^\n]+\n明天有 2 项安排，最早 09:00 开始，上午排得紧，下午 13:30–18:00 空着。\n1\. 09:00—10:30 核对样品/u);
+  assert.match(next.sent[0].payload.message, /检查寄件地址/u);
+});
+
+test('目标日历读取不完整时不投递早晚报', async () => {
+  const incomplete = await briefingFixture({ getEvents: () => undefined });
+  await assert.rejects(incomplete.worker.tick(scope), { code: 'BRIEFING_CALENDAR_INCOMPLETE' });
+  assert.equal(incomplete.sent.length, 0);
+});
+
 test('夜间整理只把多天一致的真实反馈提成待询问习惯', async () => {
   const at = Date.parse(night);
   const valid = observations();

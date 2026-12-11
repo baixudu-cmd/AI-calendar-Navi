@@ -8,7 +8,7 @@ import type { CalendarAgentRequest } from './types.js';
 type Query = Extract<CalendarAction, { type: 'draft_availability_message' }>;
 type WindowQuery = Pick<Query, 'preferredWindow' | 'startTime' | 'endTime'>;
 type WindowName = NonNullable<Query['preferredWindow']>;
-type Window = { startTime: string; endTime: string };
+type Window = { startTime: string; endTime: string; preference?: number };
 const middayStart = '12:00';
 const afternoonStart = '13:30';
 const windows: Record<WindowName, Window> = {
@@ -33,7 +33,7 @@ function subjectApplies(text: string, subject: string | undefined): boolean {
 }
 
 // 下午默认从午休后开始。本轮给出的钟点优先，其次才看已确认的午间边界。
-export function availabilitySearchWindows(query: WindowQuery, input: CalendarAgentRequest): Window[] {
+export function availabilitySearchWindows(query: WindowQuery, input: CalendarAgentRequest, splitAtLunch = false): Window[] {
   const text = input.text.normalize('NFKC').toLowerCase();
   const memories = input.secretaryContext?.confirmedMemory?.entries.map(entry => entry.memory).filter(memory =>
     memory.kind !== 'alias' && subjectApplies(text, memory.subject)) ?? [];
@@ -55,10 +55,14 @@ export function availabilitySearchWindows(query: WindowQuery, input: CalendarAge
   const startTime = query.startTime ?? [requested?.startTime || '09:00', earliest || '00:00'].sort().at(-1)!;
   const endTime = query.endTime ?? [requested?.endTime || defaultEnd, latest || '23:59'].sort()[0];
   if (startTime >= endTime) return [];
-  if (requested || !preferences.size || query.startTime || query.endTime) return [{ startTime, endTime }];
+  if (requested || !splitAtLunch && !preferences.size || query.startTime || query.endTime) return [{ startTime, endTime }];
   return (Object.entries(periods) as [WindowName, Window][])
     .sort(([left], [right]) => (preferences.get(right) ?? 0) - (preferences.get(left) ?? 0))
-    .map(([, window]) => ({ startTime: window.startTime > startTime ? window.startTime : startTime, endTime: window.endTime < endTime ? window.endTime : endTime }))
+    .map(([name, window]) => ({
+      startTime: window.startTime > startTime ? window.startTime : startTime,
+      endTime: window.endTime < endTime ? window.endTime : endTime,
+      ...(splitAtLunch ? { preference: preferences.get(name) ?? 0 } : {}),
+    }))
     .filter(window => window.startTime < window.endTime);
 }
 

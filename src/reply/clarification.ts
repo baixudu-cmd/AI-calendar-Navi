@@ -8,7 +8,17 @@ import type { ReplyPresentation } from '../dialogue/reply-types.js';
 // 将真实草案压成可核对的正文，未定钟点明确保留为未定时段。
 export function formatClarification(input:{missing:string[];createDraft?:ClarifyEventDraft;responseMode?:ClarificationMode},options:CalendarEventFormatOptions & { presentation?: ReplyPresentation }={}):string{
   const draft=input.createDraft;
-  if(input.responseMode!=='hold'&&input.responseMode!=='review'&&!input.missing.includes('confirmed')){if(draft?.preferredWindow&&draft.title&&input.missing.length===1&&input.missing[0]==='startTime')return (draft.date?naturalDateLabel(draft.date,options):'')+{morning:'上午',afternoon:'下午',evening:'晚上'}[draft.preferredWindow]+'的“'+draft.title+'”几点开始？';return businessQuestionForMissing(input.missing,{...draft,...options});}
+  if (input.responseMode !== 'hold' && input.responseMode !== 'review' && !input.missing.includes('confirmed')) {
+    const onlyMissingStart = input.missing.length === 1 && input.missing[0] === 'startTime' && !draft?.startTime;
+    if (draft?.title && onlyMissingStart) {
+      const day = draft.date ? naturalDateLabel(draft.date, options) : '';
+      const period = draft.preferredWindow ? { morning: '上午', afternoon: '下午', evening: '晚上' }[draft.preferredWindow] : '';
+      const title = draft.title.replace(/\s+/gu, ' ').trim();
+      if (options.presentation === 'wechat') return `「${title}」${day || period ? '定在' + day + period : '想定在'}几点？`;
+      if (period) return `${day}${period}的“${title}”几点开始？`;
+    }
+    return businessQuestionForMissing(input.missing, { ...draft, ...options });
+  }
   if(!draft?.title)return input.responseMode==='hold'?'好，先等你补充，暂不安排。':businessQuestionForMissing(input.missing);
   const details:string[]=[draft.title];
   if(draft.date)details.push(naturalDateLabel(draft.date,options));

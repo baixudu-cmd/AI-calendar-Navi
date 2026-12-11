@@ -4,7 +4,7 @@ import { Agent, Runner, tool } from '@openai/agents';
 import { createGatewayModel, textTransport } from './gateway-model.mjs';
 import { prepareCoreAction } from '../core/legacy-loader.mjs';
 import {focusAllowsAction,focusInstructions} from '../core/focus.mjs';
-import { recoverClockClarification } from './fast-create.mjs';
+import { recoverClockClarification, verifiedClocksByLine } from './fast-create.mjs';
 import { decisionCoreInstructions, decisionScenarioInstructions } from './decision-instructions.mjs';
 import { isMobileTodoListRequest } from '../legacy/watchlist-pullback/mobile-list.js';
 import { MAX_SNOOZE_MINUTES, hasStandaloneShift, validatesSnoozeDuration } from '../legacy/agent-api/update-shift-source.js';
@@ -14,6 +14,13 @@ import { parseMeetingInvitation, reconcileMeetingInvitation } from '../legacy/ag
 const READ_CONTRACTS = Object.freeze({
   status_overview: { calendarRead: false, covers: ['unresolved_context', 'active_todos', 'reminder_delivery'] },
   review_agenda: { calendarRead: true, covers: ['calendar_events', 'active_todos', 'unconfirmed_proposals'], maximumDays: 31 },
+});
+const EDIT_CONTRACT = Object.freeze({
+  existingTargetRequiresRead: true, eventQueryResolvedByService: true,
+  appendNotesResolvedByService: true, combinedUpdatesResolvedByService: true,
+  explicitRelativeAdjustmentResolvedByService: true, combinedRecoveryRequiresStableId: true,
+  modelInspectionRequiredFor: ['current_value_dependent_change', 'ambiguous_time_period'],
+  notesPatchSemantics: 'replace_entire_value', appendNotesRequiresCurrentValue: true,
 });
 
 
@@ -46,6 +53,7 @@ function actionDescription(modules, toolName) {
     'calendar.delete_event': '明确要求取消某场日程时，用原话提供的筛选条件预览；指刚谈过的唯一一场可用last_event。这个工具不会直接删除。',
     'calendar.confirm_delete': '只处理已经展示的删除预览。用户口语同意也可填confirmed:true；明确不删填false。犹豫、假设、问问题用discuss或clarify；更换删除范围要重新预览。',
     'calendar.confirm_schedule': '只处理已经展示的空档方案。口语同意填confirmed:true；明确放弃填false；假设、比较或提问用discuss或clarify。改选另一时间时按原话续办或重新查空档。',
+    'calendar.confirm_create': '沿用已展示的冲突预览和 confirmationRef。选了展示的替代时间时填对应 optionNumber，明确接受原冲突时间时省略 optionNumber；放弃填 confirmed:false。',
     'calendar.update_event': '明确补充、保留或清除已有某场内容属于更新，不要求先有活动草案。普通明确改期可直接用event_query交给执行器回读与继承时长，不必模型先inspect；新时间昼夜不明或变更依赖旧字段时先查事实。明确追加备注使用patch.appendNotes，只提供新增原文，由执行器回读后合并；patch.notes保留完整替换语义。只取消提醒时，patch只填提醒字段。全部关闭时用reminderMinutes:0和reminderAtStart:false。',
     'calendar.update_and_create_events': '一次交代已有事项的修改和新建。支持appendNotes、真实上下文引用和相对调整，由执行器逐步回读、合并和核对，不必为追加额外inspect。遇到歧义或未知结果时保留整组剩余交代；续接使用pendingCombinedOperations的recoveryId和必要target，不能重新提交整组或只处理单项后遗漏新建。',
     'assistant.manage_memory': '新增、修改或撤回日程习惯时先生成预览。历史和推测不能当已确认偏好。',
@@ -96,7 +104,13 @@ const CONFIRM_STATE = new Map([
   ['calendar.confirm_delete', 'pending_delete'],
   ['calendar.confirm_create', 'pending_conflict'],
 ]);
-const EXTENDED_ACTIONS = new Set(['calendar.plan_range', 'calendar.confirm_plan', 'calendar.analyze_schedule', 'calendar.create_and_propose_schedule']);
+const EXTENDED_ACTIONS = new Set([
+  'calendar.plan_range', 'calendar.confirm_plan', 'calendar.analyze_schedule', 'calendar.create_and_propose_schedule',
+  'assistant.manage_memory', 'assistant.settings_summary', 'calendar.daily_briefing', 'calendar.delete_events',
+]);
+const EXTENDED_SPECIAL_TOOLS = new Set([
+  'select_calendar_compare_duration', 'select_calendar_reuse_event_slot', 'select_calendar_copy_event',
+]);
 const TOOL_SPECS = new WeakMap();
 
 // 每个宿主只整理一次定义，调用处理器仍按当前会话创建。
@@ -121,6 +135,28 @@ function actionsForProfile(actions, extended) {
 function hasAvailabilityTable(text) {
   const ranges = text.match(/\b\d{1,2}:\d{2}\s*[-–—~]\s*\d{1,2}:\d{2}\b/gu);
   return (ranges?.length || 0) >= 2 && (text.includes('\n') || text.includes('|'));
+}
+
+// 将事项归到原话中唯一出现其标题的一行，避免用别场的时间拒绝正确动作。
+function timeEvidenceForTitle(title, lines, evidence) {
+  const fold = value => value.normalize('NFKC').replace(/\s+/gu, '');
+  if (!title) return;
+  const matching = evidence.filter(part => fold(lines[part.line - 1]).includes(fold(title)));
+  return matching.length === 1 ? matching[0] : undefined;
+}
+
+// 日期或钟点已能从同一句核对时，要求模型改正参数，不把这层校验当作写入授权。
+function contradictsLineTime(action, original, evidence) {
+  const clarification = action.clarification;
+  if (!['create_events', 'create_and_clarify'].includes(action.type) || evidence.length < 2) return;
+  const lines = original.split(/\r?\n/u);
+  const checked = action.events.map(event => ({ event, part: timeEvidenceForTitle(event.title, lines, evidence) }));
+  if (checked.some(({ event, part }) => part?.date && part.date !== event.date && part.times.some(clock => clock.time === event.startTime)))
+    return 'LINE_DATE_MISMATCH';
+  if (clarification?.missing.length !== 1 || clarification.missing[0] !== 'startTime' || !clarification.createDraft.date) return;
+  const part = timeEvidenceForTitle(clarification.createDraft.title, lines, evidence);
+  if (part?.times.length === 1 && checked.some(other => other.part && other.part.line !== part.line &&
+      other.part.times.some(clock => clock.time === other.event.startTime))) return 'CLOCK_ALREADY_PRESENT';
 }
 // 模型和原业务时间校验读取同一个政策对象，宿主不再维护另一份小时列表。
 function clockPolicyContext(modules) {
@@ -250,6 +286,9 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       const controller = AbortSignal.timeout(limits.timeoutMs || 120000), turnSignal = signal ? AbortSignal.any([signal, controller]) : controller;
       const maxCalls = limits.maxModelCalls || 6;
       const context = modules.prompt.buildModelDecisionContext(request);
+      const clockEvidenceByLine = inputOrigin.type === 'text' && request.text.includes('\n')
+        ? verifiedClocksByLine(request.text, modules.tool.hasStartTimeEvidence, request) : [];
+      if (clockEvidenceByLine.length > 1) context.clockEvidenceByLine = clockEvidenceByLine;
       if (proactiveMemoryOffer && context.state.pending_memory?.id === proactiveMemoryOffer.id) {
         context.proactiveMemoryOffer = proactiveMemoryOffer;
       }
@@ -273,9 +312,6 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       if (openGroup?.members) context.unfinishedSteps = { members:openGroup.members, instruction:'只续这次补时间的事项。每个步骤用自己的 continuationId、原日期和对应时间；已经完成的步骤不用重做。' };
       const compound = inputOrigin?.type === 'text' && focus.mode === 'all' ? modules.api.compoundIntents?.(request.text) || [] : [];
       if (compound.length) context.requestedOperations = { kinds: compound, instruction: '逐项覆盖原话。用户补时间后，结合原请求和追问，把仍待办的事项一起交给对应的组合工具。拿不准哪项缺什么时，一次只问具体缺项。' };
-      context.clockInterpretationPolicy = clockPolicyContext(modules);
-      context.readContracts = READ_CONTRACTS;
-      context.editContract = { explicitExistingEditRequiresActiveConversation: false, existingTargetRequiresRead: true, eventQueryResolvedByService: true, explicitTimePatchRequiresModelInspection: false, appendNotesResolvedByService: true, appendNotesRequiresModelInspection: false, combinedUpdatesResolvedByService: true, explicitRelativeAdjustmentResolvedByService: true, combinedRecoveryRequiresStableId: true, modelInspectionRequiredFor: ['current_value_dependent_change', 'ambiguous_time_period'], notesPatchSemantics: 'replace_entire_value', appendNotesRequiresCurrentValue: true };
       // 原文和冻结动作由执行器保存；模型只看到当前剩余交代及真实恢复编号。
       context.pendingCombinedOperations = (request.state?.turn_receipts || []).filter(receipt => receipt.status !== 'complete' && receipt.updateAndCreateRecovery).map(receipt => {
         const recovery = receipt.updateAndCreateRecovery;
@@ -390,6 +426,10 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
         let action;
         try { action = prepareCoreAction(modules, { toolName, arguments: parameters, ...(scopeRemainder === undefined ? {} : { scopeRemainder }) }, request); } catch (error) { return reject(toolName, 'INVALID_ACTION', validationMessage(error)); }
         if (action.action) return reject(toolName, 'INVALID_ACTION', validationMessage(action.error));
+        const lineTimeProblem = contradictsLineTime(action, request.text, clockEvidenceByLine);
+        if (lineTimeProblem) {
+          return reject(toolName, lineTimeProblem, '按 clockEvidenceByLine 核对各场自己的钟点和日期。当天、当日和同一天沿用前一行已核对的日期。多场都已明确时一次用 calendar.create_events。');
+        }
         // 有真实来源的复制和沿用交给专用工具，避免先接受另一次写入再改写模型结果。
         if (inputOrigin?.type !== 'image_text' && focus.mode === 'all' && (copyRequest || reuseRequest)
             && ['update_event', 'update_and_create_events', 'create_event', 'create_events', 'compose_turn'].includes(action.type)) {
@@ -553,7 +593,7 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
         tool({ name: 'inspect_memory', description: '只读查看当前用户已确认且有效的日程习惯。', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false }, execute: () => read(() => modules.memory.loadConfirmedMemoryContext(memoryStore, { text: request.text, maxBytes: 8192 })) }),
       ];
       const reviewTool = tool({name:'review_full_turn',
-        description:'多天分段规划、多人忙闲表、复杂综合比较或需要额外读取时，交给完整决策。普通新建、补时间、改单场、删除确认和待办直接选择业务工具。',
+        description:'跨日规划、多人忙闲、早晚报、设置、主动管理习惯、批量删除、复制、沿用、比较时长或需要额外读取时用完整决策。普通新建、补时间、改单场、确认和待办直接选业务工具。',
         parameters:{type:'object',properties:{reason:{type:'string',enum:['planning','availability','discussion','other']}},additionalProperties:false},
         strict:false, execute:async args=>{
           if (selected) return { selected: true };
@@ -564,22 +604,26 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       // 保持前缀随配置而定。待确认事项、已知日程和可用动作只放在本轮上下文。
       const toolsForProfile = extended => [
         ...actionsForProfile(actions, extended),
-        ...specialTools,
+        ...specialTools.filter(special => extended || !EXTENDED_SPECIAL_TOOLS.has(special.name)),
         inspectCalendarTool,
         ...(extended ? [...inspectionTools, ...(availabilityTool ? [availabilityTool] : [])] : [reviewTool]),
       ];
       const runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
       // 两套工具共用校验和调用预算。需要扩展工具时继续使用原上下文。
+      const { now, text, state, ...remainder } = context;
+      const userContext = JSON.stringify({ ...remainder, state, now, text });
       const run = (instructions, tools, maxTurns) => runner.run(new Agent({
         name:'Navi', instructions, model:model.model, tools, resetToolChoice:false, modelSettings:{parallelToolCalls:false,toolChoice:'required'},
         toolUseBehavior:async()=>({isFinalOutput:Boolean(selected)||finishForReview,finalOutput:selected?'selected':finishForReview?'review':undefined}),
-      }), [{role:'user',content:JSON.stringify(context)}], {maxTurns,signal:turnSignal});
+      }), [{role:'user',content:userContext}], {maxTurns,signal:turnSignal});
       try {
         // 单独比较时长时，模型只能提交比较条件，不能直接猜一场来改。
         const comparisonOnly = canCompareDuration && !deletionClauses.length
           && !/[;；\n]|然后|顺便|另外|同时|\band (?:then|also)\b|删|取消|\b(?:delete|cancel)\b/iu.test(request.text);
-        const initiallyExtended = Boolean(mode === 'thinking' || planActive || table);
-        const instructions = decisionCoreInstructions() + focusInstructions(focus);
+        const initiallyExtended = Boolean(mode === 'thinking' || planActive || table || canCopy || canReuse || canCompareDuration);
+        const reusable = { timezone: context.timezone, clockInterpretationPolicy: clockPolicyContext(modules),
+          readContracts: READ_CONTRACTS, editContract: EDIT_CONTRACT };
+        const instructions = decisionCoreInstructions() + focusInstructions(focus) + '\n' + JSON.stringify(reusable);
         if (comparisonOnly) {
           await run(instructions, [durationTool, actions.find(action => action.name === 'assistant.scope_decline').tool], maxCalls);
         } else {

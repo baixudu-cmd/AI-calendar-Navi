@@ -148,7 +148,7 @@ export type CalendarToolCall =
   | { toolName: "calendar.delete_event"; arguments: { target: ToolTargetReference; confirmed?:boolean } }
   | { toolName: "calendar.delete_events"; arguments: { query: ToolDeleteEventsQuery } }
   | { toolName: "calendar.confirm_delete"; arguments: { confirmed: boolean; itemNumbers?: number[] } }
-  | { toolName: "calendar.confirm_create"; arguments: { confirmed: boolean } }
+  | { toolName: "calendar.confirm_create"; arguments: { confirmed: boolean; optionNumber?: 1 | 2; confirmationRef?: string } }
   | { toolName: "calendar.daily_briefing"; arguments: { briefingType: "morning" | "evening"; date?: string } }
   | { toolName: "assistant.scope_decline"; arguments: Record<string, never> }
   | { toolName: "assistant.settings_summary"; arguments: { topic?: SettingsSummaryTopic } }
@@ -756,7 +756,7 @@ function validateConfirmDelete(value: Record<string, unknown>): ToolValidationRe
 }
 
 function validateConfirmCreate(value: Record<string, unknown>): ToolValidationResult {
-  const allowedKeys = new Set(["confirmed"]);
+  const allowedKeys = new Set(["confirmed", "optionNumber", "confirmationRef"]);
   const unexpectedKey = Object.keys(value).find((key) => !allowedKeys.has(key));
   if (unexpectedKey) {
     return fail("guard_rejected", "创建确认只能使用当前待创建状态，不能指定新的事件。");
@@ -765,7 +765,15 @@ function validateConfirmCreate(value: Record<string, unknown>): ToolValidationRe
     return fail("invalid_arguments", "创建确认需要 confirmed 布尔值。");
   }
 
-  return { ok: true, call: { toolName: "calendar.confirm_create", arguments: { confirmed: value.confirmed } } };
+  const { confirmed, optionNumber, confirmationRef } = value;
+  if (optionNumber !== undefined && (!confirmed || optionNumber !== 1 && optionNumber !== 2))
+    return fail("invalid_arguments", "只可确认第 1 或第 2 个已展示空档。");
+  if (confirmationRef !== undefined && (typeof confirmationRef !== "string" || !/^confirm:[a-f0-9]{24}$/.test(confirmationRef)))
+    return fail("invalid_arguments", "确认引用无效。");
+  return { ok: true, call: { toolName: "calendar.confirm_create", arguments: { confirmed,
+    ...(optionNumber !== undefined ? { optionNumber } : {}),
+    ...(confirmationRef ? { confirmationRef } : {}),
+  } } };
 }
 
 function validateDailyBriefing(value: Record<string, unknown>): ToolValidationResult {

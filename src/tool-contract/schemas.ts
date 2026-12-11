@@ -475,13 +475,14 @@ preferredWindow:{anyOf:[{type:"string",enum:["morning","afternoon","evening"]},{
   },
   "calendar.confirm_create": {
     toolName: "calendar.confirm_create",
-    description: "确认或取消当前本地待创建冲突日程；不能指定新的事件。",
+    description: "确认或放弃刚展示的冲突日程。选备选按用户明确提到的序号或钟点填 optionNumber；确认照原时间则不填。不能传新日程和未展示的时间。",
     parameters: {
-      type: "object",
+      type: "object", additionalProperties: false,
       required: ["confirmed"],
       properties: {
-        confirmationRef:{type:"string",description:"多种确认并存时从confirmationCandidates选择当前对象的ref；不能沿用已变化的旧引用。"},
+        confirmationRef:{type:"string",description:"从 confirmationCandidates 复制 kind=conflict 的当前引用。确认带备选的冲突预览时必填。"},
         confirmed: { type: "boolean" },
+        optionNumber: { type: "integer", enum: [1, 2], description: "所选已展示空档的序号，仅在用户明确选中时给出。" },
       },
     },
   },

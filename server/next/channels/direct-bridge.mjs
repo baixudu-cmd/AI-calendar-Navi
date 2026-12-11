@@ -10,6 +10,10 @@ import { createTrustedMediaResolver, resolveExistingVoiceTranscript, unavailable
 import { WECHAT_CHECK_CALENDAR_REPLY } from '../legacy/reply/index.js';
 
 const TEXT_REPLY = '请把要安排的内容发成文字，每条控制在2000字以内。';
+const PROGRESS_AFTER_MS = 5000;
+const PROGRESS_DELIVERY_MS = 1000;
+const IMAGE_PROGRESS = '正在看这张图，稍等一下…';
+const TURN_PROGRESS = '我正在处理这条，稍等一下…';
 
 // 只净化失败中的内部诊断，成功事项与业务追问、冲突和未知说明保持原话。
 function publicFailure(body) {
@@ -64,6 +68,43 @@ async function privateJson(filename) {
   } finally { await handle.close(); }
 }
 
+// 仅首次领取请求持有进度发送器。先发进度，再交付最终回执；进度失败也不重试。
+function progressForTurn(input, { signal, delayMs, deliveryMs, log }) {
+  const started = performance.now();
+  const image = typeof input.mediaType === 'string' && input.mediaType.startsWith('image/');
+  let attempted;
+  function emit() {
+    if (attempted || signal?.aborted) return;
+    const controller = new AbortController();
+    const sendSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    let deadline;
+    const send = () => !sendSignal.aborted && input.sendProgress(image ? IMAGE_PROGRESS : TURN_PROGRESS,
+      { signal: sendSignal, timeoutMs: deliveryMs });
+    attempted = Promise.race([
+      Promise.resolve().then(send),
+      new Promise((_, reject) => {
+        deadline = setTimeout(() => {
+          controller.abort();
+          reject(Error('微信进度投递等待结束'));
+        }, deliveryMs);
+      }),
+    ])
+      .catch(() => {
+        try { log?.({ event: 'navi_next_direct', outcome: 'progress_delivery_failed' }); }
+        catch { /* 观测异常不能改变最终回执。 */ }
+      })
+      .finally(() => clearTimeout(deadline));
+  }
+  const timer = image ? setTimeout(emit, delayMs) : undefined;
+  return {
+    observe(receipt) {
+      if (receipt?.ok === true && receipt.progressEligible === true &&
+          receipt.delivery !== 'silent' && performance.now() - started >= delayMs) emit();
+    },
+    async finish() { clearTimeout(timer); await attempted; },
+  };
+}
+
 // 旧处理器继续拥有processing、reply_ready和sent，包装器只替换HTTP传输。
 export async function createNextDirectWeixinBridge(options) {
   const url = endpoint(options?.endpoint), now = options.now || Date.now, transport = options.fetch || globalThis.fetch;
@@ -82,15 +123,47 @@ export async function createNextDirectWeixinBridge(options) {
   const resolveMedia = options.resolveMedia || (media ? await createTrustedMediaResolver({ legacyDirectory: options.legacyDirectory, ...media }) : undefined);
   const pollIntervalMs = options.pollIntervalMs ?? 1000;
   if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 1 || pollIntervalMs > 10000 || options.wait !== undefined && typeof options.wait !== 'function') invalid();
+  const progressAfterMs = options.progressAfterMs ?? PROGRESS_AFTER_MS;
+  const progressDeliveryMs = options.progressDeliveryMs ?? PROGRESS_DELIVERY_MS;
+  if (!Number.isInteger(progressAfterMs) || progressAfterMs < 0 || progressAfterMs > 60000 ||
+      !Number.isInteger(progressDeliveryMs) || progressDeliveryMs < 1 || progressDeliveryMs > 5000) invalid();
   const pollLimit = Math.min(240, Math.max(1, Math.ceil((options.timeoutMs || 120000) / pollIntervalMs))), wait = options.wait || waitForPoll;
   const context = new AsyncLocalStorage();
   // 重启后的查询用原消息编号，跳过媒体解析，也不会再次提交日程交代。
   const fetchReceipt = initialAction => async (_legacyUrl, request) => {
-      const input = context.getStore();
-      if (!input) invalid();
-      let text = initialAction === 'wechat_status' ? '核对消息' : input.text;
-      let inputMode = initialAction === 'wechat_message' && input.inputMode === 'voice_text' ? 'voice_text' : 'text', captureRequested = false;
-      if (initialAction === 'wechat_message' && input.hasMedia) {
+    const input = context.getStore();
+    if (!input) invalid();
+    const key = createHash('sha256').update(JSON.stringify([input.accountId, input.senderId, input.messageId])).digest('hex');
+    let text = initialAction === 'wechat_status' ? '核对消息' : input.text;
+    let inputMode = initialAction === 'wechat_message' && input.inputMode === 'voice_text' ? 'voice_text' : 'text', captureRequested = false;
+    // 状态查询与提交使用同一条交代，但每次核对最新签名密钥和时效。
+    const call = async (action, signal = request.signal) => {
+      const secret = await secretSource(input.accountId);
+      if (signal?.aborted) throw Error('候选请求已经停止，未继续提交。');
+      const envelope = signWechatEnvelope({ receivingAccountId: input.accountId, platformUserId: input.senderId, messageId: 'weixin:' + key,
+        conversationId: 'default', text: action === 'wechat_status' ? '核对消息' : text,
+        inputMode, captureRequested, timestamp: now() }, secret);
+      const response = await transport(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action, input: { envelope } }), signal, redirect: 'error' });
+      if (!response.ok) throw Error('候选入口暂时无法核对');
+      return response.json();
+    };
+    let body, progress;
+    try {
+      const canReport = initialAction === 'wechat_message' && input.sendProgress && progressAfterMs;
+      let canStartProgress = Boolean(canReport);
+      if (canReport && typeof input.mediaType === 'string' && input.mediaType.startsWith('image/')) {
+        // 图片在入队前处理。先只读核对仍在服务端的旧回执，避免本地记录过期后又提示一次。
+        canStartProgress = false;
+        try {
+          const prior = await call('wechat_status', AbortSignal.any([request.signal, AbortSignal.timeout(750)]));
+          if (prior?.status === 'not_found') canStartProgress = true;
+          else if (prior?.status) body = prior;
+        } catch { /* 只读探测失败时继续原处理，跳过进度。 */ }
+      }
+      if (canStartProgress) progress = progressForTurn(input, { signal: request.signal, delayMs: progressAfterMs,
+        deliveryMs: progressDeliveryMs, log: options.log });
+      if (!body && initialAction === 'wechat_message' && input.hasMedia) {
         let resolved;
         const fallback = unavailableMediaReply(input.mediaType);
         try { resolved = resolveExistingVoiceTranscript(input) || (resolveMedia ? await resolveMedia({
@@ -102,27 +175,20 @@ export async function createNextDirectWeixinBridge(options) {
         inputMode = resolved.inputMode === 'voice_text' ? 'voice_text' : 'image_text';
         captureRequested = inputMode === 'image_text';
       }
-      if (typeof text !== 'string' || !text.trim() || [...text].length > 2000) return { ok: true, json: async () => ({ ok: false, reply: TEXT_REPLY }) };
-      const key = createHash('sha256').update(JSON.stringify([input.accountId, input.senderId, input.messageId])).digest('hex');
-      // 状态查询与提交使用同一条交代，但每次核对最新签名密钥和时效。
-      const call = async action => {
-        const secret = await secretSource(input.accountId);
-        if (request.signal?.aborted) throw Error('候选请求已经停止，未继续提交。');
-        const envelope = signWechatEnvelope({ receivingAccountId: input.accountId, platformUserId: input.senderId, messageId: 'weixin:' + key, conversationId: 'default', text, inputMode, captureRequested, timestamp: now() }, secret);
-        const response = await transport(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, input: { envelope } }), signal: request.signal, redirect: 'error' });
-        if (!response.ok) throw Error('候选入口暂时无法核对');
-        return response.json();
-      };
-      let body = await call(initialAction), polls = 0;
+      if (!body && (typeof text !== 'string' || !text.trim() || [...text].length > 2000)) return { ok: true, json: async () => ({ ok: false, reply: TEXT_REPLY }) };
+      body ||= await call(initialAction);
+      let polls = 0;
       if (initialAction === 'wechat_message' && body?.ok === true && ['queued', 'processing', 'pending'].includes(body.status)) input.onQueued?.();
       while (['queued', 'processing', 'pending'].includes(body?.status) && body.delivery !== 'silent') {
         if (body.ok !== true || polls++ >= pollLimit) throw Error('本次核对超过等待预算');
+        progress?.observe(body);
         await wait(pollIntervalMs, { signal: request.signal });
         if (request.signal?.aborted) throw Error('本次等待已经结束');
         body = await call('wechat_status');
       }
       if (initialAction === 'wechat_status' && body?.status === 'not_found') throw Error('先前的消息尚无回执');
       return { ok: true, json: async () => publicFailure(body) };
+    } finally { await progress?.finish(); }
   };
   const bridge = module.createDirectWeixinBridge({
     url: url.href, secret: randomBytes(32).toString('hex'), journalPath: options.journalPath, timeoutMs: options.timeoutMs, ttlMs: options.ttlMs, maxEntries: options.maxEntries, now,
@@ -143,6 +209,8 @@ export async function createNextDirectWeixinBridge(options) {
       accountId: input.accountId, senderId: input.senderId, messageId: String(input.messageId), text: input.text,
       mediaPath: input.mediaPath, mediaType: input.mediaType, hasMedia: input.mediaPath !== undefined || input.mediaType !== undefined,
       inputMode: input.inputMode, loadMedia: input.loadMedia, durationMs: input.durationMs,
+      sendProgress: typeof input.sendProgress === 'function' ? input.sendProgress :
+        input.deliveryContextToken ? reply => input.send(reply) : undefined,
       onQueued: returnAfterQueue ? () => { queuedConfirmed = true; queued.resolve(); } : undefined,
     };
     const delivery = context.run(snapshot, () => bridge({

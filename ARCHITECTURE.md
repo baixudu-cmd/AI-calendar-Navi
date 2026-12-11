@@ -39,11 +39,11 @@ The self-hosted WeChat service lives under [server/](server/README.md). The sign
 
 Decision prompts have a small common section and optional instructions selected from trusted turn state. The WeChat runner puts availability-table details on the matching tool and only attaches follow-up instructions when their state exists. Server-side validation, authorization and calendar receipts continue to govern execution.
 
-Each tool definition stays the same across sessions. Current event references are supplied at the end of the request and checked on the server. Routine actions use the fast route. The runner can expand the tool set when a turn requires planning or additional facts. A trusted gateway can opt in to JSON responses and a reasoning budget per route.
+Each tool definition stays the same across sessions. The common profile contains routine tools. Expanded processing provides planning, memory management, batch deletion and other specialized tools. Stable instructions and policies come first. Event references, short-term state, the current message and the precise clock follow as turn data. The server verifies event references before execution. A trusted gateway can opt in to JSON responses and a reasoning budget per route.
 
 The WeChat ingress records each verified message and deduplicates its original ID before building a short batch. The queue claims only a consecutive prefix for the same conversation and binding under one lease. A batch has one visible reply and separate durable receipts for each original message. Chat, status and briefings share one date-ordered todo list. Numbered changes resolve against the last displayed list and check that each selected todo still exists. A briefing only publishes its list after delivery succeeds.
 
-The queue wakes at the persisted batch deadline. The direct bridge keeps a local reply journal and recovers replies saved before the send attempt. If WeChat might already have accepted a reply, the bridge holds the outcome for review.
+The queue wakes at the persisted batch deadline. The direct bridge keeps a local reply journal and recovers replies saved before the send attempt. A slow task can emit a separate progress update once per original intake, without writing it to the business conversation. If WeChat might already have accepted a final reply, the bridge holds the outcome for review.
 
 The reminder worker records the latest delivered item for that WeChat binding and conversation. Calendar follow-ups verify the original calendar. Todo follow-ups verify the exact todo and sent receipt. The scoped store changes a todo and its pending notification in the same transaction. A late completion clears its pending notification. The evening briefing asks about an untouched todo after five days and waits for the user's decision.
 
@@ -52,6 +52,8 @@ Undo stores the most recent verified single-event write and its source calendar.
 The notification role runs a daily memory sweep at each person's local hour. It saves the derived experience and that day's marker together. Confirmed preferences stay authoritative. Recurrence rules used for writes and reminders share a single representation. The WeChat media bridge can transcribe or read supplied attachments through cloud endpoints after a bounded conversion. Image output can only enter the calendar through the confirmation flow.
 
 The scheduler subtracts verified busy intervals once for free-time suggestions, copyable availability and briefing suggestions. A prospective meeting uses the regular schedule confirmation. The executor checks again for conflicts before writing. The image flow keeps up to five numbered drafts for ten minutes and retains the original calendar. It validates chosen indices and any supplied clock before passing the confirmed drafts to the regular calendar executor.
+
+A single event that conflicts with existing calendar entries can offer up to two verified same-day alternatives. The conflict preview binds the displayed slots to its confirmation reference. The executor checks the supplied ordinal or clock, reads the calendar again, and writes through the regular calendar API.
 
 Briefings can suggest a verified open interval for a due or repeatedly postponed todo. A weekly memory question requires repeated scheduling feedback and a sent briefing receipt before an explicit answer can confirm it. Meeting reminders only add access details from a verified event snapshot or a single clearly related todo.
 

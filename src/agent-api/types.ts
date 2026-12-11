@@ -24,6 +24,7 @@ export type CalendarAgentRequest = {
   snoozeReminder?: (minutes: number, evidence: string) => Promise<{ ok: boolean; reply: string }>;
   media?: CalendarAgentMedia;
   imagePreviewOnly?: boolean;
+  voiceTranscript?: boolean;
   selectImageDraftCalendar?: () => boolean;
   state: ShortTermStateStore;
   decisionClient: DecisionClient;

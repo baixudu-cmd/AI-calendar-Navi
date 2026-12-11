@@ -21,6 +21,8 @@ import { normalizeDialogueQuery } from '../dialogue/contracts.js';
 import { canSupplementDiscussion, nextDiscussionWindow } from './discussion-coverage.js';
 import { directNamedAlternatives, directReadMatches } from './direct-calendar-read.js';
 import { formatMobileTodoList, rememberMobileTodoList } from '../watchlist-pullback/mobile-list.js';
+import { singleCalendarDate } from '../reply/event-format.js';
+import { participantLookup } from '../dialogue/participant-query.js';
 // 日历仍按日期读取。答复拿到时段和筛选结果，观察记录仍保留供应商原始覆盖。
 function scopedReplyQueries(queries: ConversationQueryRecord[], read: DirectCalendarRead | undefined,
     visibleIds: ReadonlySet<string>): DialogueReplyInput['queries'] {
@@ -51,6 +53,11 @@ export async function completeDialogueTurn(input: CalendarAgentRequest, result: 
     const operations = trace.operations || [{id:input.requestId||'current',type:result.actionType==='clarify'?'clarify':action.type,ok:result.ok,calendarChanged:result.calendarChanged===true,reply:result.reply,...(result.postWriteWarning?{warnings:[result.postWriteWarning]}:{})}];
     const metadata=()=>({operations:operations.map(({id,type,ok,calendarChanged})=>({id,type,ok,calendarChanged})),queries:observed.queries()});
     if(!result.ok||operations.some(op=>!op.ok))return {...result,dialogue:metadata()};
+    // 单日清单已经用执行器的真实回读生成，不再查其他来源或重新生成正文。
+    if (input.presentation === 'wechat' && action.type === 'list_events' && singleCalendarDate(action) &&
+        !participantLookup({ request: input.text, actionTypes: [action.type], writes: observed.writes(), operations })) {
+        return { ...result, dialogue: metadata() };
+    }
     if(action.type==='snooze_reminder')return {...result,dialogue:metadata()};
     if(action.type==='confirm_schedule'&&result.calendarChanged){const actual=observed.writes().filter(write=>write.ok&&write.kind==='create'&&write.event).map(write=>write.event!);if(actual.length)return {...result,reply:formatConfirmedPlan(actual,[],{now:input.now,timezone:input.timezone})+(result.postWriteWarning||''),dialogue:metadata()};}
     if(action.type==='analyze_schedule')return {...result,dialogue:metadata()};

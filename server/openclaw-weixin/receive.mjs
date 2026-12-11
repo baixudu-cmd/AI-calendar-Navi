@@ -98,13 +98,16 @@ export function createReceiver({ pairing, getUpdates, sendReply, bridge, readSta
   // 每次回复只使用确认的发送人和本条消息的原始上下文，客户端编号在重试间相同。
   async function bridgeInput(message) {
     await writeContext({ [senderId]: message.contextToken });
-    const clientId = 'navi-' + createHash('sha256').update(JSON.stringify([accountId, senderId, message.id])).digest('hex').slice(0, 40);
+    const id = createHash('sha256').update(JSON.stringify([accountId, senderId, message.id])).digest('hex').slice(0, 40);
+    const send = clientId => async (text, { signal, timeoutMs } = {}) => {
+      if (typeof text !== 'string' || !text.trim() || text.length > 32_000) throw Error('INVALID_REPLY');
+      if (signal?.aborted) return;
+      await sendReply({ to: senderId, text, contextToken: message.contextToken, clientId, ...(timeoutMs ? { timeoutMs } : {}) });
+    };
     return { accountId, senderId, messageId: message.id, text: message.text, ...(message.inputMode ? { inputMode: message.inputMode } : {}),
       ...(message.mediaType ? { mediaType: message.mediaType, durationMs: message.durationMs,
-        ...(message.mediaSource ? { loadMedia: options => loadMedia(message.mediaSource, options) } : {}) } : {}), send: async text => {
-      if (typeof text !== 'string' || !text.trim() || text.length > 32_000) throw Error('INVALID_REPLY');
-      await sendReply({ to: senderId, text, contextToken: message.contextToken, clientId });
-    } };
+        ...(message.mediaSource ? { loadMedia: options => loadMedia(message.mediaSource, options) } : {}) } : {}),
+      send: send('navi-' + id), sendProgress: send('navi-progress-' + id) };
   }
 
   // 仅在服务确认接收后继续拉消息，本地仍保留未完成发送的记录并支持重启核对。
@@ -223,9 +226,9 @@ function officialUpdates(api, credentials) {
 
 // 调用官方 SDK 的发送接口，固定客户端编号可在响应中断后复核同一条消息。
 function officialSender(api, types, credentials) {
-  return async ({ to, text, contextToken, clientId }) => {
+  return async ({ to, text, contextToken, clientId, timeoutMs = 12_000 }) => {
     const reply = await api.apiPostFetch({
-      baseUrl: credentials.baseUrl, token: credentials.token, endpoint: 'ilink/bot/sendmessage', timeoutMs: 12_000,
+      baseUrl: credentials.baseUrl, token: credentials.token, endpoint: 'ilink/bot/sendmessage', timeoutMs,
       label: 'sendMessage', body: JSON.stringify({
         msg: { from_user_id: '', to_user_id: to, client_id: clientId, message_type: types.MessageType.BOT,
           message_state: types.MessageState.FINISH, context_token: contextToken,

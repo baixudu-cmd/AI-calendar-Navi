@@ -84,6 +84,7 @@ function resolveClarifyCreateDraft(
       action: {
         ...mergedResult.action,
         createDraft: mergedDraft,
+        ...(action.responseMode ? { responseMode: action.responseMode } : {}),
       },
     };
   }
