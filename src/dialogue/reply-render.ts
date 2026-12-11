@@ -3,11 +3,59 @@ import { calendarEventInterval } from '../calendar/time-interval.js';
 import { SCOPE_DECLINE_REPLY, businessQuestionForMissing } from '../business-scope/index.js';
 import { naturalDateLabel, formatCalendarEventDetail, formatCalendarQueryLabel } from '../reply/event-format.js';
 import { projectDialogueFacts } from './reply-facts.js';
+import { participantLookup } from './participant-query.js';
 import type { DialogueReplyInput, ReplyFact, ReplyProjection } from './reply-types.js';
+
+const ORDINARY_RECEIPTS = new Set(['create_event', 'create_events', 'update_event']);
+const WECHAT_RECEIPTS = new Set([
+  ...ORDINARY_RECEIPTS, 'update_and_create_events', 'request_delete_event', 'request_delete_events', 'confirm_delete',
+]);
+
+// 渲染与布局共用成功回执范围。
+export function successReceiptActions(input: DialogueReplyInput): ReadonlySet<string> {
+  return input.presentation === 'wechat' ? WECHAT_RECEIPTS : ORDINARY_RECEIPTS;
+}
+
+// 组合回执须逐项匹配本轮真实写入，异常、恢复与未完成步骤保持原文。
+export function canRenderCombinationReceipt(input: DialogueReplyInput): boolean {
+  const operation = input.operations[0];
+  if (input.factsPartial || input.operations.length !== 1 || operation.type !== 'update_and_create_events' ||
+      !operation.ok || !operation.calendarChanged || operation.warnings?.some(warning => warning.trim()) ||
+      input.writes.length < 2) return false;
+  let updates = 0;
+  let creates = 0;
+  const ids = new Set<string>();
+  const receipts: string[] = [];
+  for (const write of input.writes) {
+    const event = write.event;
+    if (!write.ok || !event || typeof event.id !== 'string' || !event.id || ids.has(event.id) ||
+        (write.eventId && write.eventId !== event.id) || !event.title || !calendarEventInterval(event)) return false;
+    if (write.kind === 'update') {
+      if (creates) return false;
+      updates++;
+    } else if (write.kind === 'create') {
+      creates++;
+    } else return false;
+    ids.add(event.id);
+    receipts.push((write.kind === 'update' ? '已修改' : '已新增') + '日程：\n' + formatCalendarEventDetail(event));
+  }
+  const expected = receipts.join('\n\n');
+  return updates > 0 && creates > 0 && operation.reply === expected && (!input.fallbackReply || input.fallbackReply === expected);
+}
+
+// 只借用已成功删除日程的旧快照，不能用它推断当前占用。
+function deletedEvent(write: DialogueReplyInput['writes'][number]) {
+  if (write.kind !== 'delete' || !write.ok) return undefined;
+  const event = write.beforeEvent || write.event;
+  if (!event || typeof event.id !== 'string' || !event.id || (write.eventId && write.eventId !== event.id) ||
+      !event.title || !calendarEventInterval(event)) return undefined;
+  return event;
+}
 
 // 保留服务端提供的完整警告正文，不让模型省略、重写或声称提醒已送达。
 export function replyWarnings(input: DialogueReplyInput): string[] {
-  const defaults=input.writes.some(write=>write.ok&&write.defaultDuration)?['结束时间按日历默认时长记录，可以再调整。']:[];
+  const defaults = input.presentation !== 'wechat' && input.writes.some(write => write.ok && write.defaultDuration)
+    ? ['结束时间按日历默认时长记录，可以再调整。'] : [];
   return [...new Set([...input.operations.flatMap(operation => operation.warnings || []),...defaults].filter(value => typeof value === 'string' && value.trim()))];
 }
 // 失败或结果未知时直接沿用业务回执，避免自然表达改变提交状态。
@@ -21,14 +69,28 @@ export function originalReply(input: DialogueReplyInput): string {
 }
 // 只有单项成功且回执没有其他步骤时才可用短事实替代，复杂流程保留完整结果。
 function requiresOriginal(input: DialogueReplyInput): boolean {
-  const ordinary = new Set(['create_event', 'create_events', 'update_event', 'list_events', 'review_agenda', 'analyze_schedule', 'clarify', 'create_and_clarify', 'conversation_reply']);
+  const receiptActions = successReceiptActions(input);
+  const combination = input.operations.some(operation => operation.type === 'update_and_create_events');
+  if (combination && !canRenderCombinationReceipt(input)) return true;
+  const ordinary = new Set([...receiptActions, 'list_events', 'review_agenda', 'analyze_schedule', 'clarify', 'create_and_clarify', 'conversation_reply']);
   if (input.operations.some(operation => !ordinary.has(operation.type))) return true;
-  const knownReceipts = new Set(input.writes.filter(write => write.ok && write.event).map(write => `${write.kind === 'create' ? '已新增' : write.kind === 'update' ? '已修改' : '已删除'}日程：\n${formatCalendarEventDetail(write.event!)}`));
+  const knownReceipts = new Set(input.writes.flatMap(write => {
+    const event = write.kind === 'delete' ? deletedEvent(write) : write.ok ? write.event : undefined;
+    const verb = write.kind === 'create' ? '已新增' : write.kind === 'update' ? '已修改' : '已删除';
+    return event ? [`${verb}日程：\n${formatCalendarEventDetail(event)}`] : [];
+  }));
+  if (combination) knownReceipts.add(input.operations[0].reply);
   const created = input.writes.filter(write => write.ok && write.kind === 'create' && write.event).map(write => write.event!);
   if (created.length) knownReceipts.add(`已新增 ${created.length} 个日程：\n${created.map((event, index) => `${index + 1}. ${formatCalendarEventDetail(event)}`).join('\n')}`);
+  const deleted = input.writes.map(deletedEvent).filter(event => event !== undefined);
+  for (const event of deleted) knownReceipts.add('已删除日程：\n' + formatCalendarEventDetail(event, { details: true }));
+  if (deleted.length) {
+    const entries = deleted.map((event, index) => `${index + 1}. ${formatCalendarEventDetail(event, { details: true })}`);
+    knownReceipts.add(`已删除 ${deleted.length} 个日程：\n${entries.join('\n')}`);
+  }
   // 额外的提醒注册等回执尚无结构化字段时，保留整段，不猜测哪一句可以删。
   return input.operations.some(operation => {
-    if (!['create_event', 'create_events', 'update_event'].includes(operation.type) || !operation.reply.trim()) return false;
+    if (!receiptActions.has(operation.type) || !operation.reply.trim()) return false;
     let receipt = operation.reply;
     for (const warning of operation.warnings || []) receipt = receipt.replace(warning, '');
     return !knownReceipts.has(receipt.trim());
@@ -41,6 +103,12 @@ export function withReplyWarnings(reply: string, input: DialogueReplyInput): str
 // 新格式中的编号只在列表里帮助阅读，不展示内部操作或引用编号。
 function detail(event: ReplyFact, input: DialogueReplyInput): string {
   return formatCalendarEventDetail({ id: '', ...event }, { natural: true, details: true, now: input.now, timezone: input.timezone });
+}
+
+// 已在引号或括号内结束的句子不用重复添加标点。
+function finishSentence(text: string): string {
+  const sentence = text.trimEnd();
+  return /[。！？.!?…][\p{Pe}\p{Pf}"']*$/u.test(sentence) ? sentence : sentence + '。';
 }
 // 逾期只按当前业务时区判断，不能把未来查询范围的起日当成今天。
 function businessToday(input:DialogueReplyInput):string{
@@ -101,6 +169,15 @@ function pendingLines(facts: ReplyProjection, input: DialogueReplyInput): string
 }
 // 普通操作使用短事实回执；缺少可核对事实时回退原回复，不猜测成功或空闲。
 export function renderDialogueFacts(input: DialogueReplyInput): string {
+  const lookup = participantLookup(input);
+  if (!lookup) return renderCalendarFacts(input);
+  if (!lookup.request) return withReplyWarnings(lookup.notice, input);
+  const calendar = renderCalendarFacts({ ...input, request: lookup.request });
+  return [calendar, lookup.notice].filter(Boolean).join('\n\n');
+}
+
+// 联合查询只移除没有证据的问题，其他事实照常展示。
+function renderCalendarFacts(input: DialogueReplyInput): string {
   if (input.actionTypes.includes('scope_decline')) return SCOPE_DECLINE_REPLY;
   if(input.actionTypes.length===1&&input.actionTypes[0]==='clarify')return withReplyWarnings(originalReply(input),input);
   if (input.factsPartial) return withReplyWarnings(input.fallbackReply, input);
@@ -108,19 +185,47 @@ export function renderDialogueFacts(input: DialogueReplyInput): string {
   try {
     const facts = projectDialogueFacts(input), lines: string[] = [];
     const byRef = new Map(facts.events.map(event => [event.ref, event]));
-    for (const write of facts.writes) {
-      const event = write.eventRef ? byRef.get(write.eventRef) : undefined;
-      if (!event) return withReplyWarnings(originalReply(input), input);
-      lines.push(write.kind==='update'&&write.changedFields?formatUpdatedFields(write.changedFields,event,input):`${write.kind === 'create' ? '记下了' : write.kind === 'update' ? '已改好' : '已删除'}：${detail(event, input)}。`);
+    const writeEvents = facts.writes.map((write, index): ReplyFact | undefined => {
+      if (write.kind !== 'delete') return write.eventRef ? byRef.get(write.eventRef) : undefined;
+      const before = deletedEvent(input.writes[index]);
+      return before ? { ...before, ref: 'deleted:' + before.id } : undefined;
+    });
+    if (!writeEvents.every((event): event is ReplyFact => event !== undefined)) {
+      return withReplyWarnings(originalReply(input), input);
+    }
+    const groupKind = input.presentation === 'wechat' && facts.writes.length > 1 &&
+      new Set(writeEvents.map(event => event.ref)).size === facts.writes.length &&
+      facts.writes.every(write => write.kind === facts.writes[0].kind) ? facts.writes[0].kind : undefined;
+    if (groupKind === 'create' || groupKind === 'delete') {
+      const lead = groupKind === 'create' ? '我记下了这 ' : '我取消了这 ';
+      const entries = writeEvents.map((event, index) => `${index + 1}. ${detail(event, input)}`);
+      lines.push(`${lead}${entries.length} 项安排：\n${entries.join('\n')}`);
+    } else {
+      for (const [index, write] of facts.writes.entries()) {
+        const event = writeEvents[index];
+        if (write.kind === 'delete') {
+          const when = detail({ ...event, title: '', location: undefined }, input).trim();
+          lines.push(finishSentence('我取消了' + when + '的“' + event.title + '”'));
+        } else if (write.kind === 'update' && write.changedFields) {
+          lines.push(formatUpdatedFields(write.changedFields, event, input, input.writes[index].beforeEvent));
+        } else {
+          lines.push(finishSentence((write.kind === 'create' ? '记下了' : '已改好') + '：' + detail(event, input)));
+        }
+      }
     }
     for (const query of facts.queries.filter(item => item.purpose === 'answer')) {
-      const label = (query.beforeWrite ? "本轮写入前查询时，" : "") + formatCalendarQueryLabel(query.query, { natural: true, now: input.now, timezone: input.timezone });
+      const label = (query.beforeWrite ? "本轮写入前查询时，" : "") + formatCalendarQueryLabel(query.query, { natural: true, now: input.now, timezone: input.timezone }) + (query.window?.label || '');
       const events = query.eventRefs.map(ref => byRef.get(ref)!).sort((a,b)=>calendarEventInterval({start:a.start!})!.startMinute-calendarEventInterval({start:b.start!})!.startMinute);
       if (!query.ok || !query.complete) {
         lines.push(`这次没能完整读取${label}的日历，暂时不能确认这段时间的安排。`);
         if (events.length) lines.push(`目前只读到了这些日程：\n${events.map(event => detail(event, input)).join('\n')}`);
-      } else if (!events.length) lines.push(`${label}暂时没有已记录的日程。`);
-      else lines.push(`${label}有 ${events.length} 个已记录日程：\n${events.map((event, index) => `${index + 1}. ${detail(event, input)}`).join('\n')}`);
+      } else if (!events.length) {
+        lines.push(input.presentation !== 'wechat' ? `${label}暂时没有已记录的日程。` :
+          query.window ? `${label}没有查到日程安排。` : `${label}的日历里还没有安排。`);
+      } else {
+        const noun = input.presentation === 'wechat' ? '安排' : '已记录日程';
+        lines.push(`${label}有 ${events.length} 个${noun}：\n${events.map((event, index) => `${index + 1}. ${detail(event, input)}`).join('\n')}`);
+      }
     }
     if (facts.queries.some(query => query.purpose === 'answer') || input.actionTypes.some(type => ['review_agenda', 'analyze_schedule', 'clarify', 'create_and_clarify', 'compose_turn', 'conversation_reply'].includes(type))) lines.push(...pendingLines(facts, input));
     const reply = withReplyWarnings(lines.join('\n\n') || input.fallbackReply, input);
@@ -130,12 +235,21 @@ export function renderDialogueFacts(input: DialogueReplyInput): string {
 }
 
 // 本轮只改备注或地点时直接交代结果；改时间时仍保留最终日期与起止。
-function formatUpdatedFields(fields:NonNullable<DialogueReplyInput['writes'][number]['changedFields']>,event:ReplyFact,input:DialogueReplyInput):string{
+function formatUpdatedFields(fields: NonNullable<DialogueReplyInput['writes'][number]['changedFields']>,
+  event: ReplyFact, input: DialogueReplyInput, before?: DialogueReplyInput['writes'][number]['beforeEvent']): string {
  const changes:string[]=[];
  if(fields.title!==undefined)changes.push('标题改为“'+fields.title+'”');
  if(fields.location!==undefined)changes.push(fields.location===''?'已清除地点':'地点改为“'+fields.location+'”');
  if(fields.notes!==undefined)changes.push(fields.notes===''?'已清除备注':'备注改为：'+fields.notes);
  const timeChanged=fields.start!==undefined||fields.end!==undefined;
+ if (timeChanged && input.presentation === 'wechat') {
+   const current = event.start && event.end ? calendarEventInterval({ start: event.start, end: event.end }) : null;
+   const previous = before?.start && before.end ? calendarEventInterval(before) : null;
+   const sameDuration = current && previous && current.endMinute - current.startMinute === previous.endMinute - previous.startMinute;
+   const when = detail({ ...event, title: '', location: undefined }, input).trim();
+   return finishSentence('我把“' + event.title + '”' + (sameDuration ? '挪到' : '改到') + when + '了') +
+     (changes.length ? '\n' + finishSentence(changes.join('；')) : '');
+ }
  if(timeChanged)return '已改好：'+detail(event,input)+'。'+(changes.length?'\n'+changes.join('；')+'。':'');
  return changes.length?(fields.title!==undefined?'':'“'+event.title+'”')+changes.join('；')+'。':'已改好：'+detail(event,input)+'。';
 }

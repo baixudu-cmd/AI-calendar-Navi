@@ -12,6 +12,8 @@ import { normalizeConversation, type ConversationState } from "./conversation.js
 import type { SeedLiteItem } from "../seed-lite/index.js";
 import {normalizeTodoNotes} from '../contract/todo-notes.js';
 import {normalizeTurnReceipts,type TurnReceipt} from './turn-receipts.js';
+import {validDurationHold,type DurationHold} from '../agent-api/duration-continuation.js';
+import {reconcilePendingContext} from './pending-context.js';
 
 export type LastEventState = {
   recurringSeries?:boolean;
@@ -80,8 +82,12 @@ export type PendingBatchDeleteState = {
 
 export type PendingDeleteState = PendingSingleDeleteState | PendingBatchDeleteState;
 
+export type CleanupWindow = {id:string;date:string;start:number;end:number};
+
 export type PendingConflictState = {
   continuationId?: string;
+  combinationChildMessageId?: string;
+  cleanupWindow?: CleanupWindow;
   action:
     | Extract<CalendarAction, { type: "create_event" }>
     | Extract<CalendarAction, { type: "create_recurring_event" }>
@@ -123,6 +129,7 @@ export type PendingScheduleOptionState = {
 export type PendingScheduleState = {
   date: string;
   options: PendingScheduleOptionState[];
+  cleanupWindow?: CleanupWindow;
 };
 
 export type ShortTermState = {
@@ -130,6 +137,7 @@ export type ShortTermState = {
   pending_memory?:PendingMemory;
   memory_items?:MemoryListItem[];
   pending_resolution?: PendingResolution;
+  pending_duration_selection?: DurationHold;
   turn_receipts?:TurnReceipt[];
   pending_plan?: PendingRangePlan;
   conversation_context?: ConversationState;
@@ -196,9 +204,11 @@ function sanitizeState(value: Record<string, unknown>): ShortTermState {
   const next: ShortTermState = {};
   const memoryItems=normalizeMemoryList(value.memory_items);if(memoryItems.length)next.memory_items=memoryItems;
   const memory=normalizePendingMemory(value.pending_memory);if(memory)next.pending_memory=memory;
+  const durationHold = validDurationHold(value.pending_duration_selection);
+  if(durationHold)next.pending_duration_selection = durationHold;
   const resolution=normalizePendingResolution(value.pending_resolution);if(resolution)next.pending_resolution=resolution;
   const plan=normalizeRangePlan(value.pending_plan);
-  if(plan)next.pending_plan=plan;
+  if(plan)next.pending_plan=retainCleanupWindow(plan,value.pending_plan);
   const conversation = normalizeConversation(value.conversation_context);
   if (conversation) next.conversation_context = conversation;
   const receipts=normalizeTurnReceipts(value.turn_receipts);
@@ -222,9 +232,9 @@ function sanitizeState(value: Record<string, unknown>): ShortTermState {
   const pendingDelete = normalizePendingDelete(value.pending_delete);
   if (pendingDelete) next.pending_delete = pendingDelete;
   const pendingConflict = normalizePendingConflict(value.pending_conflict);
-  if (pendingConflict) next.pending_conflict = pendingConflict;
+  if (pendingConflict) next.pending_conflict = retainCleanupWindow(pendingConflict,value.pending_conflict);
   const pendingSchedule = normalizePendingSchedule(value.pending_schedule);
-  if (pendingSchedule) next.pending_schedule = pendingSchedule;
+  if (pendingSchedule) next.pending_schedule = retainCleanupWindow(pendingSchedule,value.pending_schedule);
   const pendingImageDraft = normalizeRequiredEventDraft(value.pending_image_draft);
   if (pendingImageDraft) next.pending_image_draft = pendingImageDraft;
   if (Array.isArray(value.seed_items)) {
@@ -248,7 +258,18 @@ function sanitizeState(value: Record<string, unknown>): ShortTermState {
     if (shelvedSeedItems.length > 0) next.shelved_seed_items = shelvedSeedItems;
   }
 
-  return next;
+  return reconcilePendingContext(next);
+}
+
+// 在确认预览有效期间保留原清理窗口，撤销或过期仍由确认流程处理。
+function retainCleanupWindow<T extends object>(preview:T, original:unknown):T & {cleanupWindow?:CleanupWindow} {
+  const window = isRecord(original) ? original.cleanupWindow : undefined;
+  if(!isRecord(window))return preview;
+  const {id,date,start,end} = window;
+  if(!isNonEmptyString(date) || !isValidDate(date) || !isNonEmptyString(id) || id.length > 200 ||
+    typeof start !== 'number' || typeof end !== 'number' || !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) || start < 0 || end > 1440 || start >= end) return preview;
+  return {...preview,cleanupWindow:{id,date,start,end}};
 }
 
 function normalizeLastEvent(value: unknown): LastEventState | null {
@@ -392,7 +413,10 @@ function normalizePendingConflict(value: unknown): PendingConflictState | null {
   const conflicts = value.conflicts.map(normalizePendingConflictItem).filter((item): item is PendingConflictItemState => Boolean(item));
   if (conflicts.length === 0) return null;
 
-  return { action, conflicts, ...(isNonEmptyString(value.continuationId) && /^ctx:[A-Za-z0-9_.:-]{1,200}$/.test(value.continuationId) ? { continuationId: value.continuationId } : {}) };
+  const {combinationChildMessageId} = value;
+  return { action, conflicts,
+    ...(typeof combinationChildMessageId === 'string' && /^update-create:[a-f0-9-]{36}:[0-9]$/.test(combinationChildMessageId) ? {combinationChildMessageId} : {}),
+    ...(isNonEmptyString(value.continuationId) && /^ctx:[A-Za-z0-9_.:-]{1,200}$/.test(value.continuationId) ? { continuationId: value.continuationId } : {}) };
 }
 
 function normalizePendingSchedule(value: unknown): PendingScheduleState | null {

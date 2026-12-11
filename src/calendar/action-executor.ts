@@ -44,6 +44,10 @@ export async function executeCalendarAction(
   adapter: CalendarAdapter,
 ): Promise<CalendarExecutionResult> {
   switch (action.type) {
+    case "compare_availability":
+    case "calendar_duration_selection":
+    case "calendar_copy_event":
+    case "calendar_reuse_event_slot":
     case "manage_memory":case "confirm_memory":case "review_agenda":case "conversation_reply":case "compose_turn":return {ok:false,code:"skipped",message:"对话编排由服务端业务入口处理。"};
     case "create_event":
       return createEvent(adapter, action.event);

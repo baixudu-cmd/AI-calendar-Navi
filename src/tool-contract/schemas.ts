@@ -49,6 +49,7 @@ export type ToolParameterSchema = {
   type: "object";
   additionalProperties?: boolean;
   required: string[];
+  oneOf?: Array<Record<string, unknown>>;
   properties: Record<string, unknown>;
 };
 export type JsonSchemaLike = ToolParameterSchema;
@@ -58,6 +59,10 @@ export type ToolSchema = {
   description: string;
   parameters: ToolParameterSchema;
 };
+
+// 修改参数的备注追加保持独立，服务端根据实际旧备注生成最终文本。
+const UPDATE_PATCH = { type: "object", properties: { ...EVENT_PROPERTIES, appendNotes: { type: "string", minLength: 1, maxLength: TODO_NOTES_MAX_LENGTH, description: "只追加这些新文字，执行器读取原备注后合并，不能与 notes 同时填写。" } } };
+const UPDATE_ADJUSTMENT = { type: "object", additionalProperties: false, required: ["kind", "minutes"], properties: { kind: { type: "string", enum: ["shift", "extend"] }, minutes: { type: "integer", minimum: -1440, maximum: 1440 } } };
 
 export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
  'assistant.manage_memory':{"toolName":"assistant.manage_memory","description":"列出、提出新增或修改、预览撤回长期业务记忆；必须确认才保存。","parameters":{"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"type":"string","enum":["list","propose","revoke"]},"entryId":{"type":"string"},"memory":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","entityKind","alias","canonical"],"properties":{"kind":{"const":"alias"},"entityKind":{"type":"string","enum":["organization","person","project"]},"alias":{"type":"string","minLength":2,"maxLength":60},"canonical":{"type":"string","minLength":2,"maxLength":60}}},{"type":"object","additionalProperties":false,"required":["kind","scope","window","mode"],"properties":{"kind":{"const":"time_window"},"scope":{"type":"string","enum":["meetings","planning"]},"subject":{"type":"string","minLength":2,"maxLength":60,"description":"仅此业务名称适用；不创建别名。"},"window":{"type":"string","enum":["morning","afternoon","evening"]},"mode":{"type":"string","enum":["prefer","avoid"]}}},{"type":"object","additionalProperties":false,"required":["kind","scope"],"anyOf":[{"required":["earliestStart"]},{"required":["latestEnd"]}],"properties":{"kind":{"const":"time_boundary"},"scope":{"type":"string","enum":["meetings","planning"]},"subject":{"type":"string","minLength":2,"maxLength":60,"description":"仅此业务名称适用；不创建别名。"},"earliestStart":{"type":"string","pattern":"^(?:[01]\\d|2[0-3]):[0-5]\\d$","description":"今后挑时间时尽量不早于此时开始，具体本轮时间优先。"},"latestEnd":{"type":"string","pattern":"^(?:[01]\\d|2[0-3]):[0-5]\\d$","description":"今后挑时间时尽量不晚于此时结束，具体本轮时间优先。"}}}]}}}},
@@ -215,8 +220,8 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
       required: ["target"],
       properties: {
         target: eventTargetParameters(),
-        patch: { type: "object" },
-        adjustment: {type:"object",additionalProperties:false,required:["kind","minutes"],properties:{kind:{type:"string",enum:["shift","extend"]},minutes:{type:"integer",minimum:-1440,maximum:1440}}},
+        patch: UPDATE_PATCH,
+        adjustment: UPDATE_ADJUSTMENT,
       },
     },
   },
@@ -235,8 +240,8 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
             type: "object",
             required: ["target", "patch"],
             properties: {
-              target: eventTargetParameters(),
-              patch: { type: "object" },
+              target: eventTargetParameters(false),
+              patch: UPDATE_PATCH,
             },
           },
         },
@@ -509,6 +514,37 @@ preferredWindow:{anyOf:[{type:"string",enum:["morning","afternoon","evening"]},{
         responseMode:{type:"string",enum:["ask","hold","review"],description:"ask主动询问必要缺项；hold尊重用户稍后补充，不立即追问；review仅展示当前草案，均不授权创建。"},
         createDraft: clarifyDraftParameters(),
         resolution: {type:"object",additionalProperties:false,required:["kind","candidateRefs"],properties:{kind:{type:"string",enum:["target","time_adjustment"]},candidateRefs:{type:"array",minItems:1,maxItems:8,items:{type:"string"}},minutes:{type:"integer",minimum:1,maximum:1440},reason:{type:"string",enum:["multiple","name_mismatch"]}}},
+      },
+    },
+  },
+};
+
+// 微信处理跨轮回执恢复，早期独立入口仍保留其单轮可见参数。
+const combinedSchema = TOOL_SCHEMAS["calendar.update_and_create_events"];
+export const WECHAT_TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
+  ...TOOL_SCHEMAS,
+  "calendar.update_and_create_events": {
+    ...combinedSchema,
+    description: "先修改已有日程，再创建新安排。旧组合待续时只传 recoveryId，可加 target 消歧，不会重做已完成部分。",
+    parameters: {
+      ...combinedSchema.parameters,
+      additionalProperties: false,
+      required: [],
+      oneOf: [
+        { required: ["updates", "events"], not: { anyOf: [{ required: ["recoveryId"] }, { required: ["target"] }] } },
+        { required: ["recoveryId"], not: { anyOf: [{ required: ["updates"] }, { required: ["events"] }] } },
+      ],
+      properties: {
+        ...combinedSchema.parameters.properties,
+        updates: {
+          type: "array", minItems: 1, maxItems: 5,
+          items: {
+            type: "object", required: ["target"],
+            properties: { target: eventTargetParameters(), patch: UPDATE_PATCH, adjustment: UPDATE_ADJUSTMENT },
+          },
+        },
+        recoveryId: { type: "string", pattern: "^update-create:[a-f0-9-]{36}$" },
+        target: eventTargetParameters(),
       },
     },
   },

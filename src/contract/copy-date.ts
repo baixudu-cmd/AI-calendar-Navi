@@ -1,7 +1,7 @@
 // 按业务时区读取复制指令的单日，不接受混合日期或矛盾的星期。
 import { calendarDayInterval } from '../calendar/time-interval.js';
 
-export type CopyClock = { now: string; timezone?: string };
+export type CopyClock = { now?: string; timezone?: string };
 
 const days = ['monday','tuesday','wednesday','thursday','friday','saturday','sunday'];
 const months = ['january','february','march','april','may','june','july','august','september','october','november','december'];
@@ -23,7 +23,7 @@ export function copyDayOffset(date: string, delta = 0) {
 export function copyLocalClock({now, timezone}: CopyClock) {
     try {
         const parts = new Intl.DateTimeFormat('en-CA',{timeZone:timezone || 'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',
-            hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(new Date(now));
+            hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(new Date(now ?? ''));
         const field = (key: Intl.DateTimeFormatPartTypes) => parts.find(part=>part.type===key)?.value;
         return {date:`${field('year')}-${field('month')}-${field('day')}`,time:`${field('hour')}:${field('minute')}:${field('second')}`};
     } catch { return undefined; }

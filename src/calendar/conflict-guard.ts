@@ -1,5 +1,6 @@
 // 写入前核对完整时间区间：创建比较远端和同批事项，修改排除自身；查询失败时不写入。
 import { expandRecurringDraft } from "./recurrence-expansion.js";
+import { hasCompleteCalendarList } from "./read-completeness.js";
 import { CALENDAR_CAPABILITIES } from "../config/calendar-capabilities.js";
 import type { CalendarAdapter } from "./action-executor.js";
 import type { FeishuCalendarEvent } from "./feishu/types.js";
@@ -26,6 +27,7 @@ export async function detectCreateConflicts(action: CalendarAction, calendar: Ca
   const endDate = dateAt(Math.max(...proposed.map(item => item.interval.endMinute)) - 1 / 60_000);
   const listed = await calendar.listEvents(startDate === endDate ? { date: startDate } : { range: { startDate, endDate } });
   if (!listed.ok) return { ok: false, message: listed.message };
+  if (!hasCompleteCalendarList(listed)) return { ok: false, message: "这次没能读全日历，暂时无法确认有没有冲突。请稍后再试。" };
   const conflicts: PendingConflictItemState[] = [];
   for (const item of proposed) {
     for (const existing of listed.data) {

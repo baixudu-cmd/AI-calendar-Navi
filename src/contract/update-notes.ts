@@ -15,7 +15,7 @@ export function updatePatchNotes<T extends object>(value: { appendNotes?: unknow
     return { ...normalized, ...(typeof value.appendNotes === 'string' ? { appendNotes: value.appendNotes } : {}) };
 }
 // 只合并完整回读的备注；返回普通notes补丁，绝不向提供方透传appendNotes。
-export function resolveAppendedNotes<T extends { appendNotes?: string; notes?: string }>(patch: T, current: { notes?: unknown }) {
+export function resolveAppendedNotes<T extends { appendNotes?: string; notes?: string }>(patch: T, current: { notes?: unknown }): { ok: false; message: string } | { ok: true; patch: Omit<T, "appendNotes"> } {
     if (!validAppendNotesPatch(patch))
         return { ok: false, message: '追加备注需要明确文字，不能同时替换整段备注。' };
     if (current.notes !== undefined && typeof current.notes !== 'string')

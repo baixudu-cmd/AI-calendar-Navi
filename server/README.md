@@ -56,10 +56,10 @@ node next/deployment/owner-host.mjs --config "$NAVI_CONFIG" --host-config "$NAVI
 | 功能 | 入口 |
 | --- | --- |
 | 消息接收、会话和任务分发 | [channels](next/channels/)、[runtime](next/runtime/)、[core](next/core/) |
-| 模型选择、工具参数、日程操作、追问和记忆 | [agent](next/agent/)、[共用模块源码](../src/)、[其余业务模块](next/legacy/) |
+| 模型选择、工具参数、日程操作、追问和记忆 | [agent](next/agent/)、[共用模块源码](../src/) |
 | 账号绑定、日历设置、个人日历和复制 | [identity](next/identity/)、[portal](next/portal/)、[hosted-calendar](next/hosted-calendar/)、[sync](next/sync/) |
 | 飞书、CalDAV、微软日历和日历文件 | [connectors](next/connectors/)、[calendar-connectors](calendar-connectors/) |
 | 提醒、送达核对和运维 | [notifications](next/notifications/)、[delivery](next/delivery/)、[operations](next/operations/) |
 | 模型网关与授权、共享工作区 | [model-gateway.mjs](model-gateway.mjs)、[chatgpt](chatgpt/)、[workspace-v2](workspace-v2/) |
 
-`npm run build:runtime` 将 [共用模块源码](../src/) 编译到 `dist/runtime/`，再将 [清单](../scripts/navi-shared-modules.json) 中的模块放入 `next/legacy/`。同目录下的其他微信业务模块仍从仓库读取。更新共用模块后重新构建，再启动服务。
+`npm run build:runtime` 将 [共用模块源码](../src/) 编译到 `dist/runtime/`，再将 [清单](../scripts/navi-shared-modules.json) 中的模块放入 `next/legacy/`。这个目录只包含构建产物。更新共用模块后重新构建，再启动服务。

@@ -7,7 +7,12 @@ import { lock } from "proper-lockfile";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
 import { formatCalendarEventLine } from "../reply/event-format.js";
 import type { ProactiveDelivery } from "../live/proactive-delivery.js";
-import { normalizeRecurringSeries, upsertSeries, upsertInstanceReminder, materializeSeries, cancelSeriesAndJobs, type InstanceReminderSettings, type RecurringReminderSeries, type ReminderDocument } from "./recurring-series.js";
+import {
+  normalizeRecurringSeries, normalizeReminderSettings, upsertSeries, upsertInstanceReminder,
+  materializeSeries, cancelSeriesAndJobs, reminderMatchesEvent, reminderJobStartAt,
+  reminderStartAt, type InstanceReminderSettings, type RecurringReminderSeries,
+  type ReminderDocument,
+} from "./recurring-series.js";
 export type { RecurringReminderSeries } from "./recurring-series.js";
 
 export type WechatReminderJobStatus = "pending" | "sent" | "failed";
@@ -17,6 +22,7 @@ export type WechatReminderJob = {
   eventId: string;
   title: string;
   start: string;
+  timezone?: string;
   leadMinutes: number;
   leadSource?: "explicit" | "at_start";
   dueAt: string;
@@ -37,11 +43,20 @@ export type WechatReminderStore = {
   upsertRecurringInstanceReminder?(seriesId: string, instanceId: string, settings: InstanceReminderSettings): Promise<void>;
   materializeRecurringSeries?(now: string): Promise<void>;
   listRecurringSeries?(): Promise<RecurringReminderSeries[]>;
+  snapshot?():Promise<ReminderDocument>;
+  replaceEventReminders?(writes:EventReminderWrite[]):Promise<void>;
   list(): Promise<WechatReminderJob[]>;
   addMany(jobs: WechatReminderJob[]): Promise<void>;
   cancelForEvents(eventIds: string[]): Promise<void>;
   markSent(jobId: string): Promise<void>;
   markFailed(jobId: string, error: string, attemptedAt: string, deliveryUncertain?: boolean): Promise<void>;
+};
+
+export type EventReminderWrite = {
+  eventId:string;
+  settings:InstanceReminderSettings;
+  jobs:WechatReminderJob[];
+  seriesId?:string;
 };
 
 export type DispatchWechatRemindersInput = {
@@ -72,11 +87,13 @@ const LEGACY_DEFAULT_WECHAT_REMINDER_LEAD_MINUTES = [40];
 const dispatchQueues = new WeakMap<WechatReminderStore, Promise<void>>();
 
 // 内存和文件实现共用同一份jobs与模板合同，外部拿到的快照互不共享引用。
-export function createMemoryWechatReminderStore(initialJobs: WechatReminderJob[] = [], initialSeries: RecurringReminderSeries[] = []): WechatReminderStore {
-  let document: ReminderDocument = { jobs: sanitizeJobs(initialJobs), recurringSeries: normalizeRecurringSeries(initialSeries) };
+export function createMemoryWechatReminderStore(initialJobs:WechatReminderJob[] = [], initialSeries:RecurringReminderSeries[] = [], initialEventSettings?:unknown):WechatReminderStore {
+  let document = normalizeReminderDocument(initialJobs,initialSeries,initialEventSettings);
   return {
     async list() { return structuredClone(document.jobs); },
     async listRecurringSeries() { return structuredClone(document.recurringSeries); },
+    async snapshot() { return structuredClone(document); },
+    async replaceEventReminders(writes) { document = replaceEventReminders(document,writes); },
     async upsertRecurringSeries(series, now) { document = upsertSeries(document, series, now, buildWechatReminderJobs); },
     async upsertRecurringInstanceReminder(seriesId, instanceId, settings) { document = upsertInstanceReminder(document, seriesId, instanceId, settings); },
     async materializeRecurringSeries(now) { document = materializeSeries(document, now, buildWechatReminderJobs); },
@@ -87,12 +104,14 @@ export function createMemoryWechatReminderStore(initialJobs: WechatReminderJob[]
   };
 }
 
-// 所有文件读改写都在已有write锁内保存两个字段，旧jobs文件首次写入时补空模板数组。
+// 文件写锁同时保护任务、重复模板和单次提醒设置。
 export function createFileWechatReminderStore(filePath: string): WechatReminderStore {
   return {
     async withDispatchLock(run) { return withReminderFileLock(filePath, "dispatch", run); },
     async list() { return (await readReminderDocument(filePath)).jobs; },
     async listRecurringSeries() { return (await readReminderDocument(filePath)).recurringSeries; },
+    async snapshot() { return readReminderDocument(filePath); },
+    async replaceEventReminders(writes) { await mutateReminderDocument(filePath,document => replaceEventReminders(document,writes)); },
     async upsertRecurringSeries(series, now) { await mutateReminderDocument(filePath, document => upsertSeries(document, series, now, buildWechatReminderJobs)); },
     async upsertRecurringInstanceReminder(seriesId, instanceId, settings) { await mutateReminderDocument(filePath, document => upsertInstanceReminder(document, seriesId, instanceId, settings)); },
     async materializeRecurringSeries(now) { await mutateReminderDocument(filePath, document => materializeSeries(document, now, buildWechatReminderJobs)); },
@@ -103,10 +122,40 @@ export function createFileWechatReminderStore(filePath: string): WechatReminderS
   };
 }
 
+// 关闭设置也落盘，保留已发送和结果未知的任务以防重发。
+function replaceEventReminders(document:ReminderDocument,writes:EventReminderWrite[]):ReminderDocument {
+  if(new Set(writes.map(write => write.eventId)).size !== writes.length)
+    throw new Error("同一次提醒更新不能重复使用日程编号。");
+  let next = cancelSeriesAndJobs(document,writes.map(write => write.eventId));
+  const eventSettings = [...(next.eventSettings || [])];
+  const jobs:WechatReminderJob[] = [];
+  for(const {eventId,settings,jobs:replacement,seriesId} of writes){
+    if(seriesId) next = upsertInstanceReminder(next,seriesId,eventId,settings);
+    else eventSettings.push({eventId,...normalizeReminderSettings(settings)});
+    const recordedTimes = new Set(next.jobs.filter(job => reminderMatchesEvent(job,eventId)).map(job => job.dueAt));
+    jobs.push(...replacement.filter(job => !recordedTimes.has(job.dueAt)));
+  }
+  return {...next,jobs:mergeJobs(next.jobs,jobs),...(eventSettings.length && {eventSettings})};
+}
+
+// 兼容尚未记录单次设置的文件，遇到损坏字段停止写回。
+function normalizeReminderDocument(jobs:unknown[],series:unknown,input:unknown):ReminderDocument {
+  if(input !== undefined && !Array.isArray(input))throw new Error("单次提醒设置格式损坏，未更新队列。");
+  const seen = new Set<string>();
+  const eventSettings = input?.map((settings:unknown) => {
+    if(!isRecord(settings) || !isNonEmptyString(settings.eventId) || seen.has(settings.eventId))
+      throw new Error("单次提醒设置缺少有效的日程编号。");
+    seen.add(settings.eventId);
+    return {eventId:settings.eventId,...normalizeReminderSettings(settings)};
+  });
+  return {jobs:sanitizeJobs(jobs),recurringSeries:normalizeRecurringSeries(series),...(eventSettings?.length && {eventSettings})};
+}
+
 // 根据已创建的日程和提前量创建微信提醒任务。
-export function buildWechatReminderJobs(event: FeishuCalendarEvent, leadMinutes: number[], options: { leadSource?: "explicit" | "at_start" } = {}): WechatReminderJob[] {
+export function buildWechatReminderJobs(event:FeishuCalendarEvent, leadMinutes:number[], options:{leadSource?:"explicit"|"at_start";includeAtStart?:boolean;timezone?:string}={}):WechatReminderJob[] {
   const leads = options.leadSource === "at_start" ? [0] : normalizeLeadMinutes(leadMinutes);
-  const startAt = parseCalendarStart(event.start);
+  if(options.includeAtStart && !leads.includes(0)) leads.push(0);
+  const startAt = reminderStartAt(event.start,options.timezone);
   if (!Number.isFinite(startAt)) return [];
 
   return leads.map((lead) => ({
@@ -114,8 +163,9 @@ export function buildWechatReminderJobs(event: FeishuCalendarEvent, leadMinutes:
     eventId: event.id,
     title: event.title,
     start: event.start,
+    ...(options.timezone && {timezone:options.timezone}),
     leadMinutes: lead,
-    ...formatLeadSource(lead, options.leadSource),
+    ...formatLeadSource(lead,lead === 0 ? "at_start" : options.leadSource),
     dueAt: new Date(startAt - lead * 60_000).toISOString(),
     status: "pending",
   }));
@@ -208,14 +258,15 @@ export async function inspectWechatReminderStatus(input: { store: WechatReminder
 
 export function formatWechatReminderMessage(job: WechatReminderJob, now?: string): string {
   const eventLine = formatCalendarEventLine({ id: job.eventId, title: job.title, start: job.start }, 0).replace(/^0\. /, "");
-  const remainingMinutes = readRemainingMinutes(job.start, now);
+  const remainingMinutes = readRemainingMinutes(job,now);
   if (job.leadMinutes === 0 || remainingMinutes === 0) return `微信提醒｜到时间了\n${eventLine}`;
   return `微信提醒｜还有 ${remainingMinutes ?? job.leadMinutes} 分钟\n${eventLine}`;
 }
 
-function readRemainingMinutes(start: string, now: string | undefined): number | undefined {
+// 已登记的绝对时间能够区分小时相同但时区不同的任务。
+function readRemainingMinutes(job:WechatReminderJob,now:string|undefined):number|undefined {
   if (!now) return undefined;
-  const startAt = parseCalendarStart(start);
+  const startAt = reminderJobStartAt(job);
   const nowAt = Date.parse(now);
   if (!Number.isFinite(startAt) || !Number.isFinite(nowAt)) return undefined;
   return Math.max(0, Math.ceil((startAt - nowAt) / 60_000));
@@ -226,7 +277,7 @@ async function readReminderDocument(filePath: string): Promise<ReminderDocument>
   try {
     const parsed: unknown = JSON.parse(await readFile(filePath, "utf8"));
     if (!isRecord(parsed) || !Array.isArray(parsed.jobs)) throw new Error("提醒队列文件结构损坏，未更新记录。");
-    return { jobs: sanitizeJobs(parsed.jobs), recurringSeries: normalizeRecurringSeries(parsed.recurringSeries) };
+    return normalizeReminderDocument(parsed.jobs,parsed.recurringSeries,parsed.eventSettings);
   } catch (error) {
     const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
     if (code === "ENOENT") return { jobs: [], recurringSeries: [] };
@@ -326,6 +377,7 @@ function normalizeJob(value: unknown): WechatReminderJob | null {
     eventId: value.eventId,
     title: value.title,
     start: value.start,
+    ...(isNonEmptyString(value.timezone) && {timezone:value.timezone}),
     leadMinutes,
     ...(value.leadSource === "explicit" || value.leadSource === "at_start" ? { leadSource: value.leadSource as "explicit" | "at_start" } : {}),
     dueAt: migratedDefault?.dueAt ?? value.dueAt,
@@ -344,7 +396,7 @@ function migrateLegacyDefaultLead(value: Record<string, unknown>): { jobId: stri
   if (value.leadSource === "explicit" || value.leadSource === "at_start") return null;
   if (!LEGACY_DEFAULT_WECHAT_REMINDER_LEAD_MINUTES.includes(Number(value.leadMinutes))) return null;
   const leadMinutes = DEFAULT_WECHAT_REMINDER_LEAD_MINUTES[0];
-  const startAt = parseCalendarStart(String(value.start));
+  const startAt = reminderStartAt(String(value.start));
   if (!Number.isFinite(startAt)) return null;
   return {
     jobId: `wechat-reminder:${value.eventId}:${value.start}:${leadMinutes}`,
@@ -392,13 +444,6 @@ function markJobFailed(job: WechatReminderJob, error: string, attemptedAt: strin
     lastAttemptAt: attemptedAt,
     ...(deliveryUncertain === true ? { deliveryUncertain: true } : {}),
   };
-}
-
-function parseCalendarStart(startText: string | undefined): number {
-  const match = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?$/.exec(startText || "");
-  if (!match) return Number.POSITIVE_INFINITY;
-  const [, year, month, day, hour, minute, second = "00"] = match;
-  return Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${second}+08:00`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -15,6 +15,7 @@ import type { WechatReminderStore } from "../wechat-reminder/index.js";
 
 export type CalendarAgentRequest = {
   text: string;
+  presentation?: "wechat" | "standalone";
   confirmedMemoryStore?:import("../confirmed-memory/index.js").ConfirmedMemoryStore;
   businessVocabularySource?:import("../secretary-memory/business-vocabulary.js").BusinessVocabularySource;
   secretaryProfileSource?:SecretaryProfileSource;

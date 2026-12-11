@@ -34,7 +34,7 @@ flowchart TD
 
 The self-hosted WeChat service lives under [server/](server/README.md). The signed channel hands messages to a per-account queue. The calendar service persists the conversation, checks the selected action against the calendar, and records the result before replying. The standalone application has its own entry point.
 
-`npm run build:runtime` compiles `src/` into `dist/runtime/`. It supplies the modules listed in [the shared module manifest](scripts/navi-shared-modules.json) to the server directory. Other server modules still live in `server/next/legacy/`. The server loads both sets of modules from the same directory. Build before restarting the service or include the assembled directory in the server package.
+`npm run build:runtime` compiles `src/` into `dist/runtime/`. It installs the modules listed in [the shared module manifest](scripts/navi-shared-modules.json) in `server/next/legacy/`. This directory is generated entirely from `src/` and the WeChat clock policy in `config/`. WeChat and the standalone client share source and retain channel-specific presentation and time defaults. Build before restarting the service or include the assembled directory in the server package.
 
 ## Main Modules
 

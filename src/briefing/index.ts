@@ -10,11 +10,14 @@ import { buildStatusOverview } from "../status-overview/index.js";
 import { briefingItemStateFromCalendarEvent } from "../state/calendar-event.js";
 import type { ShortTermState, ShortTermStateStore } from "../state/index.js";
 import { advanceWatchlistPullback } from "../watchlist-pullback/index.js";
+import type { ReplyPresentation } from "../dialogue/reply-types.js";
 
 export type ExecuteDailyBriefingInput = {
   briefingType: "morning" | "evening";
   date?: string;
   today: string;
+  now?: string;
+  presentation?: ReplyPresentation;
   state: ShortTermStateStore;
   calendar: CalendarAdapter;
   seedStore?: SeedLiteStore;
@@ -39,7 +42,7 @@ export async function executeDailyBriefing(input: ExecuteDailyBriefingInput): Pr
   }));
 
   const title = `${input.briefingType === "morning" ? "早报" : "晚报"}｜${formatCalendarDateLabel(targetDate)}`;
-  const watchlistSection = formatWatchlistSection(input.state.snapshot(), seedItems, input.today);
+  const watchlistSection = formatWatchlistSection(input.state.snapshot(), seedItems, input);
   if (listResult.data.length === 0 && !watchlistSection) {
     return { ok: true, reply: `${title}\n这一天没有日程。` };
   }
@@ -50,10 +53,12 @@ export async function executeDailyBriefing(input: ExecuteDailyBriefingInput): Pr
   return { ok: true, reply: [title, calendarSection, watchlistSection].filter(Boolean).join("\n") };
 }
 
-function formatWatchlistSection(state: ShortTermState, seedItems: Awaited<ReturnType<SeedLiteStore["list"]>>, today: string): string {
-  const overview = buildStatusOverview({ state: { ...state, ...buildSeedLiteStatePatch(seedItems) }, seedItems, today });
+// 微信版直接显示总览，独立命令保留原早晚报分区标题。
+function formatWatchlistSection(state: ShortTermState, seedItems: Awaited<ReturnType<SeedLiteStore["list"]>>, input: ExecuteDailyBriefingInput): string {
+  const { today, now, presentation } = input;
+  const overview = buildStatusOverview({ state: { ...state, ...buildSeedLiteStatePatch(seedItems) }, seedItems, today, now, presentation });
   if (overview === "现在我这里没有挂起的待处理事项。") return "";
-  return ["待处理工作台：", overview].join("\n");
+  return presentation === 'wechat' ? overview : ["待处理工作台：", overview].join("\n");
 }
 
 // 把日报第 N 条修改解析成真实事件修改。

@@ -264,7 +264,7 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       if (!Number.isSafeInteger(budget.maxReads) || budget.maxReads < 0 || budget.maxReads > 32) throw Error('本轮读取预算无效');
       const controller = AbortSignal.timeout(limits.timeoutMs || 120000), turnSignal = signal ? AbortSignal.any([signal, controller]) : controller;
       const maxCalls = limits.maxModelCalls || 6;
-      const original = modules.prompt.buildModelDecisionMessages(request), context = JSON.parse(original[1].content);
+      const original = modules.prompt.buildModelDecisionMessages(request, 'wechat'), context = JSON.parse(original[1].content);
       // 完整恢复意图留在服务器；模型使用下方剩余摘要，避免重复注入原文和已完成步骤。
       if (context.state?.turn_receipts) context.state.turn_receipts = context.state.turn_receipts.map(({updateAndCreateRecovery, ...receipt}) => receipt);
       if(focus.mode!=='all')context.focusPolicy={mode:focus.mode,instruction:focusInstructions(focus)};

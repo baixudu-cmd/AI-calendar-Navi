@@ -24,6 +24,9 @@ export type ScheduleProposalFlowResult = {
   actionType: string;
 };
 
+import { hasCompleteCalendarList } from '../calendar/read-completeness.js';
+import { localPlanningTime } from './range-planning.js';
+import { canAcceptScheduleChoice, canCancelScheduleChoice, resolveScheduleOption, supportsScheduleTimeChange } from './schedule-choice.js';
 export async function executeScheduleProposal(input: {
   action: Extract<CalendarAction, { type: "propose_schedule" }>;
   calendar: CalendarAdapter;
@@ -34,6 +37,7 @@ export async function executeScheduleProposal(input: {
   defaultStartTime?: string;
   now?: string;
   timezone?: string;
+  presentation?: "wechat" | "standalone";
 }): Promise<ScheduleProposalFlowResult> {
   const pendingSchedule = input.state.snapshot().pending_schedule;
   const fallbackItems = input.fallbackItems || [];
@@ -59,9 +63,12 @@ export async function executeScheduleProposal(input: {
   const constraints=scheduleConstraintDate(rawItems,{date:userControlledDate,preferredWindow:input.action.preferredWindow,preferredStartTime:input.action.preferredStartTime,defaultDate:input.defaultDate});
   if(!constraints.ok)return preview();
   const {date}=constraints,items=rawItems.map(item=>({...item,date,}));
+    const current = input.presentation === "wechat" ? localPlanningTime(input.now, input.timezone) : undefined;
+    if (current && date < current.date)
+        return unavailable("这天已经过去了，你想改到哪天？");
   if(pendingSchedule&&shouldReuseStablePendingSchedule(input.action,explicitItems.items)){
     const checked=filterConstrainedOptions(pendingSchedule,items,constraints.window);
-    if(checked.options.length){
+        if (checked.options.length && (!current || checked.options.every(option => option.items.every(item => !slotElapsed(item, current))))) {
       for(const option of checked.options)for(const [index,item]of option.items.entries())item.reasonCodes=items[index].reasonCodes;
       input.state.update({pending_schedule:checked});
       return {ok:true,reply:proposalReply(checked),actionType:'propose_schedule'};
@@ -69,8 +76,9 @@ export async function executeScheduleProposal(input: {
   }
   let readSucceeded=false;
   const proposal = await proposeSchedule({
-    calendar: {...input.calendar,listEvents:async query=>{const result=await input.calendar.listEvents(query);readSucceeded=result.ok;return result;}},
+        calendar: { ...input.calendar, listEvents: async (query) => { const result = await input.calendar.listEvents(query); readSucceeded = hasCompleteCalendarList(result); return result; } },
     date,
+        notBefore: date === current?.date ? current.startTime : undefined,
     items,
     optionCount: input.action.optionCount,
     preferences: mergeSchedulePreferences({
@@ -127,7 +135,7 @@ function normalizeExecutableScheduleItems(items: ScheduleItemDraft[]): { ok: tru
   const executableItems: ScheduleProposalItemInput[] = [];
   for (const item of items) {
     if (!item.title?.trim()) {
-      return { ok: false, message: "排程事项需要先解析成明确标题。" };
+      return { ok: false as const, message: "排程事项需要先解析成明确标题。" };
     }
     const excluded=normalizeExcludedWindowFields(item);if(!excluded)return {ok:false,message:"排程禁排时段或暂拟标记无效。"};
     executableItems.push({
@@ -149,19 +157,63 @@ function normalizeExecutableScheduleItems(items: ScheduleItemDraft[]): { ok: tru
 
 export function resolveScheduleConfirmation(input: {
   action: Extract<CalendarAction, { type: "confirm_schedule" }>;
+  sourceText?: string;
+  now?: string;
+  timezone?: string;
+  presentation?: "wechat" | "standalone";
   state: ShortTermStateStore;
 }) {
+    const pendingSchedule = input.state.snapshot().pending_schedule;
+    let optionNumber = input.action.optionNumber;
+    if (input.presentation === "wechat" && input.sourceText !== undefined && !input.action.confirmed && pendingSchedule && !canCancelScheduleChoice(input.sourceText || '')) {
+        return { ok: false as const, message: "选项我先留着，你选好再告诉我。" };
+    }
+    if (input.presentation === "wechat" && input.sourceText !== undefined && input.action.confirmed && pendingSchedule) {
+        if (!canAcceptScheduleChoice(input.sourceText || ''))
+            return { ok: false as const, message: "你确定要按这份方案安排吗？" };
+        if (pendingSchedule.options.length > 1) {
+            optionNumber = resolveScheduleOption((input.sourceText || ''), pendingSchedule);
+            if (optionNumber === undefined)
+                return { ok: false as const, message: "你想选哪个？告诉我编号或开始时间就行。" };
+            if (input.action.optionNumber !== optionNumber && input.action.itemChanges?.length) {
+                return { ok: false as const, message: "我没核对清楚你要改的是哪个方案，先告诉我选第几个吧。" };
+            }
+        }
+        const changes = input.action.itemChanges || [];
+        if (changes.length && !/改|调|换|挪|移|备注|地点|提醒|加上|改成/.test(input.sourceText || '')) {
+            return { ok: false as const, message: "我还没核对清楚方案要改哪里，先保留原来的选项。" };
+        }
+        const option = pendingSchedule.options.find(candidate => candidate.optionNumber === (optionNumber ?? pendingSchedule.options[0]?.optionNumber));
+        for (const change of changes) {
+            const item = option?.items.find(candidate => candidate.itemNumber === (change.itemNumber ?? 1));
+            if (change.date && item && change.date !== item.date)
+                return { ok: false as const, message: "你要换到哪天？我可以先重新查空档。" };
+            if (change.startTime && item && change.startTime !== item.startTime && !supportsScheduleTimeChange(change.startTime, input.sourceText || '')) {
+                return { ok: false as const, message: "你想把它改到几点？我先保留原方案。" };
+            }
+        }
+    }
   const confirmation = confirmSchedule({
-    pendingSchedule: input.state.snapshot().pending_schedule,
+        pendingSchedule,
     confirmed: input.action.confirmed,
-    optionNumber: input.action.optionNumber,
+        optionNumber,
     itemChanges: input.action.itemChanges,
   });
+    if (input.presentation === "wechat" && input.now && confirmation.ok && "action" in confirmation) {
+        const current = localPlanningTime(input.now, input.timezone);
+        const drafts = confirmation.action.type === "create_event" ? [confirmation.action.event] : confirmation.action.events;
+        if (drafts.some(draft => slotElapsed(draft, current)))
+            return { ok: false as const, message: "这个时段已经过去了。你可以选其他时段，或者我再找找空档。" };
+    }
   // 选错编号或日历尚未写入时保留候选；成功消费由执行入口处理。
   if (confirmation.ok && "canceled" in confirmation) input.state.clearPendingSchedule();
   return confirmation;
 }
 
+// 推荐与确认使用同一个业务时区，已经过去的时段不能再自动排入日历。
+function slotElapsed(slot: {date: string;startTime: string}, current: {date: string;startTime: string}) {
+    return slot.date < current.date || slot.date === current.date && slot.startTime < current.startTime;
+}
 function mergeSchedulePreferences(input: {
   preferences: SchedulePreferences | undefined;
   preferredStartTime: string | undefined;

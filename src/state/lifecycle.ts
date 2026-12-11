@@ -2,6 +2,7 @@
 
 import type { CalendarAction } from "../contract/index.js";
 import type { ShortTermStateStore } from "./index.js";
+import { isScheduleChoiceQuestion } from "./choice-clarification.js";
 
 export type PendingLifecycleActionType = CalendarAction["type"] | "media_request";
 export type PendingLifecycleNextAction = CalendarAction | PendingLifecycleActionType;
@@ -16,10 +17,16 @@ export function expirePendingInteractionState(state: ShortTermStateStore, nextAc
   if (isReadOnly) return;
   const hasMixedConflictAndSchedule = Boolean(snapshot.pending_conflict && snapshot.pending_schedule);
   const isScheduleContinuation = isScheduleContinuationAction(nextAction);
+  // 仍在询问确认对象或编号时，保留原来的保存动作。
+  const control = typeof nextAction !== "string" && nextAction.type === "clarify" &&
+    (!nextAction.createDraft || !Object.keys(nextAction.createDraft).length) && !nextAction.resolution
+    ? nextAction.missing : [];
+  const deleteQuestion = control.length > 0 && control.every(field => ["target", "itemNumber", "confirmed"].includes(field));
+  const conflictQuestion = control.length > 0 && control.every(field => field === "confirmed");
 
   if (snapshot.pending_image_draft) state.clearPendingImageDraft();
-  if (snapshot.pending_delete && nextActionType !== "confirm_delete") state.clearPendingDelete();
-  if (snapshot.pending_conflict && nextActionType !== "confirm_create" && !(hasMixedConflictAndSchedule && isScheduleContinuation)) {
+  if (snapshot.pending_delete && nextActionType !== "confirm_delete" && !deleteQuestion) state.clearPendingDelete();
+  if (snapshot.pending_conflict && nextActionType !== "confirm_create" && !conflictQuestion && !(hasMixedConflictAndSchedule && isScheduleContinuation)) {
     state.clearPendingConflict();
   }
   if (snapshot.pending_schedule && !isReadOnly && !isScheduleContinuation && !(hasMixedConflictAndSchedule && nextActionType === "confirm_create")) {
@@ -27,7 +34,10 @@ export function expirePendingInteractionState(state: ShortTermStateStore, nextAc
   }
 }
 
+// 仅允许继续现有推荐操作或追问选择哪项推荐。
 function isScheduleContinuationAction(nextAction: PendingLifecycleNextAction): boolean {
   if (typeof nextAction === "string") return nextAction === "confirm_schedule" || nextAction === "propose_schedule";
-  return nextAction.type === "confirm_schedule" || (nextAction.type === "propose_schedule" && nextAction.contextRef === "pending_schedule");
+  return nextAction.type === "confirm_schedule" ||
+    (nextAction.type === "propose_schedule" && nextAction.contextRef === "pending_schedule") ||
+    (nextAction.type === "clarify" && !nextAction.resolution && isScheduleChoiceQuestion(nextAction));
 }

@@ -10,7 +10,7 @@ const runtime = path.join(root, 'dist', 'runtime');
 const wechatRuntime = path.join(root, 'server', 'next', 'legacy');
 const require = createRequire(import.meta.url);
 
-// 清单只列出已共用的业务模块，其余服务端代码继续按原路径运行。
+// 清单列出微信服务加载的业务模块，源文件统一放在 src/。
 function sharedModules() {
   const filename = new URL('navi-shared-modules.json', import.meta.url);
   const entries = JSON.parse(readFileSync(filename, 'utf8'));
@@ -56,6 +56,8 @@ function buildRuntime() {
     mkdirSync(path.dirname(destination), { recursive: true });
     copyFileSync(source, destination);
   }
+  copyFileSync(new URL('../config/wechat-clock-policy.json', import.meta.url),
+    path.join(wechatRuntime, 'config', 'clock-policy-default.json'));
   console.log('Navi 构建完成，独立应用和微信服务共享 ' + shared.length + ' 个模块。');
 }
 

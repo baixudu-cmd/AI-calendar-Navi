@@ -3,6 +3,7 @@
 export {
   TOOL_NAMES,
   TOOL_SCHEMAS,
+  WECHAT_TOOL_SCHEMAS,
   type CalendarToolName,
   type ToolParameterSchema,
   type ToolSchema,
@@ -18,3 +19,5 @@ export {
   type ToolValidationResult,
 } from "./validator.js";
 export { toolCallToCalendarAction, type AdaptableCalendarToolCall } from "./adapter.js";
+
+export { clockWindowOnly, hasStartTimeEvidence } from "./time-evidence.js";

@@ -13,6 +13,7 @@ export type ProactiveDeliveryInput = {
   key: string;
   message: string;
   mode: string;
+  clientId?: string;
 };
 
 export type ProactiveDeliveryResult =
@@ -100,6 +101,7 @@ export function createOpenClawWeixinProactiveDelivery(input: OpenClawWeixinDeliv
       accountId: input.accountId,
       target: input.target,
       message: message.message,
+      clientId: message.clientId,
       directFetch: input.directFetch,
       directTimeoutMs: input.directTimeoutMs,
       pluginVersion: input.pluginVersion,
@@ -164,6 +166,7 @@ type DirectWeixinInput = {
   accountId: string;
   target: string;
   message: string;
+  clientId?: string;
   directFetch?: OpenClawWeixinDirectFetch;
   directTimeoutMs?: number;
   pluginVersion?: string;
@@ -196,7 +199,7 @@ async function sendDirectWeixinMessage(input: DirectWeixinInput): Promise<Direct
       msg: {
         from_user_id: "",
         to_user_id: input.target,
-        client_id: buildClientId(),
+        client_id: input.clientId || buildClientId(),
         message_type: 2,
         message_state: 2,
         item_list: input.message ? [{ type: 1, text_item: { text: input.message } }] : undefined,

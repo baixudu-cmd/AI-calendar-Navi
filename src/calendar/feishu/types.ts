@@ -1,5 +1,6 @@
 // 飞书日历 adapter 的类型定义。Phase 3 只支持注入式 transport，不直接写真实飞书。
 
+import type { ParticipantFacts } from "../participant-facts.js";
 import type { EventDraft } from "../../contract/index.js";
 
 export type FeishuCalendarConfig = {
@@ -35,13 +36,23 @@ export type FeishuCalendarEvent = {
   location?: string;
   notes?: string;
   recurrence?: string;
+  recurrenceId?: string;
   busy?: boolean;
+  readonly?: boolean;
+  readOnly?: boolean;
+  writable?: boolean;
+  allDay?: boolean;
+  eventKind?: "meeting" | "appointment" | "personal";
+  status?: string;
+  participantFacts?: ParticipantFacts;
+  reminderMinutes?: number | number[];
+  reminderAtStart?: boolean;
 };
 
 export type FeishuCalendarErrorCode = "missing_config" | "api_error" | "network_error" | "not_found" | "invalid_response";
 
 export type FeishuResult<T> =
-  | { ok: true; data: T; postWriteWarning?: string }
+  | { ok: true; data: T; postWriteWarning?: string; complete?: boolean; partial?: boolean }
   | { ok: false; code: FeishuCalendarErrorCode; message: string };
 
 export type FeishuTime = {

@@ -109,7 +109,7 @@ npm test
 npm run typecheck
 ```
 
-在项目根目录运行 `npm ci` 安装编译依赖，再运行 `npm --prefix server ci` 和 `npm --prefix server test`。微信服务的测试会先从 `src/` 生成共用模块。
+在项目根目录运行 `npm ci` 安装编译依赖，再运行 `npm --prefix server ci` 和 `npm --prefix server test`。微信服务的测试会先从 `src/` 构建业务模块。源码部署需要运行 `npm run build:runtime`，见[微信服务说明](server/README.md)。
 
 ## 发布到 GitHub
 

@@ -4,7 +4,14 @@ import {preparePeriodContext} from './period-context.js';
 import {resolveContextEvent} from "./business-resolution.js";
 import {resolveClarifyDraft,creationFields,validClarifyDuration,validUnqualifiedStartTime,validClarifyWindow,draftPeriodEvidence,type ClarifyEventDraft} from '../contract/clarify-draft.js';
 import {bindConfirmationCall} from './confirmation-context.js';
-import {getPreparedToolMetadata,setPreparedToolMetadata} from './prepared-tool.js';
+import {getPreparedToolMetadata,setPreparedToolMetadata,issueBareClockEvidence,type BareClockEvidence} from './prepared-tool.js';
+import {filterWatchlistGroup,WATCHLIST_GROUPS} from '../watchlist-pullback/groups.js';
+import {CLOCK_INTERPRETATION_POLICY} from '../config/clock-policy.js';
+import {reconcilePendingContext} from './pending-context.js';
+import {continuationPendingAfterOutcome} from './continuation-outcome.js';
+import {isScheduleChoiceQuestion} from './choice-clarification.js';
+export {reconcilePendingContext,retainUncertainContext} from './pending-context.js';
+export {reconcileChoiceQuestions} from './choice-clarification.js';
 import {BUSINESS_MISSING_FIELDS} from '../business-scope/index.js';
 import type {ScheduleAnalysis} from "../decision/model/schedule-analysis.js";
 import type {CalendarAction, EventDraft} from '../contract/index.js';
@@ -19,7 +26,7 @@ export type {ConversationQueryRecord,ConversationOperationRecord} from './conver
 export type ConversationFact={id:string;title:string;start:string;end?:string;location?:string;notes?:string;busy?:boolean;durationMinutes?:number};
 export type ConversationChange={kind:'create'|'update'|'delete';before?:ConversationFact;after?:ConversationFact};
 export type ConversationPending={status?:'uncertain';confirmationExpired?:boolean;id:string;question:string;responseMode?:import('../contract/clarification-mode.js').ClarificationMode;missing:string[];draft:ClarifyEventDraft;sourceText:string;timeEvidence?:string};
-export type ConversationTurn={id:string;text:string;actionType:string;status:'complete'|'failed'|'changed';time?:string;assistantText?:string;queries?:ConversationQueryRecord[];operations?:ConversationOperationRecord[];activeEventIds?:string[];analysis?:ScheduleAnalysis;changes?:ConversationChange[];facts:ConversationFact[]};
+export type ConversationTurn={id:string;text:string;actionType:string;status:'complete'|'failed'|'changed';time?:string;assistantText?:string;queries?:ConversationQueryRecord[];operations?:ConversationOperationRecord[];activeEventIds?:string[];resolvedCleanupSource?:string;analysis?:ScheduleAnalysis;changes?:ConversationChange[];facts:ConversationFact[]};
 export type ConversationState={version:1;turns:ConversationTurn[];pending:ConversationPending[];partial:boolean;discussion?:ConversationDiscussion;confirmationExpiredAt?:string;expiredConfirmations?:ExpiredConfirmation[]};
 const {turns:MAX_TURNS,pending:MAX_PENDING,contextBytes:MAX_CONTEXT_BYTES,storageBytes:MAX_STORAGE_BYTES}=CONVERSATION_LIMITS;
 const draftKeys=['title','date','startTime','endTime','endDate','location','notes','reminderMinutes','reminderAtStart'] as const;
@@ -83,7 +90,7 @@ export function normalizeConversation(value:unknown):ConversationState|undefined
 }
 // 提供完整对象并控制模型预算；未解决事项优先，无法容纳时明确说明缺失。
 export function buildConversationContext(state:ShortTermState):ConversationState{
-  const source=normalizeConversation(state.conversation_context)||{version:1 as const,turns:[],pending:[],partial:false};
+  const source=normalizeConversation(reconcilePendingContext(state).conversation_context)||{version:1 as const,turns:[],pending:[],partial:false};
   const result:ConversationState={version:1,turns:[],pending:[],partial:source.partial};
   if(source.confirmationExpiredAt)result.confirmationExpiredAt=source.confirmationExpiredAt;
   const discussion=source.discussion;
@@ -94,18 +101,18 @@ export function buildConversationContext(state:ShortTermState):ConversationState
   return result;
 }
 // 工具执行完成后记录结果；范围拒绝不读写业务历史，未知写入不能关闭待补事项。
-export function recordConversationTurn(input:{state:ShortTermStateStore;id:string;text:string;now?:string;action?:CalendarAction;result:CalendarAgentResponse;facts?:FeishuCalendarEvent[];changes?:ConversationChange[];factsPartial?:boolean;continuationId?:string;timeEvidence?:string;evidenceSourceText?:string;queries?:ConversationQueryRecord[];operations?:(ConversationOperationRecord & {clarification?:PendingClarificationState})[]}):void{
+export function recordConversationTurn(input:{state:ShortTermStateStore;id:string;text:string;now?:string;action?:CalendarAction;result:CalendarAgentResponse;facts?:FeishuCalendarEvent[];changes?:ConversationChange[];factsPartial?:boolean;continuationId?:string;timeEvidence?:string;evidenceSourceText?:string;queries?:ConversationQueryRecord[];operations?:(ConversationOperationRecord & {clarification?:PendingClarificationState})[];rankedIds?:string[];resolvedCleanupSource?:string}):void{
   if(!input.action||input.action.type==='scope_decline'||['rejected','scope_decline'].includes(input.result.actionType))return;
   const current=normalizeConversation(input.state.snapshot().conversation_context)||{version:1 as const,turns:[],pending:[],partial:false};
   if(current.turns.some(t=>t.id===input.id))return;
   const changed=input.result.calendarChanged===true;
   const operations=input.operations??[{id:input.id,type:input.result.actionType,ok:input.result.ok,calendarChanged:changed}];
-  const turn:ConversationTurn={id:input.id,text:input.text.slice(0,2000),actionType:input.result.actionType,status:input.result.ok?'complete':changed?'changed':'failed',...(input.now?{time:input.now}:{}),...turnDetails({assistantText:input.result.reply,queries:input.queries,operations,changes:input.changes,activeEventIds:activeIds(input)}),...(analysisOf(input.result.analysis)?{analysis:analysisOf(input.result.analysis)}:{}),facts:(input.facts||[]).map(factOf).filter((f):f is ConversationFact=>!!f).slice(-50)};
+  const turn:ConversationTurn={id:input.id,text:input.text.slice(0,2000),actionType:input.result.actionType,status:input.result.ok?'complete':changed?'changed':'failed',...(input.now?{time:input.now}:{}),...turnDetails({assistantText:input.result.reply,queries:input.queries,operations,changes:input.changes,activeEventIds:activeIds(input),resolvedCleanupSource:input.resolvedCleanupSource}),...(analysisOf(input.result.analysis)?{analysis:analysisOf(input.result.analysis)}:{}),facts:(input.facts||[]).map(factOf).filter((f):f is ConversationFact=>!!f).slice(-50)};
   let pending=current.pending;
   const clarification=input.state.snapshot().pending_clarification;
-  if(input.result.ok&&input.action.type==='dismiss_context')pending=[];
-  else if(input.result.ok&&input.result.calendarChanged&&input.continuationId)pending=pending.filter(p=>p.id!==input.continuationId);
-  else if(!input.result.ok&&input.result.calendarChanged&&input.continuationId)pending=pending.map(p=>p.id===input.continuationId?{...p,status:'uncertain' as const}:p);
+  if(input.result.ok && input.action.type === 'dismiss_context' && !input.continuationId)
+    pending = pending.filter(item => item.status === 'uncertain');
+  else pending = continuationPendingAfterOutcome(pending,input.continuationId,input.result);
   if(input.result.actionType==='create_conflict'&&input.continuationId){const conflict=input.state.snapshot().pending_conflict;if(conflict)input.state.update({pending_conflict:{...conflict,continuationId:input.continuationId}});}
   if(input.action.type==='compose_turn') {
     for(const [index,step] of input.action.actions.entries()) {
@@ -142,18 +149,46 @@ function registerPending(pending:ConversationPending[],clarification:PendingClar
   return [...pending.filter(previous=>previous.id!==id),item];
 }
 // 续接只允许引用当前未解决编号；继承旧字段时不会借用其他事项的原文。
-export function prepareConversationToolCall(value:unknown,request:{text:string;state:ShortTermState;now?:string}):{value:any;sourceText:string;continuationId?:string;timeEvidence?:string}{
+export function prepareConversationToolCall(value:unknown,request:{text:string;state:ShortTermState;now?:string}):{value:any;sourceText:string;continuationId?:string;timeEvidence?:string;bareClockEvidence?:BareClockEvidence}{
   if(!record(value)||!record(value.arguments))return {value,sourceText:request.text};
-  value=bindConfirmationCall(value,request.state);
+  if(typeof value.toolName === 'string')
+    value=bindConfirmationCall({...value,toolName:value.toolName,arguments:value.arguments},request.state,request.now);
   if(record(value)&&value.toolName==='calendar.update_event'&&value.arguments?.target?.kind==='context_event'&&!resolveContextEvent(request.state,value.arguments.target.ref,request.now))throw Error('日程选择已失效，请重新核对。');
   if(!record(value)||!record(value.arguments))throw Error("对话工具参数无效");
   if(value.toolName==='calendar.plan_range'&&value.arguments.contextRef==='pending_plan'){const plan=request.state.pending_plan;if(!plan||plan.status!=='draft')throw Error('没有可继续修改的待确认方案。');return {value:{...value,arguments:{...value.arguments,startDate:value.arguments.startDate??plan.startDate,endDate:value.arguments.endDate??plan.endDate}},sourceText:request.text};}
   if(value.toolName==='assistant.compose_turn'){
     if(!Array.isArray(value.arguments.steps)||value.arguments.steps.length>4)throw Error('组合要求超过范围');
-    const steps=value.arguments.steps.map((step:any)=>{if(step?.toolName==='assistant.compose_turn')throw Error('不能嵌套组合要求');const prepared=prepareConversationToolCall(step,request);if(record(prepared.value))setPreparedToolMetadata(prepared.value,prepared);return prepared.value;});
+    const continuations = new Set<string>();
+    const steps = value.arguments.steps.map((step:unknown) => {
+      if(record(step)){
+        const id = record(step.arguments) ? step.arguments.continuationId : undefined;
+        if(typeof id === 'string'){
+          if(continuations.has(id)) throw Error('同一待补事项在本轮只能处理一次，请合并补充或修改。');
+          continuations.add(id);
+        }
+        if(step.toolName === 'assistant.compose_turn') throw Error('不能嵌套组合要求');
+      }
+      const prepared = prepareConversationToolCall(step,request);
+      if(record(prepared.value))setPreparedToolMetadata(prepared.value,prepared);
+      return prepared.value;
+    });
     return {value:{...value,arguments:{...value.arguments,steps}},sourceText:request.text};
   }
   const args={...value.arguments},id=args.continuationId;
+  // 编号和分组必须指向同一真实事项，参数矛盾交回模型循环更正。
+  if(['assistant.manage_todos','calendar.propose_schedule'].includes(String(value.toolName)) && record(args.target)){
+    const {seedId,group:groupId} = args.target;
+    const group = WATCHLIST_GROUPS.find(entry => entry.id === groupId);
+    if(typeof seedId === 'string' && group){
+      const item = [...(request.state.seed_items || []), ...(request.state.shelved_seed_items || [])].find(entry => entry.seedId === seedId);
+      if(item && !filterWatchlistGroup([item],group.id).length){
+        const actual = WATCHLIST_GROUPS.find(entry => filterWatchlistGroup([item],entry.id).length);
+        if(actual)throw Error('指定事项当前属于“' + actual.label + '”（' + actual.id + '），请保留原来源编号并核对分组，不要换成其他事项。');
+      }
+    }
+  }
+  if(value.toolName === 'assistant.clarify' && isScheduleChoiceQuestion(args) && !request.state.pending_schedule?.options.length)
+    throw Error('当前没有可选择的排程方案，请核对原事项或重新推荐时间。');
   if(args.periodContextId!==undefined){
    if(id!==undefined||!["calendar.create_event","calendar.create_reminder"].includes(String(value.toolName)))throw Error("时段引用只能用于独立创建，不能与同事项续接混用。");
    const prepared=preparePeriodContext(args,request);return {value:{...value,arguments:prepared.arguments},sourceText:prepared.sourceText,timeEvidence:prepared.timeEvidence};
@@ -169,16 +204,35 @@ export function prepareConversationToolCall(value:unknown,request:{text:string;s
     }
     return {value:preparedValue,sourceText:request.text,timeEvidence:readEvidence(preparedValue,request.text)};
   }
-  if(typeof id!=='string'||!['calendar.create_event','calendar.create_reminder','assistant.clarify'].includes(String(value.toolName)))throw Error('续接编号只能用于补全当前事项。');
-  const pending=buildConversationContext(request.state).pending.find(p=>p.id===id);
+  if(typeof id!=='string'||!['calendar.create_event','calendar.create_reminder','assistant.clarify','assistant.remember_todo','assistant.dismiss_context'].includes(String(value.toolName)))throw Error('续接编号只能用于补全当前事项。');
+  const context = buildConversationContext(request.state);
+  const pending = context.pending.find(p=>p.id===id);
   if(!pending)throw Error('该待补事项已结束或无法找到，请核对当前事项。');
-  if(pending.confirmationExpired&&(value.toolName!=='assistant.clarify'||!Array.isArray(args.missing)||!args.missing.includes('confirmed')))throw Error('旧确认已过期，请重新核对草案并等待确认。');
+  if(pending.confirmationExpired && !['assistant.dismiss_context','assistant.remember_todo'].includes(String(value.toolName)) && (value.toolName!=='assistant.clarify'||!Array.isArray(args.missing)||!args.missing.includes('confirmed')))throw Error('旧确认已过期，请重新核对草案并等待确认。');
   if(pending.status==='uncertain')throw Error('该事项已有写入但结果待核对，请先查询日历，不得重复创建。');
+  // 数字只能补钟点，不能跳过草案确认。
+  if(pending.missing.includes('confirmed') && ['calendar.create_event','calendar.create_reminder'].includes(String(value.toolName)) && /^[0-9]{1,2}$/.test(request.text.trim().normalize('NFKC')))
+    throw Error('这条草案仍待确认，数字补充不代表确认创建。');
   delete args.continuationId;
+  if(value.toolName === 'assistant.dismiss_context')return {value:{...value,arguments:args},sourceText:request.text,continuationId:id};
+  if(value.toolName === 'assistant.remember_todo'){
+    const inherited:Record<string,unknown> = {};
+    for(const key of ['title','date','durationMinutes','notes','preferredWindow'] as const){
+      if(pending.draft[key] !== undefined)inherited[key] = pending.draft[key];
+    }
+    return {value:{...value,arguments:{...inherited,...args}},sourceText:pending.sourceText+'\n'+request.text,continuationId:id};
+  }
   const isClarify=value.toolName==='assistant.clarify';
-  if(isClarify&&args.responseMode===undefined&&pending.responseMode==='hold')args.responseMode='hold';
+  if(isClarify && args.responseMode === undefined && (pending.responseMode === 'hold' || pending.responseMode === 'review'))args.responseMode = pending.responseMode;
   const supplied=isClarify?(record(args.createDraft)?args.createDraft:{}):args;
   const merged=resolveClarifyDraft(pending.draft,supplied);
+  const bareClock = qualifyBareClock(request,pending,context,supplied,isClarify ? args.responseMode : undefined,isClarify);
+  if(bareClock){
+    const raw = request.text.trim();
+    merged.startTimeEvidence = raw;
+    const prepared = {...value,arguments:isClarify ? {...args,createDraft:merged} : creationFields(merged)};
+    return {value:prepared,sourceText:raw,continuationId:id,timeEvidence:raw,bareClockEvidence:bareClock};
+  }
   // 时段补充只合并当前被选中的待补原文，不借用其他事项的历史时刻。
   let sourceText=request.text;
   if(!pending.missing.includes('timePeriod')&&!pending.draft.unqualifiedStartTime&&validClarifyWindow(pending.draft.preferredWindow)&&supplied.startTime!==undefined&&!(typeof supplied.startTimeEvidence==='string'&&/凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚/.test(supplied.startTimeEvidence)&&hasStartTimeEvidence({...merged,startTimeEvidence:supplied.startTimeEvidence},request.text))){
@@ -192,7 +246,10 @@ export function prepareConversationToolCall(value:unknown,request:{text:string;s
     if(!hasStartTimeEvidence({...merged,startTimeEvidence:merged.startTimeEvidence||request.text},request.text)){
       if(!sameClock)throw Error('请明确本事项的完整开始时刻，不能借另一事项的钟点补时段。');
       // 旧钟点与本轮时段分别来自实际原文，不要求模型虚构连续的下午三点片段。
-      const currentEvidence=typeof supplied.startTimeEvidence==='string'&&request.text.includes(supplied.startTimeEvidence)?supplied.startTimeEvidence:request.text;
+      // 本轮有新钟点就不能借旧钟点拼出另一种安排。
+      if(/(?:[0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(?::[0-9]{2}|点)/.test(request.text))
+        throw Error('请用本轮明确的完整时刻核对，不沿用旧钟点代替新要求。');
+      const currentEvidence=request.text;
       const joinedEvidence=pending.draft.startTimeEvidence+'\n'+currentEvidence;
       if(joinedEvidence.length>2000||!hasStartTimeEvidence({...merged,startTimeEvidence:joinedEvidence},joinedEvidence))throw Error('请明确这个钟点属于上午、下午还是夜里。');
       merged.startTimeEvidence=joinedEvidence;sourceText=joinedEvidence;
@@ -226,7 +283,7 @@ function analysisOf(value:unknown):ScheduleAnalysis|undefined{
 function turnDetails(value:Record<string,any>):Partial<ConversationTurn>{
   const queries=queriesOf(value.queries),operations=operationsOf(value.operations),changes=conversationChangesOf(value.changes);
   const ids=Array.isArray(value.activeEventIds)?value.activeEventIds.filter(publicId).slice(0,50):[];
-  return {...(changes.length?{changes}:{}),...(str(value.assistantText,CONVERSATION_LIMITS.assistantChars)?{assistantText:value.assistantText}:{}),...(queries.length?{queries}:{}),...(operations.length?{operations}:{}),...(ids.length?{activeEventIds:[...new Set(ids)]}:{} )};
+  return {...(changes.length?{changes}:{}),...(str(value.assistantText,CONVERSATION_LIMITS.assistantChars)?{assistantText:value.assistantText}:{}),...(queries.length?{queries}:{}),...(operations.length?{operations}:{}),...(ids.length?{activeEventIds:[...new Set(ids)]}:{}), ...(str(value.resolvedCleanupSource,200)&&{resolvedCleanupSource:value.resolvedCleanupSource})};
 }
 // 裁剪或拒绝结构化记录时，模型必须看到历史不完整标记。
 function detailsPartial(value:Record<string,any>):boolean{
@@ -236,11 +293,58 @@ function detailsPartial(value:Record<string,any>):boolean{
     (Array.isArray(value.operations)&&operationsOf(value.operations).length!==value.operations.length);
 }
 // 活动事件只从实际创建结果或已成功回读的最后修改对象取得。
-function activeIds(input:{state:ShortTermStateStore;result:CalendarAgentResponse;action?:CalendarAction;facts?:FeishuCalendarEvent[]}):string[]{
+function activeIds(input:{state:ShortTermStateStore;result:CalendarAgentResponse;action?:CalendarAction;facts?:FeishuCalendarEvent[];rankedIds?:string[]}):string[]{
+  if(input.result.ok && input.result.actionType === 'duration_comparison' && input.rankedIds)
+    return input.rankedIds.filter(id => publicId(id) && input.facts?.some(event => event.id === id));
   if(!input.result.ok||!input.result.calendarChanged)return [];
   const state=input.state.snapshot(),facts=input.facts||[];
   if(input.action?.type==='create_events')return (state.recent_event_items||[]).map(e=>e.eventId).filter(id=>publicId(id)&&facts.some(f=>f.id===id));
   const last=state.last_event?.eventId;
   const written=['create_event','create_recurring_event','update_event','create_and_clarify','create_and_propose_schedule','update_and_create_events','confirm_create','confirm_schedule','confirm_plan'].includes(input.action?.type||'');
   return last&&publicId(last)&&written&&facts.some(f=>f.id===last)?[last]:[];
+}
+
+// 只有唯一、只缺钟点的稳定待补事项才能解释纯数字；动作仍由模型选择。
+function qualifyBareClock(request:{text:string;state:ShortTermState}, pending:ConversationPending, context:ConversationState,
+    supplied:Record<string,unknown>, responseMode:unknown, isClarify:boolean):BareClockEvidence|undefined {
+    const raw = request.text.trim(), digits = raw.normalize('NFKC');
+    const heldDraft = isClarify && (pending.responseMode === 'hold' || pending.responseMode === 'review') && responseMode === pending.responseMode;
+    if (!/^[0-9]{1,2}$/.test(digits) || Number(digits) > 23 || context.partial || context.pending.length !== 1 || pending.status || pending.confirmationExpired || !pending.missing.includes('startTime') || pending.missing.some(field => field !== 'startTime' && !(heldDraft && field === 'confirmed')) || pending.draft.startTime !== undefined || !pending.draft.title || !pending.draft.date)
+        return;
+    // 暂存或预览只准补回同种草案，不把数字短答当成创建许可。
+    if ((pending.responseMode === 'hold' || pending.responseMode === 'review') && !heldDraft)
+        return;
+    const state = request.state;
+    if (state.pending_schedule?.options?.length || state.pending_plan || state.pending_delete || state.pending_conflict || state.pending_resolution)
+        return;
+    if (supplied.startTimeEvidence !== undefined && supplied.startTimeEvidence !== raw)
+        return;
+    let hour = Number(digits);
+    if (!/^0[0-9]$/.test(digits)) {
+        const window = pending.draft.preferredWindow;
+        if (window === 'morning') {
+            if (hour >= 12)
+                return;
+        }
+        else if (window === 'afternoon') {
+            if (hour >= 1 && hour <= 6)
+                hour += 12;
+            if (hour < 12 || hour > 18)
+                return;
+        }
+        else if (window === 'evening') {
+            if (hour >= 6 && hour <= 11)
+                hour += 12;
+            if (hour < 18 || hour > 23)
+                return;
+        }
+        else if (CLOCK_INTERPRETATION_POLICY.colloquialAfternoonHours.includes(hour))
+            hour += 12;
+        else if (CLOCK_INTERPRETATION_POLICY.ambiguousEarlyHours.includes(hour))
+            return;
+    }
+    const startTime = String(hour).padStart(2, '0') + ':00';
+    if (supplied.startTime !== startTime)
+        return;
+    return issueBareClockEvidence(raw, startTime, pending.id);
 }

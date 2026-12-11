@@ -1,6 +1,6 @@
 // 本地决策闭环：entry -> decision -> contract -> state，不执行任何外部工具。
 
-import {getPreparedToolMetadata} from "../state/prepared-tool.js";
+import {getPreparedToolMetadata,setPreparedToolMetadata} from "../state/prepared-tool.js";
 import {resolveClarifyDraft} from "../contract/clarify-draft.js";
 import { protectIncomingMessage, type IncomingMessage } from "../entry/index.js";
 import { type CalendarAction, type ContractResult, type EventDraft, normalizeDecision } from "../contract/index.js";
@@ -56,6 +56,7 @@ export async function runDecisionLoop(input: DecisionLoopInput): Promise<Decisio
   const pending = continuationId ? buildConversationContext(input.state.snapshot()).pending.find(item => item.id === continuationId) : undefined;
   if (continuationId && !pending) return { ok: false, reason: "contract_rejected", message: "待补事项已结束或无法找到，请核对后继续。" };
   const resolvedResult = resolveClarifyCreateDraft(pending?.draft || (metadata.conversationToolCall ? undefined : input.state.snapshot().pending_clarification?.createDraft), contractResult);
+  if (prepared) setPreparedToolMetadata(resolvedResult.action, prepared);
   updateStateFromAction(input.state, resolvedResult);
   return { ok: true, action: resolvedResult.action,...(prepared?.sourceText?{evidenceSourceText:prepared.sourceText}:{}), ...(continuationId ? { continuationId } : {}), ...((metadata.conversationTimeEvidence||prepared?.timeEvidence) ? { timeEvidence: metadata.conversationTimeEvidence||prepared?.timeEvidence } : {}) };
 }

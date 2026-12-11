@@ -5,8 +5,9 @@ import {normalizeTodoNotes,TODO_NOTES_MAX_LENGTH} from '../contract/todo-notes.j
 import {normalizeExcludedWindows} from '../scheduler/excluded-windows.js';
 import type {RangePlanTask,RangePlanItem} from '../scheduler/range-planner.js';
 import {CALENDAR_CAPABILITIES} from '../config/calendar-capabilities.js';
+import type {CleanupWindow} from './index.js';
 
-export type PendingRangePlan={beforeEventBindings?:BeforeEventBinding[];id:string;createdAt:string;expiresAt:number;status:'draft'|'executing'|'uncertain';startDate:string;endDate:string;tasks:RangePlanTask[];items:RangePlanItem[];unscheduled:{taskId:string;title:string;reason:string}[];assumptions:string[];settings:{workStart?:string;workEnd?:string;bufferMinutes?:number;weekdays?:number[]};completedCount:number};
+export type PendingRangePlan={beforeEventBindings?:BeforeEventBinding[];cleanupWindow?:CleanupWindow;id:string;createdAt:string;expiresAt:number;status:'draft'|'executing'|'uncertain';startDate:string;endDate:string;tasks:RangePlanTask[];items:RangePlanItem[];unscheduled:{taskId:string;title:string;reason:string}[];assumptions:string[];settings:{workStart?:string;workEnd?:string;bufferMinutes?:number;weekdays?:number[]};completedCount:number};
 // 白名单恢复完整方案；不让磁盘扩展字段变成确认操作或工具参数。
 export function normalizeRangePlan(value:unknown):PendingRangePlan|undefined{
   if(!record(value)||!text(value.id,200)||!text(value.createdAt,100)||!Number.isSafeInteger(value.expiresAt)||!['draft','executing','uncertain'].includes(String(value.status))||!date(value.startDate)||!date(value.endDate)||value.endDate<value.startDate||Date.parse(value.endDate)-Date.parse(value.startDate)>6*86400000)return;
@@ -39,7 +40,7 @@ export function normalizeRangeTask(raw:unknown):RangePlanTask|undefined{
 // 工作时段与缓冲必须通过明确的格式和范围检查，不能夹带其他设置。
 export function normalizePlanSettings(raw:unknown):PendingRangePlan['settings']|undefined{
   if(raw===undefined)return {};if(!record(raw))return;
-  if(raw.workStart!==undefined&&!clock(raw.workStart)||raw.workEnd!==undefined&&!clock(raw.workEnd)||raw.bufferMinutes!==undefined&&(!Number.isSafeInteger(raw.bufferMinutes)||raw.bufferMinutes<0||raw.bufferMinutes>240)||raw.weekdays!==undefined&&(!Array.isArray(raw.weekdays)||!raw.weekdays.length||raw.weekdays.some(n=>!Number.isInteger(n)||n<0||n>6)))return;
+  if(raw.workStart!==undefined&&!clock(raw.workStart)||raw.workEnd!==undefined&&raw.workEnd!=='24:00'&&!clock(raw.workEnd)||raw.bufferMinutes!==undefined&&(!Number.isSafeInteger(raw.bufferMinutes)||raw.bufferMinutes<0||raw.bufferMinutes>240)||raw.weekdays!==undefined&&(!Array.isArray(raw.weekdays)||!raw.weekdays.length||raw.weekdays.some(n=>!Number.isInteger(n)||n<0||n>6)))return;
   return {...(raw.workStart?{workStart:raw.workStart}:{}),...(raw.workEnd?{workEnd:raw.workEnd}:{}),...(raw.bufferMinutes!==undefined?{bufferMinutes:raw.bufferMinutes}:{}),...(raw.weekdays?{weekdays:[...new Set(raw.weekdays as number[])]}:{})};
 }
 // 只复制任务的业务附属字段，不复制任意模型对象。

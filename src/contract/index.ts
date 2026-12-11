@@ -1,3 +1,7 @@
+import { CALENDAR_RUNTIME_PROFILE } from "../config/clock-policy.js";
+import { normalizeDurationTool, type DurationSelector } from "./duration-tool.js";
+import { validAppendNotesPatch, updatePatchNotes } from "./update-notes.js";
+import { normalizeSharedAvailability, type SharedAvailability } from "../scheduler/range-planner.js";
 import {validClarificationMode,type ClarificationMode} from "./clarification-mode.js";
 import {normalizeTimeBounds} from '../scheduler/time-bounds.js';
 import {normalizeExcludedWindowFields,type ExcludedWindow} from '../scheduler/excluded-windows.js';
@@ -6,7 +10,7 @@ import {normalizeEventTargetSelection} from './event-target.js';
 // 业务动作合同：校验工具适配后的内部动作，缺少必要信息时转为追问，不执行工具。
 
 import {normalizeBusinessResolution,normalizeTimeAdjustment,type BusinessResolution,type ContextEventReference,type TimeAdjustment} from "../state/business-resolution.js";
-import {resolveClarifyDraft,hasValidClarifyParameterShape,unqualifiedDraftFields,type ClarifyEventDraft} from "./clarify-draft.js";
+import {resolveClarifyDraft,hasValidClarifyParameterShape,unqualifiedDraftFields,validClarifyWindow,type ClarifyEventDraft} from "./clarify-draft.js";
 export type {ClarifyEventDraft} from "./clarify-draft.js";
 import {normalizeDialogueAction,normalizeDialogueQuery,type DialogueAction} from "../dialogue/contracts.js";
 import {normalizeTodoConstraints,type TodoConstraints} from "./todo-constraints.js";
@@ -105,6 +109,22 @@ export type CreateClarification = {
   createDraft: ClarifyEventDraft & { title: string };
 };
 
+
+// 追加备注是修改意图，日历连接器只接收核对后的备注正文。
+export type EventUpdatePatch = Partial<EventDraft> & { appendNotes?: string };
+
+export type DirectUpdateAndCreateEventsAction = {
+  type: "update_and_create_events";
+  updates: Array<{ target: UpdateEventReference; patch: EventUpdatePatch; adjustment?: TimeAdjustment }>;
+  events: EventDraft[];
+};
+
+export type RecoverUpdateAndCreateEventsAction = {
+  type: "update_and_create_events";
+  recoveryId: string;
+  target?: UpdateEventReference;
+};
+
 export type CalendarAction =
   | MemoryAction
   | DialogueAction
@@ -126,8 +146,13 @@ export type CalendarAction =
     }
   | { type: "list_events"; date?: string; range?: { startDate: string; endDate: string }; forDecision?: boolean }
   | { type: "analyze_schedule"; date?: string; range?: { startDate: string; endDate: string } }
-  | { type: "update_event"; target: UpdateEventReference; patch: Partial<EventDraft>; adjustment?:TimeAdjustment }
-  | { type: "update_and_create_events"; updates: Array<{ target: EventReference; patch: Partial<EventDraft> }>; events: EventDraft[] }
+  | { type: "update_event"; target: UpdateEventReference; patch: EventUpdatePatch; adjustment?:TimeAdjustment }
+  | DirectUpdateAndCreateEventsAction
+  | RecoverUpdateAndCreateEventsAction
+  | { type: "calendar_duration_selection"; selector: DurationSelector }
+  | { type: "calendar_copy_event" }
+  | { type: "calendar_reuse_event_slot" }
+  | ({ type: "compare_availability" } & SharedAvailability)
   | {
       type: "propose_schedule";
       date?: string;
@@ -240,6 +265,23 @@ export function normalizeDecision(value: unknown): ContractResult {
 
 function normalizeInternalCalendarAction(value: Record<string, unknown>): ContractResult | null {
   switch (value.type) {
+    case 'calendar_duration_selection': {
+      const selector = Object.keys(value).length === 2 && normalizeDurationTool(value.selector);
+      return selector
+        ? { ok: true, action: { type: value.type, selector } }
+        : { ok: false, reason: 'malformed_decision', message: '比较条件没有核实，请检查日期和筛选条件。' };
+    }
+    case 'calendar_reuse_event_slot':
+    case 'calendar_copy_event':
+      return Object.keys(value).length === 1
+        ? { ok: true, action: value.type === "calendar_copy_event" ? { type: value.type } : { type: value.type } }
+        : { ok: false, reason: 'malformed_decision', message: '请核对用户指定的原日程，不能夹带额外操作。' };
+    case "compare_availability": {
+      const availability = normalizeSharedAvailability(value);
+      return availability
+        ? { ok: true, action: { type: "compare_availability", ...availability } }
+        : { ok: false, reason: "malformed_decision", message: "这份忙闲表的日期或时段还需要核对。" };
+    }
     case 'manage_memory':case 'confirm_memory':{const action=normalizeMemoryAction(value.type,value);return action?{ok:true,action}:{ok:false,reason:'malformed_decision',message:'记忆参数不合法，尚未保存。'};}
     case "review_agenda":case "conversation_reply":case "compose_turn":return normalizeDialogueAction(value,normalizeDecision);
     case "plan_range":
@@ -436,7 +478,7 @@ export function normalizeCreateClarification(value: unknown): CreateClarificatio
   }
   if (value.missing.includes("startTime") && ("endTime" in draft || "startTimeEvidence" in draft)) return null;
   if (invalidEventDateTime(draft, ["date", "endDate", "startTime", "endTime"])) return null;
-  try { return { question: businessQuestionForMissing(value.missing), missing: [...value.missing], createDraft: { ...resolveClarifyDraft({}, { ...normalizePatch(draft), ...(draft.durationMinutes !== undefined ? {durationMinutes:draft.durationMinutes}: {}) }), title: draft.title } }; } catch { return null; }
+  try { return { question: businessQuestionForMissing(value.missing), missing: [...value.missing], createDraft: { ...resolveClarifyDraft({}, { ...normalizePatch(draft), ...(validClarifyWindow(draft.preferredWindow) ? { preferredWindow: draft.preferredWindow } : {}), ...(draft.durationMinutes !== undefined ? {durationMinutes:draft.durationMinutes}: {}) }), title: draft.title } }; } catch { return null; }
 }
 
 function normalizeInternalCreateAndProposeSchedule(value: Record<string, unknown>): ContractResult {
@@ -472,6 +514,7 @@ function normalizeInternalCreateAndProposeSchedule(value: Record<string, unknown
 }
 
 function normalizeInternalUpdateEvent(value: Record<string, unknown>): ContractResult {
+  if (isRecord(value.patch) && !validAppendNotesPatch(value.patch)) return clarify(["patch"]);
   if(isRecord(value.patch)&&Object.entries(value.patch).some(([key,field])=>["location","notes"].includes(key)&&(typeof field!=="string"||field.length>2000)))return clarify(["patch"]);
   if (!isRecord(value.target)) return clarify(["target"]);
   const target = normalizeContextUpdateTarget(value.target)||normalizeInternalTarget(value.target);
@@ -480,24 +523,41 @@ function normalizeInternalUpdateEvent(value: Record<string, unknown>): ContractR
   if (!isRecord(value.patch) || Object.keys(value.patch).length === 0) return clarify(["patch"]);
   const invalid = invalidEventDateTime(value.patch, ["date", "endDate", "startTime", "endTime"]);
   if (invalid) return clarify([invalid === "endDate" ? "date" : invalid]);
-  const patch = normalizePatch(value.patch);
+  const patch = updatePatchNotes(value.patch, normalizePatch(value.patch));
   if (!hasExecutablePatch(patch)) return clarify(["patch"]);
 
   return { ok: true, action: { type: "update_event", target, patch } };
 }
 
 function normalizeInternalUpdateAndCreateEvents(value: Record<string, unknown>): ContractResult {
+  // 恢复动作只能引用原记录和消歧目标，不能夹带新的修改。
+  if (value.recoveryId !== undefined) {
+    if (CALENDAR_RUNTIME_PROFILE === "standalone") return clarify(["updates"]);
+    if (typeof value.recoveryId !== "string" || !/^update-create:[a-f0-9-]{36}$/.test(value.recoveryId)
+      || Object.keys(value).some(key => !["type", "recoveryId", "target"].includes(key))) {
+      return { ok: false, reason: "malformed_decision", message: "组合续接编号无效，尚未执行。" };
+    }
+    const target = value.target === undefined ? undefined : normalizeInternalUpdateEvent({ target: value.target, patch: { location: "核对" } });
+    if (target && !target.ok) return target;
+    if (target?.ok && target.action.type !== "update_event") return clarify(["target"]);
+    return { ok: true, action: { type: "update_and_create_events", recoveryId: value.recoveryId,
+      ...(target?.ok && target.action.type === "update_event" ? { target: target.action.target } : {}) } };
+  }
+  if (value.target !== undefined) {
+    return { ok: false, reason: "malformed_decision", message: "新组合不能夹带旧选择编号，尚未执行。" };
+  }
   if (!Array.isArray(value.updates) || value.updates.length < 1 || value.updates.length > 5) return clarify(["updates"]);
   if (!Array.isArray(value.events) || value.events.length < 1 || value.events.length > 5) return clarify(["events"]);
 
-  const updates: Array<{ target: EventReference; patch: Partial<EventDraft> }> = [];
+  const updates: DirectUpdateAndCreateEventsAction["updates"] = [];
   for (const update of value.updates) {
     if (!isRecord(update)) return clarify(["updates"]);
     const normalized = normalizeInternalUpdateEvent(update);
     if (!normalized.ok) return normalized;
     if (normalized.action.type !== "update_event") return clarify(["updates"]);
-    if(normalized.action.target.kind==='context_event'||normalized.action.adjustment)return clarify(['updates']);
-    updates.push({ target: normalized.action.target, patch: normalized.action.patch });
+    const { target, patch, adjustment } = normalized.action;
+    if (CALENDAR_RUNTIME_PROFILE === "standalone" && (target.kind === "context_event" || adjustment)) return clarify(["updates"]);
+    updates.push({ target, patch, ...(adjustment ? { adjustment } : {}) });
   }
 
   const events: EventDraft[] = [];
@@ -767,6 +827,8 @@ function normalizeCreateEvent(value: Record<string, unknown>): ContractResult {
     return clarify(["title", "date", "startTime"]);
   }
 
+  const notes = normalizeTodoNotes(event);
+  if (!notes) return clarify(["notes"]);
   const missing = ["title", "date", "startTime"].filter((key) => !isNonEmptyString(event[key]));
   if (missing.length > 0) return clarify(missing, normalizePatch(event));
   const invalid = invalidEventDateTime(event, ["date", "endDate", "startTime", "endTime"]);
@@ -783,7 +845,7 @@ function normalizeCreateEvent(value: Record<string, unknown>): ContractResult {
         ...optionalString(event, "endTime"),
         ...optionalString(event, "endDate"),
         ...optionalString(event, "location"),
-        ...optionalString(event, "notes"),
+        ...notes,
         ...optionalReminderMinutes(event),
         ...(event.reminderAtStart === true ? { reminderAtStart: true } : {}),
         ...(Array.isArray(event.sourceIds) ? { sourceIds: event.sourceIds.filter(isNonEmptyString) } : {}),
@@ -819,6 +881,7 @@ function normalizeListEvents(value: Record<string, unknown>): ContractResult {
 }
 
 function normalizeUpdateEvent(value: Record<string, unknown>): ContractResult {
+  if (isRecord(value.patch) && !validAppendNotesPatch(value.patch)) return clarify(["patch"]);
   if (!isRecord(value.target)) return clarify(["target"]);
   const target = normalizeContextUpdateTarget(value.target)||normalizeTarget(value.target);
   if (!target) return clarify(["target"]);
@@ -826,7 +889,7 @@ function normalizeUpdateEvent(value: Record<string, unknown>): ContractResult {
   if (!isRecord(value.patch) || Object.keys(value.patch).length === 0) return clarify(["patch"]);
   const invalid = invalidEventDateTime(value.patch, ["date", "endDate", "startTime", "endTime"]);
   if (invalid) return clarify([invalid]);
-  const patch = normalizePatch(value.patch);
+  const patch = updatePatchNotes(value.patch, normalizePatch(value.patch));
   if (!hasExecutablePatch(patch)) return clarify(["patch"]);
 
   return {
@@ -902,13 +965,13 @@ function normalizePatch(value: Record<string, unknown>): Partial<EventDraft> {
     ...(typeof value.location==="string"&&value.location.length<=2000?{location:value.location}:{}),
     ...(typeof value.notes==="string"&&value.notes.length<=2000?{notes:value.notes}:{}),
     ...optionalReminderMinutes(value),
-    ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
+    ...(typeof value.reminderAtStart === "boolean" ? { reminderAtStart: value.reminderAtStart } : {}),
     ...(Array.isArray(value.sourceIds) ? { sourceIds: value.sourceIds.filter(isNonEmptyString) } : {}),
   };
 }
 
 // 判断修改是否能真正生成飞书 patch，避免空修改被当成成功。
-function hasExecutablePatch(value: Partial<EventDraft>): boolean {
+function hasExecutablePatch(value: EventUpdatePatch): boolean {
   return (
     isNonEmptyString(value.title) ||
     isNonEmptyString(value.date) ||
@@ -917,7 +980,8 @@ function hasExecutablePatch(value: Partial<EventDraft>): boolean {
     isNonEmptyString(value.endTime) ||
     typeof value.location === "string" ||
     typeof value.notes === "string" ||
-    value.reminderAtStart === true ||
+    typeof value.appendNotes === "string" ||
+    typeof value.reminderAtStart === "boolean" ||
     typeof value.reminderMinutes === "number" ||
     (Array.isArray(value.reminderMinutes) && value.reminderMinutes.some((item) => typeof item === "number"))
   );
@@ -1010,4 +1074,4 @@ function optionalReminderMinutes(value: Record<string, unknown>): Record<string,
 // 当前候选仅对修改开放，删除仍沿用原目标合同。
 function normalizeContextUpdateTarget(value:Record<string,unknown>):ContextEventReference|undefined{return value.kind==='context_event'&&Object.keys(value).every(key=>['kind','ref'].includes(key))&&typeof value.ref==='string'&&/^event-ref:[a-f0-9]{24}$/.test(value.ref)?{kind:'context_event',ref:value.ref}:undefined;}
 // 相对修改与绝对日期时间不能混在一轮，实际起止由修改流程回读。
-function normalizeAdjustedUpdate(value:Record<string,unknown>,target:UpdateEventReference):ContractResult{const adjustment=normalizeTimeAdjustment(value.adjustment);const patch=isRecord(value.patch)?normalizePatch(value.patch):{};if(!adjustment||value.patch!==undefined&&!isRecord(value.patch)||Object.keys(patch).some(key=>['date','startTime','endDate','endTime'].includes(key)))return {ok:false,reason:'malformed_decision',message:'相对时间调整条件无效，尚未修改。'};return {ok:true,action:{type:'update_event',target,patch,adjustment}};}
+function normalizeAdjustedUpdate(value:Record<string,unknown>,target:UpdateEventReference):ContractResult{const adjustment=normalizeTimeAdjustment(value.adjustment);const patch=isRecord(value.patch)?updatePatchNotes(value.patch,normalizePatch(value.patch)):{};if(isRecord(value.patch)&&!validAppendNotesPatch(value.patch)||!adjustment||value.patch!==undefined&&!isRecord(value.patch)||Object.keys(patch).some(key=>['date','startTime','endDate','endTime'].includes(key)))return {ok:false,reason:'malformed_decision',message:'相对时间调整条件无效，尚未修改。'};return {ok:true,action:{type:'update_event',target,patch,adjustment}};}

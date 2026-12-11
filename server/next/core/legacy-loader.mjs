@@ -21,7 +21,11 @@ export async function loadLegacyCore(directory) {
     availability: 'scheduler/range-planner.js',
   };
   const entries = await Promise.all(Object.entries(names).map(async ([name, relative]) => [name, await import(pathToFileURL(path.join(directory, relative)).href)]));
-  return Object.freeze(Object.fromEntries(entries));
+  const modules = Object.fromEntries(entries);
+  if (modules.tool.WECHAT_TOOL_SCHEMAS) {
+    modules.tool = Object.freeze({ ...modules.tool, TOOL_SCHEMAS: modules.tool.WECHAT_TOOL_SCHEMAS });
+  }
+  return Object.freeze(modules);
 }
 
 // 保留原会话核对与时间来源，不让模型伪造历史字段来绕过原业务检查。

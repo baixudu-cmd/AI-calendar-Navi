@@ -41,9 +41,18 @@ export function toolCallToCalendarAction(call: AdaptableCalendarToolCall): Calen
     case "calendar.update_event":
       return { type: "update_event", target: call.arguments.target.kind==='context_event'?call.arguments.target:toEventReference(call.arguments.target), patch: call.arguments.patch,...(call.arguments.adjustment?{adjustment:call.arguments.adjustment}:{}) };
     case "calendar.update_and_create_events":
+      if ("recoveryId" in call.arguments) {
+        const { recoveryId, target } = call.arguments;
+        return { type: "update_and_create_events", recoveryId,
+          ...(target ? { target: target.kind === "context_event" ? target : toEventReference(target) } : {}) };
+      }
       return {
         type: "update_and_create_events",
-        updates: call.arguments.updates.map((update) => ({ target: toEventReference(update.target), patch: update.patch })),
+        updates: call.arguments.updates.map(({ target, patch, adjustment }) => ({
+          target: target.kind === "context_event" ? target : toEventReference(target),
+          patch,
+          ...(adjustment ? { adjustment } : {}),
+        })),
         events: call.arguments.events,
       };
     case "calendar.plan_range":return {type:"plan_range",...call.arguments};

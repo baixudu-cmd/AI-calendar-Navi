@@ -9,6 +9,7 @@ import { normalizeTodoNotes } from '../contract/todo-notes.js';
 import { BUSINESS_MISSING_FIELDS } from '../business-scope/index.js';
 import type { EventQuery } from '../contract/index.js';
 import type { DialogueReplyInput, OutcomeState, ReplyFact, ReplyPending, ReplyProjection } from './reply-types.js';
+import { projectReminderFacts } from './reply-reminders.js';
 
 // 只接受普通对象，避免把数组当业务记录。
 export function record(value: unknown): value is Record<string, any> { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -46,6 +47,18 @@ function eventFact(value: unknown, ref: string): ReplyFact {
   if (typeof value.location === 'string' && value.location.trim()) result.location = text(value.location);
   if(typeof value.notes==='string'&&value.notes.length<=2000)result.notes=value.notes;
   if (typeof value.busy === 'boolean') result.busy = value.busy;
+  if (value.reminderMinutes !== undefined) {
+    const minutes: unknown[] = Array.isArray(value.reminderMinutes) ? value.reminderMinutes : [value.reminderMinutes];
+    if (!minutes.every((item): item is number =>
+      typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 && item <= 20160)) {
+      throw Error('invalid reminder minutes');
+    }
+    result.reminderMinutes = Array.isArray(value.reminderMinutes) ? [...minutes] : minutes[0];
+  }
+  if (value.reminderAtStart !== undefined) {
+    if (typeof value.reminderAtStart !== 'boolean') throw Error('invalid at start reminder');
+    result.reminderAtStart = value.reminderAtStart;
+  }
   return result;
 }
 // 部分写入或回读不符不能被简化为普通失败，更不能成为重新提交的理由。
@@ -87,7 +100,7 @@ export function projectDialogueFacts(input: DialogueReplyInput): ReplyProjection
       if (!intersects(found, actual)) { if (query.purpose === 'answer') throw Error('outside query range'); return []; }
       return [found.ref];
     });
-    return { ref: `query:${index + 1}`, query: actual, ok: query.ok, complete: query.ok && query.complete, readAt: query.readAt, purpose: query.purpose, ...(query.beforeWrite?{beforeWrite:true}:{}), eventRefs, eventCount: query.eventIds.length, eventRefsComplete: eventRefs.length === query.eventIds.length };
+    return { ref: `query:${index + 1}`, query: actual, ok: query.ok, complete: query.ok && query.complete, readAt: query.readAt, purpose: query.purpose, ...(query.beforeWrite ? { beforeWrite: true } : {}), ...(query.window ? { window: query.window } : {}), eventRefs, eventCount: query.eventIds.length, eventRefsComplete: eventRefs.length === query.eventIds.length };
   });
   const writes = input.writes.map((write, index) => {
     if (!['create', 'update', 'delete'].includes(write.kind) || typeof write.ok !== 'boolean') throw Error('invalid write');
@@ -164,7 +177,10 @@ export function projectDialogueFacts(input: DialogueReplyInput): ReplyProjection
   }
   const savedDiscussion = discussionRecord(source?.discussion);
   const discussion: ReplyProjection['discussion'] = savedDiscussion ? { historical: true, activeEventIds: savedDiscussion.activeEventIds, ...(savedDiscussion.range ? { range: savedDiscussion.range } : {}), ...(savedDiscussion.queryOk !== undefined ? { queryOk: savedDiscussion.queryOk } : {}), ...(savedDiscussion.complete !== undefined ? { complete: savedDiscussion.complete } : {}), ...(savedDiscussion.readAt ? { readAt: savedDiscussion.readAt } : {}) } : undefined;
-  const result: ReplyProjection = { request, timezone, ...(input.secretaryContext?{secretaryContext:input.secretaryContext}:{}), ...(input.now ? { now: input.now } : {}), operations, events: [...byId.values()], writes, queries, todos, pending: relevantPending, proposals, ...(plan ? { plan } : {}),...(memoryPreview?{memoryPreview}:{}), history, ...(discussion ? { discussion } : {}), contextPartial: source?.partial === true || (source?.turns.length || 0) > 12, todoCoverage: input.todoCoverage === 'complete' ? 'complete' : 'unavailable' };
+  const reminders = input.reminderCoverage ? projectReminderFacts(byId, {
+    jobs: input.reminderJobs, coverage: input.reminderCoverage, readAt: input.reminderReadAt,
+  }) : undefined;
+  const result: ReplyProjection = { request, timezone, ...(input.secretaryContext?{secretaryContext:input.secretaryContext}:{}), ...(input.now ? { now: input.now } : {}), operations, events: [...byId.values()], writes, queries, ...(reminders ? { reminders } : {}), todos, pending: relevantPending, proposals, ...(plan ? { plan } : {}),...(memoryPreview?{memoryPreview}:{}), history, ...(discussion ? { discussion } : {}), contextPartial: source?.partial === true || (source?.turns.length || 0) > 12, todoCoverage: input.todoCoverage === 'complete' ? 'complete' : 'unavailable' };
   if (Buffer.byteLength(JSON.stringify(result)) > 128 * 1024) throw Error('reply context too large');
   return result;
 }

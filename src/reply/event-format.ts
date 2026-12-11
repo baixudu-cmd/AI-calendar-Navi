@@ -1,5 +1,7 @@
 // 日程展示格式器：把日历 adapter 返回的稳定日期、时间和标题转成用户可读文本。
 
+import type { ReplyPresentation } from '../dialogue/reply-types.js';
+
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
 
 export type CalendarEventForReply = {
@@ -8,6 +10,7 @@ export type CalendarEventForReply = {
   start?: string;
   end?: string;
   location?: string;
+  notes?: string;
   busy?: boolean;
 };
 
@@ -18,6 +21,35 @@ export type CalendarEventFormatOptions = {
   now?: string;
   timezone?: string;
 };
+
+// 回读确认无需修改时，只说明实际日程的当前值。
+export function formatUnchangedUpdateReply(
+  event: CalendarEventForReply,
+  patch: Partial<Record<'title' | 'location' | 'date' | 'startTime' | 'endDate' | 'endTime' | 'notes', unknown>>,
+  options: CalendarEventFormatOptions & { presentation?: ReplyPresentation } = {},
+): string {
+  if (options.presentation !== 'wechat') {
+    const current = formatCalendarEventDetail(event, { ...options, natural: true, details: true });
+    return '这场日程已经是' + current + '，没有再次修改。';
+  }
+  const details: string[] = [];
+  if (patch.title !== undefined) details.push('标题还是“' + event.title + '”。');
+  if (patch.location !== undefined) {
+    details.push(event.location === undefined ? '我还没查到这场的地点。' :
+      event.location === '' ? '地点还没填。' : '地点还是“' + event.location + '”。');
+  }
+  const naturalOptions = { ...options, natural: true, details: true };
+  if (patch.date !== undefined || patch.startTime !== undefined || patch.endDate !== undefined || patch.endTime !== undefined) {
+    const interval = formatCalendarEventDetail({ ...event, title: '', location: undefined, busy: undefined }, naturalOptions);
+    details.push('时间还是' + interval.trim() + '。');
+  }
+  if (patch.notes !== undefined) {
+    details.push(event.notes === undefined ? '我还没查到这场的备注。' :
+      event.notes === '' ? '备注还没填。' : '备注还在：\n' + event.notes);
+  }
+  if (!details.length) return '这场日程已经是' + formatCalendarEventDetail(event, naturalOptions) + '，不用再改。';
+  return (patch.title === undefined ? '“' + event.title + '”的' : '') + details.join('\n');
+}
 
 // 格式化只有日期的标题标签，供早晚报标题复用。
 export function formatCalendarDateLabel(dateText: string): string {

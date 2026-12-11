@@ -1,3 +1,4 @@
+import { ownClockEvidence } from './clock-evidence-span.js';
 // 待补草案保留明确用时；补齐或移动起点时换算真实结束日期，再交给原创建合同。
 import {hasStartTimeEvidence} from '../tool-contract/time-evidence.js';
 import type { EventDraft } from './index.js';
@@ -69,14 +70,20 @@ export function creationFields(draft: ClarifyEventDraft & Record<string, any>): 
 // 草案仅允许三个已支持的粗时段，不能携带自由规则。
 export function validClarifyWindow(value:unknown):value is NonNullable<ClarifyEventDraft['preferredWindow']>{return value==='morning'||value==='afternoon'||value==='evening';}
 // 同一草案补钟点只借用已保存时段，本轮必须提供独立起点或一组直接相连的起止。
-export function draftPeriodEvidence(window:NonNullable<ClarifyEventDraft['preferredWindow']>,draft:Record<string,unknown>,text:string):string{
- const normalize=(value:string)=>value.normalize('NFKC').replace(/\s+/g,'');
- const raw=normalize(text),pattern=/(?:周|星期|礼拜)[一二三四五六日天]|((?:\d{1,2}|[零一二两三四五六七八九十]{1,3})(?::\d{2}|点(?:半|一刻|三刻|(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})分?)?))/g;
- const clocks=[...raw.matchAll(pattern)].filter(match=>match[1]);
- if(!clocks.length||clocks.length>2||clocks.length===2&&!/^(?:到|至|[-—–~～])$/.test(raw.slice(clocks[0].index!+clocks[0][0].length,clocks[1].index)))throw Error('请明确本事项自己的完整开始时刻，不借用另一事项钟点。');
- const evidence=draft.startTimeEvidence,time=draft.startTime;if(typeof evidence!=='string'||normalize(evidence)!==clocks[0][1]||typeof time!=='string'||!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time))throw Error('本事项需要本轮独立钟点证据。');
- const period={morning:'上午',afternoon:'下午',evening:'晚上'}[window],hour=Number(time.slice(0,2)),bare=String(hour>12?hour-12:hour).padStart(2,'0')+time.slice(2);
- if(!hasStartTimeEvidence({startTime:bare,startTimeEvidence:evidence},text,{allowAmbiguousPeriod:true})&&!hasStartTimeEvidence({startTime:time,startTimeEvidence:evidence},text,{allowAmbiguousPeriod:true}))throw Error('本轮钟点与当前事项时刻不一致。');
- const joined=period+'\n'+evidence;if(!hasStartTimeEvidence({startTime:time,startTimeEvidence:joined},joined))throw Error('补充钟点与原来约定的时段不一致，请说明完整时刻。');
- return joined;
+export function draftPeriodEvidence(window: NonNullable<ClarifyEventDraft["preferredWindow"]>, draft: ClarifyEventDraft, text: string): string {
+    const normalize = (value: string) => value.normalize('NFKC').replace(/\s+/g, '');
+    const raw = normalize(text), pattern = /(?:周|星期|礼拜)[一二三四五六日天]|((?:\d{1,2}|[零一二两三四五六七八九十]{1,3})(?::\d{2}|点(?:半|一刻|三刻|(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})分?)?))/g;
+    const clocks = [...raw.matchAll(pattern)].filter(match => match[1]);
+    if (!clocks.length || clocks.length > 2 || clocks.length === 2 && !/^(?:到|至|[-—–~～])$/.test(raw.slice(clocks[0].index + clocks[0][0].length, clocks[1].index)))
+        throw Error('请明确本事项自己的完整开始时刻，不借用另一事项钟点。');
+    const evidence = ownClockEvidence(draft.startTimeEvidence, text, clocks[0][1]), time = draft.startTime;
+    if (typeof time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time))
+        throw Error('本事项需要本轮独立钟点证据。');
+    const period = { morning: '上午', afternoon: '下午', evening: '晚上' }[window], hour = Number(time.slice(0, 2)), bare = String(hour > 12 ? hour - 12 : hour).padStart(2, '0') + time.slice(2);
+    if (!hasStartTimeEvidence({ startTime: bare, startTimeEvidence: evidence }, text, { allowAmbiguousPeriod: true }) && !hasStartTimeEvidence({ startTime: time, startTimeEvidence: evidence }, text, { allowAmbiguousPeriod: true }))
+        throw Error('本轮钟点与当前事项时刻不一致。');
+    const joined = period + '\n' + evidence;
+    if (!hasStartTimeEvidence({ startTime: time, startTimeEvidence: joined }, joined))
+        throw Error('补充钟点与原来约定的时段不一致，请说明完整时刻。');
+    return joined;
 }

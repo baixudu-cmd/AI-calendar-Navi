@@ -60,15 +60,15 @@ export function createFeishuCalendarClient(input: CreateFeishuCalendarClientInpu
     },
 
     async updateEvent(updateInput) {
-      const configError = validateConfig(input);
-      if (configError) return configError;
-
-      return requestFeishu(input, {
-        method: "PATCH",
-        path: `${basePath}/${updateInput.eventId}`,
-        tenantAccessToken: input.tenantAccessToken,
-        body: mapUpdateEventPayload(updateInput.patch, input.config.timezone),
-      });
+        const configError = validateConfig(input);
+        if (configError)
+            return configError;
+        return requestFeishu(input, {
+            method: "PATCH",
+            path: `${basePath}/${updateInput.eventId}`,
+            tenantAccessToken: input.tenantAccessToken,
+            body: mapUpdateEventPayload(updateInput.patch, input.config.timezone),
+        });
     },
 
     async deleteEvent(deleteInput) {
@@ -305,6 +305,7 @@ function normalizeApiError(status: number, body: unknown): FeishuResult<never> |
 // 把飞书事件对象压成项目内部使用的最小事件对象。
 function normalizeEvent(value: unknown): FeishuCalendarEvent {
   const event = isRecord(value) ? value : {};
+  const reminderMinutes = readEventReminderList(event);
   return {
     id: readString(event.event_id) || readString(event.id),
     title: readString(event.summary) || readString(event.title),
@@ -314,7 +315,16 @@ function normalizeEvent(value: unknown): FeishuCalendarEvent {
     ...(isRecord(event.location) && typeof event.location.name === "string" ? { location: event.location.name } : {}),
     ...(typeof event.description === "string" ? { notes: event.description } : {}),
     ...(readString(event.recurrence) ? { recurrence: readString(event.recurrence) } : {}),
+    ...(reminderMinutes ? { reminderMinutes } : {}),
   };
+}
+
+// 只有来源明确给出空数组才确认没有提醒，其他无效值仍保留未知。
+function readEventReminderList(event: unknown): number[] | undefined {
+  if (!isRecord(event) || !Array.isArray(event.reminders)) return;
+  const minutes: unknown[] = event.reminders.map(value => isRecord(value) ? value.minutes : undefined);
+  if (!minutes.every((value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 525600)) return;
+  return [...new Set(minutes)];
 }
 
 // 从飞书创建/修改响应中读取事件对象。

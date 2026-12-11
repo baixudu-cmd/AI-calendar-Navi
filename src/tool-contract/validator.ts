@@ -1,3 +1,6 @@
+import { CALENDAR_RUNTIME_PROFILE } from "../config/clock-policy.js";
+import { validAppendNotesPatch, updatePatchNotes } from "../contract/update-notes.js";
+import type { BareClockEvidence } from "../state/prepared-tool.js";
 import {validClarificationMode,type ClarificationMode} from "../contract/clarification-mode.js";
 import {normalizeTimeBounds} from '../scheduler/time-bounds.js';
 import {normalizeExcludedWindowFields,type ExcludedWindow} from '../scheduler/excluded-windows.js';
@@ -16,6 +19,7 @@ import {resolveClarifyDraft,unqualifiedDraftFields,type ClarifyEventDraft} from 
 import type {
   CreateClarification,
   EventDraft,
+  EventUpdatePatch,
   EventQueryReference,
   RecurrenceRuleDraft,
   RecurrenceWeekday,
@@ -67,6 +71,9 @@ export type ToolScheduleItemChange = {
 };
 export type ToolTodoTarget = TodoTarget;
 export type ToolTodoPatch = TodoPatch;
+export type ToolUpdateTarget = ToolTargetReference | ContextEventReference;
+
+type ToolUpdateDraft = { target: ToolUpdateTarget; patch: EventUpdatePatch; adjustment?: TimeAdjustment };
 
 export type CalendarToolCall =
   | {toolName:'assistant.manage_memory';arguments:Omit<Extract<MemoryAction,{type:'manage_memory'}>,'type'>}
@@ -95,10 +102,10 @@ export type CalendarToolCall =
     }
   | { toolName: "calendar.list_events"; arguments: { date?: string; range?: { startDate: string; endDate: string }; forDecision?: boolean } }
   | { toolName: "calendar.analyze_schedule"; arguments: { date?: string; range?: { startDate: string; endDate: string } } }
-  | { toolName: "calendar.update_event"; arguments: { target: ToolTargetReference | ContextEventReference; patch: Partial<EventDraft>; adjustment?:TimeAdjustment } }
+  | { toolName: "calendar.update_event"; arguments: ToolUpdateDraft }
   | {
       toolName: "calendar.update_and_create_events";
-      arguments: { updates: Array<{ target: ToolTargetReference; patch: Partial<EventDraft> }>; events: EventDraft[] };
+      arguments: { updates: ToolUpdateDraft[]; events: EventDraft[] } | { recoveryId: string; target?: ToolUpdateTarget };
     }
   | {
       toolName: "calendar.propose_schedule";
@@ -156,6 +163,7 @@ export type ToolValidationResult =
 
 export type ToolValidationOptions = {
   sourceText?: string;
+  bareClockEvidence?: BareClockEvidence;
 };
 
 type ToolValidationFailure = Extract<ToolValidationResult, { ok: false }>;
@@ -434,7 +442,7 @@ function validateEventDraft(
   if (invalid) return fail("invalid_arguments", `参数格式不合法：${invalid}`);
   if (
     options.sourceText !== undefined &&
-    !hasStartTimeEvidence(value, options.sourceText) &&
+    !hasStartTimeEvidence(value,options.sourceText,{bareClockEvidence:options.bareClockEvidence}) &&
     !(guardOptions.allowSourceIdsTimeEvidence && hasSourceIds(value))
   ) {
     return fail("guard_rejected", "创建日程需要原文里的开始时间证据；如果是系统推荐时间，请改用 calendar.propose_schedule。");
@@ -475,9 +483,10 @@ function validateListEvents(value: Record<string, unknown>): ToolValidationResul
 }
 
 function validateUpdateEvent(value: Record<string, unknown>): ToolValidationResult {
+  if (isRecord(value.patch) && !validAppendNotesPatch(value.patch)) return fail("invalid_arguments", "追加备注需要明确文字，不能同时替换整段备注。");
   if(isRecord(value.patch)&&Object.entries(value.patch).some(([key,field])=>["location","notes"].includes(key)&&(typeof field!=="string"||field.length>2000)))return fail("invalid_arguments","地点或备注格式无效，尚未修改。");
   const contextTarget=isRecord(value.target)&&value.target.kind==='context_event'&&Object.keys(value.target).every(key=>['kind','ref'].includes(key))&&typeof value.target.ref==='string'&&/^event-ref:[a-f0-9]{24}$/.test(value.target.ref)?{kind:'context_event' as const,ref:value.target.ref}:undefined;
-  if(value.adjustment!==undefined){const adjustment=normalizeTimeAdjustment(value.adjustment);const target=contextTarget||(isRecord(value.target)?normalizeTarget(value.target):null);const patch=isRecord(value.patch)?normalizeEventDraft(value.patch):{};if(!adjustment||!target||value.patch!==undefined&&!isRecord(value.patch)||Object.keys(patch).some(key=>['date','startTime','endDate','endTime'].includes(key)))return fail('invalid_arguments','相对时间调整条件无效，尚未修改。');return {ok:true,call:{toolName:'calendar.update_event',arguments:{target,patch,adjustment}}};}
+  if(value.adjustment!==undefined){const adjustment=normalizeTimeAdjustment(value.adjustment);const target=contextTarget||(isRecord(value.target)?normalizeTarget(value.target):null);const patch=isRecord(value.patch)?updatePatchNotes(value.patch,normalizeEventDraft(value.patch)):{};if(!adjustment||!target||value.patch!==undefined&&!isRecord(value.patch)||Object.keys(patch).some(key=>['date','startTime','endDate','endTime'].includes(key)))return fail('invalid_arguments','相对时间调整条件无效，尚未修改。');return {ok:true,call:{toolName:'calendar.update_event',arguments:{target,patch,adjustment}}};}
   if (!isRecord(value.target) || !isRecord(value.patch)) {
     return fail("missing_arguments", "修改日程需要 target 和 patch。");
   }
@@ -489,26 +498,44 @@ function validateUpdateEvent(value: Record<string, unknown>): ToolValidationResu
   const invalid = invalidEventDateTime(value.patch, ["date", "endDate", "startTime", "endTime"]);
   if (invalid) return fail("invalid_arguments", `参数格式不合法：${invalid}`);
 
-  const patch = normalizeEventDraft(value.patch);
+  const patch = updatePatchNotes(value.patch, normalizeEventDraft(value.patch));
   if (!hasExecutablePatch(patch)) return fail("missing_arguments", "patch 没有可执行的修改内容。");
 
   return { ok: true, call: { toolName: "calendar.update_event", arguments: { target, patch } } };
 }
 
 function validateUpdateAndCreateEvents(value: Record<string, unknown>, options: ToolValidationOptions): ToolValidationResult {
+  // 旧组合的续办编号只接受原目标的消歧，所有其他步骤仍从服务端回执恢复。
+  if (value.recoveryId !== undefined) {
+    if (CALENDAR_RUNTIME_PROFILE === "standalone") return fail("invalid_arguments", "该入口的组合修改需要 updates 和 events。");
+    if (typeof value.recoveryId !== "string" || !/^update-create:[a-f0-9-]{36}$/.test(value.recoveryId)
+      || Object.keys(value).some(key => !["recoveryId", "target"].includes(key))) {
+      return fail("invalid_arguments", "组合续接编号无效，尚未执行。");
+    }
+    const check = value.target === undefined ? undefined : validateUpdateEvent({ target: value.target, patch: { location: "核对" } });
+    if (check && !check.ok) return check;
+    const target = check?.ok && check.call.toolName === "calendar.update_event" ? check.call.arguments.target : undefined;
+    return { ok: true, call: { toolName: "calendar.update_and_create_events", arguments: {
+      recoveryId: value.recoveryId,
+      ...(target ? { target } : {}),
+    } } };
+  }
+  if (value.target !== undefined) return fail("invalid_arguments", "新组合不能夹带旧选择编号，尚未执行。");
   if (!Array.isArray(value.updates)) return fail("missing_arguments", "组合修改需要 updates。");
   if (!Array.isArray(value.events)) return fail("missing_arguments", "组合修改需要 events。");
   if (value.updates.length < 1 || value.updates.length > 5) return fail("invalid_arguments", "组合修改一次只支持 1 到 5 个修改。");
   if (value.events.length < 1 || value.events.length > 5) return fail("invalid_arguments", "组合修改一次只支持 1 到 5 个新日程。");
 
-  const updates: Array<{ target: ToolTargetReference; patch: Partial<EventDraft> }> = [];
+  const updates: ToolUpdateDraft[] = [];
   for (const update of value.updates) {
     if (!isRecord(update)) return fail("invalid_arguments", "updates 里的每一项都必须是对象。");
     const normalized = validateUpdateEvent(update);
     if (!normalized.ok) return normalized;
     if (normalized.call.toolName !== "calendar.update_event") return fail("invalid_arguments", "updates 只能包含修改动作。");
-    if(normalized.call.arguments.target.kind==='context_event'||normalized.call.arguments.adjustment)return fail('guard_rejected','当前候选和相对调整请使用单独修改工具。');
-    updates.push({target:normalized.call.arguments.target,patch:normalized.call.arguments.patch});
+    if (CALENDAR_RUNTIME_PROFILE === "standalone" && (normalized.call.arguments.target.kind === "context_event" || normalized.call.arguments.adjustment)) {
+      return fail("guard_rejected", "当前候选和相对调整请使用单独修改工具。");
+    }
+    updates.push(normalized.call.arguments);
   }
 
   const events: EventDraft[] = [];
@@ -945,7 +972,7 @@ function isRecurrenceWeekday(value: unknown): value is RecurrenceWeekday {
   return value === "MO" || value === "TU" || value === "WE" || value === "TH" || value === "FR" || value === "SA" || value === "SU";
 }
 
-function hasExecutablePatch(value: Partial<EventDraft>): boolean {
+function hasExecutablePatch(value: EventUpdatePatch): boolean {
   return (
     isNonEmptyString(value.title) ||
     isNonEmptyString(value.date) ||
@@ -954,6 +981,7 @@ function hasExecutablePatch(value: Partial<EventDraft>): boolean {
     isNonEmptyString(value.endTime) ||
     typeof value.location === "string" ||
     typeof value.notes === "string" ||
+    typeof value.appendNotes === "string" ||
     value.reminderAtStart === true ||
     typeof value.reminderMinutes === "number" ||
     (Array.isArray(value.reminderMinutes) && value.reminderMinutes.some((item) => typeof item === "number"))
@@ -1000,6 +1028,6 @@ function fail(reason: ToolValidationFailureReason, message: string): ToolValidat
 }
 
 // 组合动作逐个经过同一工具校验；拒绝递归、隐式确认和扩大直接创建容量。
-function validateComposedTurn(value:Record<string,unknown>,options:ToolValidationOptions):ToolValidationResult{if(Object.keys(value).some(k=>k!=='steps')||!Array.isArray(value.steps)||!value.steps.length||value.steps.length>4)return fail('invalid_arguments','同一轮最多处理四项明确业务要求。');const actions:import('../contract/index.js').CalendarAction[]=[];let clarifying=false;for(const step of value.steps){if(!isRecord(step)||!['calendar.create_event','calendar.create_recurring_event','calendar.create_reminder','calendar.create_events','assistant.remember_todo','calendar.list_events','assistant.review_agenda','assistant.clarify'].includes(String(step.toolName)))return fail('guard_rejected','确认、删除和修改需使用各自的受控流程。');if(step.toolName==='assistant.clarify')clarifying=true;else if(clarifying)return fail('guard_rejected','待补事项需要连续放在本轮末尾，追问之后不能再执行其他操作。');const meta=getPreparedToolMetadata(step);const result=validateToolCall(step,meta?{...options,sourceText:meta.sourceText}:options);if(!result.ok)return result;const action=toolCallToCalendarAction(result.call);if(meta)setPreparedToolMetadata(action,meta);if(!COMPOSABLE_ACTIONS.has(action.type))return fail('guard_rejected','组合要求含不可执行步骤。');actions.push(action);}const checked=normalizeDialogueActionForTools(actions);return checked?{ok:true,call:{toolName:'assistant.compose_turn',arguments:{actions:checked}}}:fail('guard_rejected','组合要求重复或超过创建数量，尚未执行。');}
+function validateComposedTurn(value:Record<string,unknown>,options:ToolValidationOptions):ToolValidationResult{if(Object.keys(value).some(k=>k!=='steps')||!Array.isArray(value.steps)||!value.steps.length||value.steps.length>4)return fail('invalid_arguments','同一轮最多处理四项明确业务要求。');const actions:import('../contract/index.js').CalendarAction[]=[];let clarifying=false;for(const step of value.steps){if(!isRecord(step)||!['calendar.create_event','calendar.create_recurring_event','calendar.create_reminder','calendar.create_events','assistant.remember_todo','calendar.list_events','assistant.review_agenda','assistant.clarify'].includes(String(step.toolName)))return fail('guard_rejected','确认、删除和修改需使用各自的受控流程。');if(step.toolName==='assistant.clarify')clarifying=true;else if(clarifying)return fail('guard_rejected','待补事项需要连续放在本轮末尾，追问之后不能再执行其他操作。');const meta=getPreparedToolMetadata(step);const result=validateToolCall(step,meta?{...options,sourceText:meta.sourceText,bareClockEvidence:meta.bareClockEvidence}:options);if(!result.ok)return result;const action=toolCallToCalendarAction(result.call);if(meta)setPreparedToolMetadata(action,meta);if(!COMPOSABLE_ACTIONS.has(action.type))return fail('guard_rejected','组合要求含不可执行步骤。');actions.push(action);}const checked=normalizeDialogueActionForTools(actions);return checked?{ok:true,call:{toolName:'assistant.compose_turn',arguments:{actions:checked}}}:fail('guard_rejected','组合要求重复或超过创建数量，尚未执行。');}
 // 聚合校验不改变已验证动作；避免同一事项被两步重复提交。
 function normalizeDialogueActionForTools(actions:import('../contract/index.js').CalendarAction[]){let count=0;const seen=new Set<string>();for(const action of actions){const events=action.type==='create_events'?action.events:action.type==='create_event'||action.type==='create_recurring_event'?[action.event]:[];count+=events.length;if(count>5)return null;for(const event of events){const key=JSON.stringify([event.title,event.date,event.startTime]);if(seen.has(key))return null;seen.add(key);}}return actions;}

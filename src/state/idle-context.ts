@@ -2,6 +2,7 @@
 import type {ShortTermState} from './index.js';
 import {normalizeConversation} from './conversation.js';
 import {expiredOf,type ExpiredConfirmation} from './conversation-records.js';
+import {isWorkflowQuestion,reconcilePendingContext} from './pending-context.js';
 
 // 过期授权转为不能执行的公开草案记录，禁止恢复旧确认入口。
 export function expireIdleConfirmations(state:ShortTermState,now:number):ShortTermState{
@@ -24,5 +25,6 @@ export function expireIdleConfirmations(state:ShortTermState,now:number):ShortTe
   const normalized=normalizeConversation(context);if(normalized)next.conversation_context=normalized;
   delete next.pending_delete;delete next.pending_conflict;delete next.pending_schedule;delete next.pending_image_draft;
   delete next.last_event;delete next.recent_event_items;delete next.briefing_items;
-  return next;
+  if(next.pending_clarification && isWorkflowQuestion(next.pending_clarification)) delete next.pending_clarification;
+  return reconcilePendingContext(next,expiredAt);
 }

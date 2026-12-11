@@ -1,3 +1,4 @@
+import { settleContinuationOutcome } from '../state/continuation-outcome.js';
 // 创建结果未知时只读核对冻结意图；唯一新事实才能恢复，绝不补写未执行的后项。
 import type {CalendarAgentRequest,CalendarAgentResponse} from './types.js';
 import type {TurnReceipt} from '../state/turn-receipts.js';
@@ -38,15 +39,18 @@ export async function recoverCreateReceipt(input:CalendarAgentRequest,receipt:Tu
  for(const item of confirmed){
   const event=item.confirmed!;
   input.state.update({last_event:lastEventStateFromCalendarEvent(event)});
-  warning+=await synchronizeCalendarWrite({action:{type:'create_event',event:item.event},data:event,state:input.state,seedStore:input.seedStore,wechatReminderStore:input.wechatReminderStore,now:input.now,defaultLeads:recovery.defaultReminderLeadMinutes||input.defaultWechatReminderLeadMinutes||DEFAULT_WECHAT_REMINDER_LEAD_MINUTES});
+        warning += await synchronizeCalendarWrite({ action: { type: 'create_event', event: item.event }, data: event, state: input.state, seedStore: input.seedStore, wechatReminderStore: input.wechatReminderStore, now: input.now, timezone: input.timezone, presentation: input.presentation, defaultLeads: recovery.defaultReminderLeadMinutes || input.defaultWechatReminderLeadMinutes || DEFAULT_WECHAT_REMINDER_LEAD_MINUTES });
  }
  if(confirmed.length){const numbered=confirmed.map((item,i)=>briefingItemStateFromCalendarEvent(item.confirmed!,i+1));input.state.update({recent_event_items:numbered,briefing_items:numbered});}
  const attempted=recovery.items.filter(item=>item.attempted),complete=attempted.length>0&&attempted.every(item=>item.confirmed);
  input.state.update({turn_receipts:(input.state.snapshot().turn_receipts||[]).map(item=>item.id===receipt.id?{...item,createRecovery:recovery}:item)});
+    const unexecuted = recovery.items.filter(item => !item.attempted).length;
+    // 全部已核对的创建和其原追问一起保存；未提交后项或未知结果不能一并抹掉。
+    if (complete && unexecuted === 0)
+        settleContinuationOutcome(input.state, receipt.continuationId, { ok: true, calendarChanged: true, actionType: 'create_recovered' });
  await finishCreateReceipt(input,{id:receipt.id},complete?'complete':'uncertain');
  if(!complete&&!confirmed.length)return unresolved();
  const descriptions=confirmed.map(item=>`“${item.confirmed!.title}”（${item.confirmed!.start}—${item.confirmed!.end}）`);
- const unexecuted=recovery.items.filter(item=>!item.attempted).length;
  const pending=attempted.filter(item=>!item.confirmed).length;
  return {ok:complete&&unexecuted===0,calendarChanged:true,actionType:complete?'create_recovered':'rejected',requestId,reply:`我查到了${descriptions.join('、')}，已确认创建。${pending?`另有${pending}项仍待核对，没有重复创建。`:''}${unexecuted?`还有${unexecuted}项当时没有提交，本次没有补写。`:''}${warning}`,...(warning?{postWriteWarning:warning}:{}),createdEvents:confirmed.map(item=>({eventId:item.confirmed!.id,title:item.confirmed!.title,date:item.confirmed!.start.slice(0,10),startTime:item.confirmed!.start.slice(11,16)}))};
 }

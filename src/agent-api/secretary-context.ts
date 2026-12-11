@@ -30,11 +30,16 @@ async function loadWordHints(input:CalendarAgentRequest):Promise<BusinessWordHin
 export async function loadSecretaryContext(input:CalendarAgentRequest):Promise<SecretaryContext|undefined>{
  if(input.secretaryContext)return input.secretaryContext;
  if(!input.secretaryProfileSource&&!input.memoryDreamStore&&!input.businessVocabularySource&&!input.confirmedMemoryStore)return;
- let observations:Awaited<ReturnType<NonNullable<CalendarAgentRequest['memoryDreamStore']>['load']>>['observations']=[];
- try{observations=(await input.memoryDreamStore?.load())?.observations||[];}catch{console.warn('历史业务记录暂时不可读，本轮只用已有上下文。');}
- let profile;try{profile=await input.secretaryProfileSource?.load();}catch{console.warn('历史安排暂时不可读，本轮不推测习惯。');}
- profile ||= buildSecretaryProfile({events:[],observations,now:input.now||new Date().toISOString(),timezone:input.timezone||'Asia/Shanghai',coverage:{complete:false,sourceErrorCount:1}});
+    // 四份资料彼此独立，同时读取；拼装顺序仍按原来的资料优先级。
+    const [history, profileResult, hints, memory] = await Promise.all([
+        Promise.resolve().then(() => input.memoryDreamStore?.load()).catch(() => { console.warn('历史业务记录暂时不可读，本轮只用已有上下文。'); }),
+        Promise.resolve().then(() => input.secretaryProfileSource?.load()).catch(() => { console.warn('历史安排暂时不可读，本轮不推测习惯。'); }),
+        loadWordHints(input),
+        input.confirmedMemoryStore ? loadConfirmedMemoryContext(input.confirmedMemoryStore, { text: input.text, maxBytes: 2048 }) : undefined,
+    ]);
+    const observations = history?.observations || [];
+    const profile = profileResult || buildSecretaryProfile({ events: [], observations, now: input.now || new Date().toISOString(), timezone: input.timezone || 'Asia/Shanghai', coverage: { complete: false, sourceErrorCount: 1 } });
  const context=selectSecretaryContext({text:input.text,profile,observations,now:input.now||new Date().toISOString()});
- const withWords=attachWordHints(context,await loadWordHints(input));
- return input.confirmedMemoryStore?attachConfirmedMemory(withWords,await loadConfirmedMemoryContext(input.confirmedMemoryStore,{text:input.text,maxBytes:2048})):withWords;
+    const withWords = attachWordHints(context, hints);
+    return memory ? attachConfirmedMemory(withWords, memory) : withWords;
 }

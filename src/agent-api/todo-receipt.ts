@@ -1,23 +1,29 @@
 // 待办新增回执只描述实际保存的字段，不生成排期、不承诺提醒送达。
+import { naturalDateLabel } from '../reply/event-format.js';
+import { formatReplyDuration } from '../dialogue/reply-tone.js';
 import type {SeedLiteItem} from '../seed-lite/index.js';
 import type {RecurrenceRuleDraft} from '../contract/index.js';
 
 export type SeedCaptureReplyItem=Pick<SeedLiteItem,'title'|'targetDate'|'startTime'|'recurrence'|'reminderAt'|'reminderAtStart'|'durationMinutes'|'durationEstimated'|'priority'|'deadline'|'preferredWindow'|'splitAllowed'|'minBlockMinutes'|'status'>;
 
 // 新接口接收保存结果；旧调用方仍可只传标题。
-export function formatSeedCaptureReply(value:string|SeedCaptureReplyItem):string{
+export function formatSeedCaptureReply(value: string | SeedCaptureReplyItem, options: {presentation?: 'wechat'|'standalone'; now?: string; timezone?: string} = {}): string {
+  const wechat = options.presentation === 'wechat';
   const item:SeedCaptureReplyItem=typeof value==='string'?{title:value}:value;
   const details:string[]=[],window=item.preferredWindow?{morning:'上午',afternoon:'下午',evening:'晚上'}[item.preferredWindow]:'';
-  if(item.targetDate)details.push(`目标${dateLabel(item.targetDate)}${window}`);
+  if(item.targetDate && wechat) details.push((options.now ? naturalDateLabel(item.targetDate, options) : dateLabel(item.targetDate)) + window + '处理');
+  else if(item.targetDate)details.push(`目标${dateLabel(item.targetDate)}${window}`);
   else if(window)details.push(`${window}处理`);
   if(item.startTime&&!item.reminderAt&&!item.recurrence)details.push(`记录时间${item.startTime}`);
-  if(item.durationMinutes!==undefined)details.push(`${item.durationEstimated?'预计':'用时'}${item.durationMinutes}分钟`);
+  if(item.durationMinutes !== undefined && wechat) {
+    details.push((item.durationEstimated ? '预计需要' : '需要') + (formatReplyDuration(item.durationMinutes) || item.durationMinutes + '分钟'));
+  } else if(item.durationMinutes!==undefined) details.push(`${item.durationEstimated?'预计':'用时'}${item.durationMinutes}分钟`);
   if(item.deadline)details.push(`截至${dateLabel(item.deadline)}`);
   if(item.priority!==undefined)details.push({1:'优先处理',2:'普通优先级',3:'低优先级'}[item.priority]);
   if(item.splitAllowed===true)details.push('可拆开');
   else if(item.splitAllowed===false)details.push('一次做完');
   if(item.minBlockMinutes!==undefined&&item.splitAllowed!==false)details.push(`每段至少${item.minBlockMinutes}分钟`);
-  const title=item.title.trim(),base=`已记下待办：${title}${/[。！？!?]$/.test(title)?'':'。'}`;
+  const title=item.title.trim(),base=wechat ? '我先把“' + title + '”记在待办里。' : `已记下待办：${title}${/[。！？!?]$/.test(title)?'':'。'}`;
   const reminder=reminderLabel(item);
   return [base,details.length?details.join('，')+'。':'',reminder?`已记录提醒时间：${reminder}；尚未创建日历日程。`:'',item.status==='shelved'?'这项仍在搁置区。':''].filter(Boolean).join('\n');
 }

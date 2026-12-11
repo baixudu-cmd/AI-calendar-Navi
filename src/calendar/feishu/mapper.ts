@@ -65,16 +65,13 @@ export function mapUpdateEventPayload(patch: Partial<EventDraft>, timezone = DEF
 }
 
 function mapEventReminder(event: Partial<EventDraft>, defaultMinute?: number): { reminders?: Array<{ minutes: number }> } {
-  if (event.reminderAtStart) return { reminders: [{ minutes: 0 }] };
-  return mapReminderMinutes(event.reminderMinutes, defaultMinute);
-}
-
-function mapReminderMinutes(value: number | number[] | undefined, defaultMinute?: number): { reminders?: Array<{ minutes: number }> } {
-  if (value === undefined && defaultMinute === undefined) return {};
-  const effectiveValue = value === undefined ? defaultMinute : value;
-  const raw = Array.isArray(effectiveValue) ? effectiveValue : typeof effectiveValue === "number" ? [effectiveValue] : [];
-  const minutes = [...new Set(raw.filter((item) => Number.isInteger(item) && item > 0))].sort((a, b) => b - a).slice(0, 3);
-  return { reminders: minutes.map((minute) => ({ minutes: minute })) };
+  const atStart = event.reminderAtStart === true;
+  const configured = event.reminderMinutes ?? (atStart ? undefined : defaultMinute);
+  if (configured === undefined && !atStart) return {};
+  const raw = Array.isArray(configured) ? configured : configured === undefined ? [] : [configured];
+  const minutes = [...new Set(raw.filter(item => Number.isInteger(item) && item > 0))].sort((a, b) => b - a).slice(0, 3);
+  if (atStart) minutes.push(0);
+  return { reminders: minutes.map(minute => ({ minutes: minute })) };
 }
 
 // 把本地日期和时间转换为飞书需要的秒级 timestamp 字符串。

@@ -107,6 +107,14 @@ function allocate(task: RangePlanTask, free: Window[]): Window[] | null {
   return null;
 }
 
+// 时段受限的连续任务优先用稀缺空档，普通任务和可拆任务沿用原顺序。
+function countCandidateStarts(task: RangePlanTask, windows: Window[], occupied: Block[]): number {
+    if (task.splitAllowed || !(task.startTime || task.preferredDate || task.deadline ||
+        task.preferredStartTime || task.preferredEndTime || task.preferredWindow || task.excludedWindows?.length))
+        return Infinity;
+    const count = freeWindows(windows, occupied, 1).reduce((total, window) => total + Math.max(0, Math.floor(window.end - window.start) - task.durationMinutes + 1), 0);
+    return count || Infinity;
+}
 // 输出只复制业务元数据；每个分段都有编号和原任务标识，供确认端按整项核对。
 function itemOf(task: RangePlanTask, part: Window, index: number, count: number): RangePlanItem {
   const time = (minute: number) => `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
@@ -131,24 +139,126 @@ export function planRange(input: RangePlanInput): RangePlanResult {
     if (new Set(tasks.map(task => task?.id)).size !== tasks.length) throw new Error('任务编号重复，请先区分各项任务。');
     config = settings(input); occupied = busyBlocks(input.events, config.buffer);
   } catch (error) { const reason = error instanceof Error ? error.message : '规划输入还无法核对。'; return { ok: false, items, unscheduled: tasks.map(task => ({ taskId: task?.id || '', title: task?.title || '', reason })), assumptions: ['当前没有生成可确认方案，也没有写入日历。'] }; }
-  const assumptions = [`按${input.workStart ?? RANGE_PLAN_DEFAULTS.workStart}至${input.workEnd ?? RANGE_PLAN_DEFAULTS.workEnd}工作窗口、${config.weekdays.map(day=>['周日','周一','周二','周三','周四','周五','周六'][day]).join('、')}规划。`, `开始时刻按${config.step}分钟步长对齐，任务之间及任务与已有忙碌日程之间预留${config.buffer}分钟。`, '优先安排更紧急的事项；同样紧急时，先安排截止或指定日期更早的任务。', `只有明确允许的任务才拆分，未指定最小分段时按${RANGE_PLAN_DEFAULTS.minBlockMinutes}分钟处理；更短的任务保留完整时长。`, '本方案尚未写入日历，用户确认前需要核对最新占用。'];
-  const validated: Array<{ task: RangePlanTask; index: number }> = [];
+  const assumptions = [`按${input.workStart ?? RANGE_PLAN_DEFAULTS.workStart}至${input.workEnd ?? RANGE_PLAN_DEFAULTS.workEnd}工作窗口、${config.weekdays.map(day => ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][day]).join('、')}规划。`, `优先按${config.step}分钟对齐，排不下时按分钟核对空档。日程之间预留${config.buffer}分钟。`, '先按优先级和日期排。条件相同时，先排固定时间和空档较少的事项。', `只有明确允许的任务才拆分，未指定最小分段时按${RANGE_PLAN_DEFAULTS.minBlockMinutes}分钟处理；更短的任务保留完整时长。`, '本方案尚未写入日历，用户确认前需要核对最新占用。'];
+  const validated: Array<{ task: RangePlanTask; index: number; due: number; windows: Window[]; excluded: Block[]; candidates: number }> = [];
   // 先逐项验证，再排序；空对象等非法任务不能使其他任务在排序阶段抛错。
   for (const [index, task] of tasks.entries()) {
-    const problem = taskProblem(task);
-    if (problem) { unscheduled.push({ taskId: task?.id || '', title: task?.title || '', reason: problem }); continue; }
-    validated.push({ task, index });
+      const problem = taskProblem(task);
+      if (problem) {
+          unscheduled.push({ taskId: task?.id || '', title: task?.title || '', reason: problem });
+          continue;
+      }
+      const windows = taskWindows(task, config);
+      // 禁排窗口只约束本项任务，每一天都扣除，不能变成其他任务的公共占用。
+      const excluded = windows.flatMap(window => (task.excludedWindows || []).map(block => ({ start: window.midnight + clock(block.startTime)!, end: window.midnight + clock(block.endTime)! })));
+      const due = Math.min(dateMinute(task.deadline) ?? Infinity, dateMinute(task.preferredDate) ?? Infinity);
+      const candidates = countCandidateStarts(task, windows, [...occupied, ...excluded]);
+      validated.push({ task, index, due, windows, excluded, candidates });
   }
-  const ordered = validated.sort((a, b) => (a.task.priority ?? 2) - (b.task.priority ?? 2) || Math.min(dateMinute(a.task.deadline) ?? Infinity, dateMinute(a.task.preferredDate) ?? Infinity) - Math.min(dateMinute(b.task.deadline) ?? Infinity, dateMinute(b.task.preferredDate) ?? Infinity) || a.index - b.index);
-  for (const { task } of ordered) {
-    const windows = taskWindows(task, config);
-    // 禁排窗口只约束本项任务，每一天都扣除，不能变成其他任务的公共占用。
-    const excluded = windows.flatMap(window => (task.excludedWindows || []).map(block => ({start:window.midnight + clock(block.startTime)!,end:window.midnight + clock(block.endTime)!})));
-    const parts = allocate(task, freeWindows(windows, [...occupied,...excluded], task.startTime?1:config.step));
+  const ordered = validated.sort((a, b) => (a.task.priority ?? 2) - (b.task.priority ?? 2) ||
+      a.due - b.due ||
+      Number(Boolean(b.task.startTime)) - Number(Boolean(a.task.startTime)) ||
+      a.candidates - b.candidates ||
+      a.index - b.index);
+  for (const { task, windows, excluded } of ordered) {
+      const blocked = [...occupied, ...excluded];
+      const step = task.startTime ? 1 : config.step;
+      let parts = allocate(task, freeWindows(windows, blocked, step));
+      // 对齐只是首选；如果对齐后放不下，保留忙碌、缓冲等硬限制再按分钟查找。
+      if (!parts && step > 1)
+          parts = allocate(task, freeWindows(windows, blocked, 1));
     if (!parts) { unscheduled.push({ taskId: task.id, title: task.title, reason: unavailableReason(task, windows) }); continue; }
     items.push(...parts.map((part, index) => itemOf(task, part, index, parts.length)));
     occupied.push(...parts.map(part => ({ start: part.start - config.buffer, end: part.end + config.buffer })));
   }
   items.sort((a, b) => a.date.localeCompare(b.date) || a.startTime.localeCompare(b.startTime));
   return { ok: true, items, unscheduled, assumptions };
+}
+
+const WEEKDAYS: readonly string[] = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+export type SharedAvailabilityDay = {
+  day: string;
+  blocked: string[];
+  earliestStart?: string;
+  latestEnd?: string;
+  unavailable?: boolean;
+};
+
+export type SharedAvailability = {
+  durationMinutes: number;
+  workStart: string;
+  workEnd: string;
+  days: SharedAvailabilityDay[];
+};
+
+// 只接受本日内的有效时段，结束允许 24:00。
+function validBlockedPeriod(period: unknown): period is string {
+  if (typeof period !== 'string' || !/^\d{2}:\d{2}-\d{2}:\d{2}$/.test(period)) return false;
+  const left = clock(period.slice(0, 5));
+  const right = clock(period.slice(6), true);
+  return left !== null && right !== null && left < right;
+}
+
+// 只接收当天时间区间和有限天数，拒绝重复日期、混合日期格式和不完整的时段。
+export function normalizeSharedAvailability(value: unknown): SharedAvailability | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { durationMinutes, workStart, workEnd, days } = value as Record<string, unknown>;
+  if (typeof workStart !== 'string' || typeof workEnd !== 'string' || typeof durationMinutes !== 'number') return null;
+  const start = clock(workStart);
+  const end = clock(workEnd, true);
+  if (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > DAY ||
+    start === null || end === null || start >= end || !Array.isArray(days) || !days.length || days.length > 7) {
+    return null;
+  }
+  const normalized: SharedAvailabilityDay[] = [];
+  const seen = new Set<string>();
+  for (const entry of days as unknown[]) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const { day, blocked, earliestStart, latestEnd, unavailable } = entry as Record<string, unknown>;
+    if (typeof day !== 'string' || seen.has(day) || !Array.isArray(blocked)
+      || blocked.length > 96 || !blocked.every(validBlockedPeriod)) return null;
+    const weekly = WEEKDAYS.includes(day);
+    if (normalized.length ? weekly !== WEEKDAYS.includes(normalized[0].day) || !weekly && dateMinute(day) === null
+      : !weekly && dateMinute(day) === null) return null;
+    if (earliestStart !== undefined && (typeof earliestStart !== 'string' || clock(earliestStart) === null)
+      || latestEnd !== undefined && (typeof latestEnd !== 'string' || clock(latestEnd, true) === null)
+      || unavailable !== undefined && typeof unavailable !== 'boolean') return null;
+    normalized.push({ day, blocked, earliestStart, latestEnd, unavailable });
+    seen.add(day);
+  }
+  return { durationMinutes, workStart, workEnd, days: normalized };
+}
+
+// 把用户给的忙闲表当作临时占用计算，星期表仅映射到虚拟的一周。
+export function compareSharedAvailability(input: SharedAvailability): string {
+  const weekdayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  const days = [...input.days].sort((a, b) => WEEKDAYS.includes(a.day)
+    ? WEEKDAYS.indexOf(a.day) - WEEKDAYS.indexOf(b.day) : a.day.localeCompare(b.day));
+  for (const { day, blocked, earliestStart, latestEnd, unavailable } of days) {
+    if (unavailable) continue;
+    const workStart = earliestStart && earliestStart > input.workStart ? earliestStart : input.workStart;
+    const workEnd = latestEnd && latestEnd < input.workEnd ? latestEnd : input.workEnd;
+    if (workStart >= workEnd) continue;
+    const weekday = WEEKDAYS.indexOf(day);
+    const date = weekday >= 0 ? new Date(Date.UTC(1970, 0, 5 + weekday)).toISOString().slice(0, 10) : day;
+    const dayStart = dateMinute(date);
+    if (dayStart === null) continue;
+    const events = blocked.map((period, index) => {
+      const end = period.slice(6);
+      const endAt = end === '24:00'
+        ? new Date((dayStart + DAY) * 60000).toISOString().slice(0, 10) + ' 00:00'
+        : date + ' ' + end;
+      return { id: String(index), title: '已占用', start: date + ' ' + period.slice(0, 5), end: endAt };
+    });
+    const plan = planRange({
+      startDate: date, endDate: date, events, workStart, workEnd,
+      weekdays: [new Date(date).getUTCDay()], bufferMinutes: 0, stepMinutes: 1,
+      tasks: [{ id: 'shared', title: '共同空档', durationMinutes: input.durationMinutes }],
+    });
+    const item = plan.items[0];
+    if (item) return '按你给的时间表，' + (weekday >= 0 ? weekdayNames[weekday] : date)
+      + ' ' + item.startTime + '–' + (item.endDate ? '24:00' : item.endTime) + ' 大家都有空。';
+  }
+  return '按你给的时间表，没有够 ' + input.durationMinutes + ' 分钟的共同空档。';
 }

@@ -6,7 +6,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import type {CalendarAction} from '../contract/index.js';
 import type {CalendarAgentRequest,CalendarAgentResponse} from './types.js';
 import type {DialogueTrace,TurnOperation} from './dialogue-turn.js';
-import type {TurnReceipt} from '../state/turn-receipts.js';
+import {canEvictTurnReceipt,type TurnReceipt} from '../state/turn-receipts.js';
 // 使用稳定消息标识的摘要，不把外部超长编号写入状态合同。
 export function turnMessageKey(input:Pick<CalendarAgentRequest,'messageId'|'requestId'>):string{return createHash('sha256').update(input.messageId||input.requestId||'').digest('hex');}
 // 追问可能在旧兼容流程中补全为创建，因此只有纯查询组合可以省略写前回执。
@@ -18,7 +18,13 @@ export async function executeComposedTurn(input:CalendarAgentRequest,action:Extr
   if(!input.saveInteractionState)return {ok:false,reply:'暂时无法保存这轮处理进度，本次没有执行，请稍后再试。',actionType:'compose_turn',requestId};
   if(existing.length>=128&&existing.every(r=>r.status!=='complete'))return {ok:false,reply:'之前还有执行结果需要核对，本次没有执行新的组合安排。',actionType:'compose_turn',requestId};
   // 只淘汰已结束记录，未决结果不能因容量限制而失去防重放保护。
-  const keep=[...existing];while(keep.length>=128){const index=keep.findIndex(r=>r.status==='complete');if(index<0)break;keep.splice(index,1);}input.state.update({turn_receipts:keep});
+  const keep = [...existing];
+  while (keep.length >= 128) {
+    const index = keep.findIndex(item => canEvictTurnReceipt(item, keep));
+    if (index < 0) return {ok: false, reply: '之前还有组合进度需要核对，本次没有执行新的安排。', actionType: 'compose_turn', requestId};
+    keep.splice(index, 1);
+  }
+  input.state.update({turn_receipts:keep});
   setReceipt({id:'turn:'+randomUUID(),messageId:turnMessageKey({...input,requestId}),status:'executing',completedCount:0,operationCount:action.actions.length,createdAt:input.now||new Date().toISOString()});
   try{await input.saveInteractionState();}catch{input.state.update({turn_receipts:existing});return {ok:false,reply:'未能保存这轮进度，本次没有执行，请稍后再试。',actionType:'compose_turn',requestId};}
  }

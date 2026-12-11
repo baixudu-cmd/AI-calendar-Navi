@@ -3,10 +3,22 @@ import {instant,publicId} from './conversation-records.js';
 import {normalizeDecision,type EventDraft} from '../contract/index.js';
 import type {FeishuCalendarEvent} from '../calendar/feishu/types.js';
 import {calendarEventInterval} from '../calendar/time-interval.js';
+import {createHash} from 'node:crypto';
+import {normalizeUpdateAndCreateRecovery, UPDATE_CREATE_LIMITS, type UpdateAndCreateRecovery} from './update-and-create-recovery.js';
 export const MAX_TURN_RECEIPTS=128;
 export const CREATE_RECOVERY_LIMITS={pending:8,items:20,baseline:1000,bytes:65536} as const;
 export type CreateRecovery={items:Array<{event:EventDraft;attempted:boolean;confirmed?:FeishuCalendarEvent;postWriteWarning?:string}>;baselineIds:string[];defaultReminderLeadMinutes?:number[]};
-export type TurnReceipt={id:string;messageId:string;status:'executing'|'uncertain'|'complete';completedCount:number;operationCount:number;createdAt:string;createRecovery?:CreateRecovery};
+export type TurnReceipt={
+  id:string;
+  messageId:string;
+  status:'executing'|'uncertain'|'complete';
+  completedCount:number;
+  operationCount:number;
+  createdAt:string;
+  continuationId?:string;
+  createRecovery?:CreateRecovery;
+  updateAndCreateRecovery?:UpdateAndCreateRecovery;
+};
 // 恢复时只接受有界编号、明确时间及一致的执行计数；坏意图保留未知回执而不猜测。
 export function normalizeTurnReceipts(value:unknown):{receipts:TurnReceipt[];partial:boolean}{
  if(value===undefined)return {receipts:[],partial:false};
@@ -15,12 +27,32 @@ export function normalizeTurnReceipts(value:unknown):{receipts:TurnReceipt[];par
  for(const item of value){
   if(!item||typeof item!=='object'||Array.isArray(item)){partial=true;continue;}
   const v=item as Record<string,any>;
-  if(!id(v.id)||!id(v.messageId)||!['executing','uncertain','complete'].includes(String(v.status))||!instant(v.createdAt)||!count(v.completedCount)||!count(v.operationCount)||v.completedCount>v.operationCount){partial=true;continue;}
+  if(!id(v.id)||!id(v.messageId)||!['executing','uncertain','complete'].includes(String(v.status))||!instant(v.createdAt)||!count(v.completedCount,v.id)||!count(v.operationCount,v.id)||v.completedCount>v.operationCount){partial=true;continue;}
   const recovery=v.status==='complete'?undefined:normalizeCreateRecovery(v.createRecovery);
+  const combo=v.status==='complete'?undefined:normalizeUpdateAndCreateRecovery(v.updateAndCreateRecovery);
+  const validCombo = combo && v.operationCount === combo.action.updates.length + combo.action.events.length &&
+    v.completedCount < v.operationCount && (combo.activeIndex === undefined || combo.activeIndex === v.completedCount)
+    ? combo : undefined;
   if(v.createRecovery!==undefined&&v.status!=='complete'&&!recovery)partial=true;
-  receipts.push({id:v.id,messageId:v.messageId,status:v.status,completedCount:v.completedCount,operationCount:v.operationCount,createdAt:v.createdAt,...(recovery?{createRecovery:recovery}:{})});
+  if(v.updateAndCreateRecovery!==undefined&&v.status!=='complete'&&!validCombo)partial=true;
+  const continuationId = typeof v.continuationId === 'string' && v.continuationId.length > 0 &&
+    v.continuationId.length <= 210 && !/[\x00-\x1f\x7f]/.test(v.continuationId) ? v.continuationId : undefined;
+  receipts.push({
+    id:v.id,messageId:v.messageId,status:v.status,completedCount:v.completedCount,operationCount:v.operationCount,createdAt:v.createdAt,
+    ...(continuationId && {continuationId}), ...(recovery && {createRecovery:recovery}),
+    ...(validCombo && {updateAndCreateRecovery:validCombo}),
+  });
  }
- let bytes=0,pending=0;
+ let bytes=0,pending=0,comboBytes=0,comboPending=0;
+ for(const receipt of receipts){
+   if(!receipt.updateAndCreateRecovery)continue;
+   comboBytes+=Buffer.byteLength(JSON.stringify(receipt.updateAndCreateRecovery));
+   comboPending++;
+   if(comboPending>UPDATE_CREATE_LIMITS.pending||comboBytes>UPDATE_CREATE_LIMITS.bytes){
+     delete receipt.updateAndCreateRecovery;
+     partial=true;
+   }
+ }
  for(const receipt of receipts){if(receipt.createRecovery){bytes+=Buffer.byteLength(JSON.stringify(receipt.createRecovery));pending++;if(pending>CREATE_RECOVERY_LIMITS.pending||bytes>CREATE_RECOVERY_LIMITS.bytes){delete receipt.createRecovery;partial=true;}}}
  return {receipts:receipts.slice(-MAX_TURN_RECEIPTS),partial:partial||receipts.length>MAX_TURN_RECEIPTS};
 }
@@ -45,5 +77,16 @@ export function normalizeCreateRecovery(value:unknown):CreateRecovery|undefined{
 }
 // 消息编号不能包含控制字符、供应商地址、首尾空白或无限长内容。
 function id(value:unknown):value is string{return publicId(value)&&value.length<=200&&value.trim()===value;}
-// 组合操作合同最多四步，计数不能包含小数或隐式字符串。
-function count(value:unknown):value is number{return typeof value==='number'&&Number.isSafeInteger(value)&&value>=0&&value<=4;}
+// 组合修改与新建允许合计十步，其余组合沿用四步上限。
+function count(value:unknown, receiptId:string):value is number {
+  const limit = /^update-create:[a-f0-9-]{36}$/.test(receiptId) ? 10 : 4;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= limit;
+}
+
+// 父进度落盘前，保存当前步骤用于防重放的子回执。
+export function canEvictTurnReceipt(receipt:TurnReceipt, records:TurnReceipt[]):boolean {
+  if(receipt.status !== 'complete') return false;
+  return !records.some(parent => parent.status !== 'complete' &&
+    parent.updateAndCreateRecovery?.activeIndex === parent.completedCount &&
+    receipt.messageId === createHash('sha256').update(parent.id + ':' + parent.completedCount).digest('hex'));
+}

@@ -2,7 +2,7 @@
 
 import { naturalDateLabel, type CalendarEventFormatOptions } from "../reply/event-format.js";
 
-export type BusinessQuestionContext = CalendarEventFormatOptions & { title?: string; date?: string; startTime?: string; endTime?: string };
+export type BusinessQuestionContext = CalendarEventFormatOptions & { title?: string; date?: string; startTime?: string; endTime?: string; unqualifiedStartTime?: string; presentation?: "wechat" | "standalone" };
 
 export const SCOPE_DECLINE_REPLY = "我只处理日程、待办、提醒和一天规划。你可以告诉我需要安排什么。";
 
@@ -42,7 +42,7 @@ export function businessQuestionForMissing(fields: string[], context?: BusinessQ
     intent: "你想记下这件事，还是查询或修改已有安排？",
     briefingType: "你想看早报还是晚报？",
     confirmed: "请确认是否执行当前待确认的安排。",
-    optionNumber: "你想选择第几个推荐方案？",
+    optionNumber: context?.presentation === "wechat" ? "你想用哪一套时间安排？" : "你想选择第几个推荐方案？",
     durationMinutes: "这个事项需要多长时间？",
     preferredWindow: "你希望安排在哪个时段？",
     recurrence: "这个日程或提醒需要怎样重复？",

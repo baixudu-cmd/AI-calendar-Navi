@@ -29,6 +29,7 @@ export type ProactiveBriefingInput = {
   delivery?: ProactiveDelivery;
   seedStore?: SeedLiteStore;
   pendingState?: ShortTermState;
+  presentation?: 'wechat' | 'standalone';
   reminderLeadMinutes?: number;
 };
 
@@ -105,7 +106,7 @@ async function runDailyBriefing(input: ProactiveBriefingInput): Promise<Proactiv
   const events = sortEventsByStart(listed.data);
   const listedSeedItems = input.seedStore ? await input.seedStore.list() : [];
   const seedItems = await advanceWatchlistPullback({ seedStore: input.seedStore, seedItems: listedSeedItems, today: input.today });
-  const watchlistSection = formatWatchlistSection(input.pendingState, seedItems, input.today);
+  const watchlistSection = formatWatchlistSection(input, seedItems);
   if (events.length === 0 && seedItems.length === 0 && !watchlistSection) {
     const message = input.mode === "morning"
       ? `早报｜${formatCalendarDateLabel(targetDate)}\n今天没有日程。`
@@ -129,10 +130,14 @@ async function runDailyBriefing(input: ProactiveBriefingInput): Promise<Proactiv
   return { ok: true, mode: input.mode, sent: true, key, message, deliveryMode: delivery.mode };
 }
 
-function formatWatchlistSection(state: ShortTermState | undefined, seedItems: SeedLiteItem[], today: string): string {
-  const overview = buildStatusOverview({ state: { ...(state || {}), ...buildSeedLiteStatePatch(seedItems) }, seedItems, today });
+// 微信直接展示待补事项，独立入口继续提供原有报告分段。
+function formatWatchlistSection(input:ProactiveBriefingInput, seedItems:SeedLiteItem[]):string {
+  const overview = buildStatusOverview({
+    state:{...(input.pendingState || {}),...buildSeedLiteStatePatch(seedItems)},seedItems,
+    today:input.today,now:input.now,presentation:input.presentation,
+  });
   if (overview === "现在我这里没有挂起的待处理事项。") return "";
-  return ["待处理工作台：", overview].join("\n");
+  return input.presentation === 'wechat' ? overview : ["待处理工作台：", overview].join("\n");
 }
 
 async function runReminder(input: ProactiveBriefingInput): Promise<ProactiveBriefingResult> {

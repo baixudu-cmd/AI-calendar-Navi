@@ -6,32 +6,43 @@ import { filterWatchlistGroup } from "../watchlist-pullback/groups.js";
 import { buildConversationContext } from "../state/conversation.js";
 import {formatClarification} from "../reply/clarification.js";
 import { businessQuestionForMissing } from "../business-scope/index.js";
+import { formatBusinessMemoryLabel } from '../confirmed-memory/index.js';
+import { reconcilePendingContext } from '../state/pending-context.js';
+import { overviewPendingQuestions, type OverviewQuestion } from './pending-questions.js';
+import type { ReplyPresentation } from '../dialogue/reply-types.js';
 
 export type StatusOverviewInput = {
   state: ShortTermState;
   seedItems?: SeedLiteItem[];
   today?: string;
+  now?: string;
+  presentation?: ReplyPresentation;
 };
 
 const EMPTY_STATUS_REPLY = "现在我这里没有挂起的待处理事项。";
 
 // 生成“我现在记着什么”的只读说明，帮助用户理解当前待处理上下文。
 export function buildStatusOverview(input: StatusOverviewInput): string {
-  const allSeedItems = input.seedItems || input.state.seed_items || [];
+  const wechat = input.presentation === 'wechat';
+  const state = wechat ? reconcilePendingContext(input.state, input.now) : input.state;
+  const pendingQuestions = wechat ? overviewPendingQuestions(state, input.today) : undefined;
+  const allSeedItems = input.seedItems || state.seed_items || [];
   const seedItems = filterActiveSeedItems(allSeedItems);
   const seedSections = formatSeedWatchlist(seedItems);
   const sections = [
     formatGentlePullback(seedItems, input.today),
-    formatPendingClarification(input.state),
-    formatConfirmations(input.state),
+    pendingQuestions ? formatWechatQuestions(pendingQuestions) : formatPendingClarification(state),
+    formatConfirmations(state, wechat ? input.now : undefined, wechat),
+    wechat ? formatUncertainWork(state) : '',
+    wechat && isExpiredPlan(state, input.now) ? formatExpiredPlan(state) : '',
     ...seedSections,
   ].filter((section): section is string => Boolean(section));
   const shelvedHint = formatShelvedHint(allSeedItems);
-  const partialHint = buildConversationContext(input.state).partial ? "部分较早记录未进入本次上下文，请指定要核对的事项；不能据此认定所有事项已经处理完。" : "";
+  const partialHint = !wechat && buildConversationContext(state).partial ? "部分较早记录未进入本次上下文，请指定要核对的事项；不能据此认定所有事项已经处理完。" : "";
 
   if (sections.length === 0 && partialHint) return [EMPTY_STATUS_REPLY, partialHint, shelvedHint].filter(Boolean).join("\n");
   if (sections.length === 0) return shelvedHint ? `现在我这里没有活跃的待处理事项。\n${shelvedHint}` : EMPTY_STATUS_REPLY;
-  return [formatActiveSummary(input.state, seedItems), ...sections, partialHint, shelvedHint]
+  return [formatActiveSummary(state, seedItems, pendingQuestions, input.now), ...sections, partialHint, shelvedHint]
     .filter(Boolean)
     .join("\n");
 }
@@ -66,15 +77,53 @@ function formatPendingClarification(state: ShortTermState): string {
   return `- 待补信息：${title}${meta ? `（${meta}）` : ""}；${pending.responseMode ? formatClarification(pending) : businessQuestionForMissing(pending.missing)}`;
 }
 
-function formatConfirmations(state: ShortTermState): string {
+// 标签来自真实草案。如果缺标题，地点仍可明确这次要补什么。
+function formatWechatQuestions(active: OverviewQuestion[]): string {
+  return active.map(item => {
+    const question = item.status === 'uncertain' ? '写入结果还需要核对，请先查看日历。' :
+      formatClarification({ missing: item.missing, createDraft: item.draft, responseMode: item.responseMode }, { presentation: 'wechat' });
+    const title = item.draft.title?.trim(), location = item.draft.location?.trim();
+    const label = item.status === 'uncertain' && (title || location) ? '“' + (title || location) + '”：' :
+      !title && location ? '“' + location + '”的安排：' : '';
+    return '- ' + label + question;
+  }).join('\n');
+}
+
+// 执行中的方案、过期草案和待核对操作不再出现在确认入口。
+function formatConfirmations(state: ShortTermState, now?: string, wechat = false): string {
   const lines = [
-    formatPendingRangePlan(state),
+    wechat && (isExpiredPlan(state, now) || state.pending_plan?.status !== 'draft') ? '' : formatPendingRangePlan(state),
     formatPendingSchedule(state.pending_schedule),
     formatPendingDelete(state.pending_delete),
     formatPendingConflict(state),
+    wechat && state.pending_memory ? '记忆变更：' + (state.pending_memory.memory ?
+      formatBusinessMemoryLabel(state.pending_memory.memory) : '撤回上次选中的记忆') + '，尚未确认。' : '',
   ].filter(Boolean);
   if (lines.length === 0) return "";
   return ["- 待确认：", ...lines.map((line) => `  ${line}`)].join("\n");
+}
+
+// 比较保存的到期时间和本轮业务时刻。
+function isExpiredPlan(state: ShortTermState, now?: string): boolean {
+  return Boolean(state.pending_plan?.status === 'draft' && now && state.pending_plan.expiresAt <= Date.parse(now));
+}
+
+// 过期方案保留任务名，供用户重新发起安排。
+function formatExpiredPlan(state: ShortTermState): string {
+  return '原来的规划方案已过期，尚未写入日历：' + state.pending_plan?.tasks.map(task => task.title).join('、') + '。需要重新核对时间。';
+}
+
+// 未知写入结果单独列出，避免用户把核对理解为再次确认。
+function formatUncertainWork(state: ShortTermState): string {
+  const lines: string[] = [];
+  if (state.pending_plan && state.pending_plan.status !== 'draft') {
+    lines.push('原规划的执行结果还需要核对，已有' + state.pending_plan.completedCount + '段获得确认，请先查看日历，不要重复确认。');
+  }
+  if (state.pending_resolution?.status === 'uncertain') {
+    lines.push('“' + state.pending_resolution.candidates.map(item => item.title).join('、') + '”的改动结果还需要核对，请先查看日历。');
+  }
+  if (state.turn_receipts?.some(item => item.status !== 'complete')) lines.push('上次还有处理结果需要核对，我保留了执行记录，不会自动重做。');
+  return lines.join('\n');
 }
 
 // 每个候选都是尚未写入的互斥选择，沿用实际展示编号，不改动方案或事项顺序。
@@ -145,22 +194,36 @@ function parseReminderDate(value: string | undefined): string | undefined {
   return isDateText(date) ? date : undefined;
 }
 
-function formatActiveSummary(state: ShortTermState, seedItems: SeedLiteItem[]): string {
-  const counts = buildWatchlistCounts(state, seedItems);
+function formatActiveSummary(state: ShortTermState, seedItems: SeedLiteItem[], pendingQuestions?: OverviewQuestion[], now?: string): string {
+  const wechat = pendingQuestions !== undefined;
+  const counts = buildWatchlistCounts(state, seedItems, pendingQuestions, now);
   const parts = [
-    formatCount("待补信息", counts.pendingInfo),
+    formatCount(wechat ? "需要你补充信息" : "待补信息", counts.pendingInfo),
     formatCount("待确认", counts.pendingConfirm),
+    formatCount("需要重新安排", counts.expiredPlans),
+    counts.needsCheck ? "有结果需要核对" : "",
     formatCount("待安排", counts.pendingSchedule),
     formatCount("待提醒", counts.pendingReminder),
     formatCount("待推进", counts.pendingTodo),
   ].filter((item): item is string => Boolean(item));
+  if (wechat && counts.pendingInfo && parts.length === 1) return `还有 ${counts.pendingInfo} 件事需要你补充信息：`;
+  if (wechat) return `还有这些事没处理完：${parts.join("、")}。`;
   return `目前还有这些待处理事项：${parts.join("、")}。`;
 }
 
-function buildWatchlistCounts(state: ShortTermState, seedItems: SeedLiteItem[]) {
+// 微信总览的计数使用已经用于正文的可提示事项，排除过期方案与未知写入。
+function buildWatchlistCounts(state: ShortTermState, seedItems: SeedLiteItem[], questions?: OverviewQuestion[], now?: string) {
+  const expiredPlan = questions !== undefined && isExpiredPlan(state, now);
+  const pendingPlan = questions && (expiredPlan || state.pending_plan?.status !== 'draft') ? undefined : state.pending_plan;
   return {
-    pendingInfo: buildConversationContext(state).pending.length || (state.pending_clarification ? 1 : 0),
-    pendingConfirm: [state.pending_plan, state.pending_schedule, state.pending_delete, state.pending_conflict].filter(Boolean).length,
+    pendingInfo: questions ? questions.filter(item => item.status !== 'uncertain').length :
+      buildConversationContext(state).pending.length || (state.pending_clarification ? 1 : 0),
+    pendingConfirm: [pendingPlan, state.pending_schedule, state.pending_delete, state.pending_conflict,
+      questions ? state.pending_memory : undefined].filter(Boolean).length,
+    expiredPlans: expiredPlan ? 1 : 0,
+    needsCheck: Boolean(questions && (state.pending_plan && state.pending_plan.status !== 'draft' ||
+      state.pending_resolution?.status === 'uncertain' || state.turn_receipts?.some(item => item.status !== 'complete') ||
+      questions.some(item => item.status === 'uncertain'))),
     pendingReminder: seedItems.filter(isSeedLiteReminder).length,
     pendingSchedule: seedItems.filter((item) => !isSeedLiteReminder(item) && item.targetDate).length,
     pendingTodo: seedItems.filter((item) => !isSeedLiteReminder(item) && !item.targetDate).length,

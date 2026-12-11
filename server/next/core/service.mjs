@@ -181,7 +181,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         return action;
       };
       businessStarted = true;
-      result = await timing.measure('business', () => modules.api.handleCalendarAgentRequest({ text: input.text, messageId: input.messageId, requestId: turnKey, state, calendar, decisionClient: client, seedStore: stores.seedStore, wechatReminderStore: stores.reminderStore, memoryDreamStore: stores.dreamStore, confirmedMemoryStore: memoryStore, secretaryProfileSource: profileSource?.(scope), businessVocabularySource: vocabularySource?.(scope), saveInteractionState: save, now, timezone: target.timezone || 'Asia/Shanghai' }));
+      result = await timing.measure('business', () => modules.api.handleCalendarAgentRequest({ presentation: 'wechat', text: input.text, messageId: input.messageId, requestId: turnKey, state, calendar, decisionClient: client, seedStore: stores.seedStore, wechatReminderStore: stores.reminderStore, memoryDreamStore: stores.dreamStore, confirmedMemoryStore: memoryStore, secretaryProfileSource: profileSource?.(scope), businessVocabularySource: vocabularySource?.(scope), saveInteractionState: save, now, timezone: target.timezone || 'Asia/Shanghai' }));
       // 服务连接失败不意味着用户少说了条件，避免错误地要求用户重报安排。
       if (modelUnavailable && !result.ok && !result.calendarChanged && result.actionType === 'rejected') {
         result = { ...result, reply: '这会儿暂时没连上日程服务，之前的交代还在。你稍后再试就好。' };

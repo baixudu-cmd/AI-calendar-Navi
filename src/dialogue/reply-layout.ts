@@ -1,15 +1,21 @@
 // 服务端先组织不可省略的事实与追问，再接模型分析，避免同一回执重复显示。
 import type {DialogueReplyInput} from './reply-types.js';
-import {renderDialogueFacts,replyWarnings,withReplyWarnings} from './reply-render.js';
+import {canRenderCombinationReceipt, renderDialogueFacts, replyWarnings, successReceiptActions, withReplyWarnings} from './reply-render.js';
 export type DialogueLayout={before:string[];after:string[]};
 
 // 复杂写入保留原回执，普通写入使用真实字段；模型不能代替这部分确认。
 export function buildDialogueLayout(input:DialogueReplyInput):DialogueLayout{
- const extended=input.operations.some(op=>['create_recurring_event','create_and_clarify','create_and_propose_schedule','update_and_create_events','confirm_plan','confirm_schedule'].includes(op.type));
- let receipt=input.writes.length&&!extended?renderDialogueFacts({...input,actionTypes:[],operations:input.operations.filter(op=>['create_event','create_events','update_event'].includes(op.type)),queries:[],todos:[],state:{}}):'';
+ const successActions = successReceiptActions(input);
+ const extended = input.operations.some(op => ['create_recurring_event', 'create_and_clarify', 'create_and_propose_schedule', 'confirm_plan', 'confirm_schedule'].includes(op.type) ||
+   op.type === 'update_and_create_events' && (!successActions.has(op.type) || !canRenderCombinationReceipt(input)));
+ let receipt = input.writes.length && !extended ? renderDialogueFacts({
+   ...input, actionTypes: [], operations: input.operations.filter(op => successActions.has(op.type)), queries: [], todos: [], state: {},
+ }) : '';
  for(const warning of replyWarnings(input))receipt=receipt.replace(warning,'');
  const agenda=input.actionTypes.some(type=>['review_agenda','list_events'].includes(type))?renderDialogueFacts({...input,actionTypes:['review_agenda'],operations:input.operations.filter(op=>['review_agenda','list_events'].includes(op.type)),writes:[],fallbackReply:''}):'';
- const mandatory=input.operations.filter(op=>!['list_events','review_agenda','conversation_reply',...(!extended?['create_event','create_events','update_event']:[])].includes(op.type)).map(op=>op.reply);
+ const shownActions = !extended && (input.presentation !== 'wechat' || receipt.trim()) ? successActions : new Set<string>();
+ const mandatory = input.operations.filter(op => !['list_events', 'review_agenda', 'conversation_reply'].includes(op.type) &&
+   !shownActions.has(op.type)).map(op => op.reply);
  return {before:[receipt.trim(),agenda].filter(Boolean),after:mandatory.filter(Boolean)};
 }
 

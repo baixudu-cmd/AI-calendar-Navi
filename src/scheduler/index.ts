@@ -2,6 +2,8 @@ import {normalizeTimeBounds,withinTimeBounds} from './time-bounds.js';
 import {normalizeExcludedWindowFields,overlapsExcludedWindows,type ExcludedWindow} from './excluded-windows.js';
 // 排程推荐模块：只生成短期候选时间，不自动写日历。
 
+import { CALENDAR_RUNTIME_PROFILE } from "../config/clock-policy.js";
+import { hasCompleteCalendarList } from "../calendar/read-completeness.js";
 import type { CalendarAdapter } from "../calendar/action-executor.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
 import { calendarDayInterval, calendarEventInterval, calendarIntervalsOverlap, DEFAULT_EVENT_DURATION_MINUTES as DEFAULT_DURATION_MINUTES } from "../calendar/time-interval.js";
@@ -32,6 +34,7 @@ export type ScheduleProposalInput = {
   date: string;
   items: ScheduleProposalItemInput[];
   optionCount?: number;
+  notBefore?: string;
   preferences?: SchedulePreferences;
 };
 
@@ -57,7 +60,7 @@ export type ScheduleConfirmationItemChange = {
 };
 
 export type ScheduleConfirmationResult =
-  | { ok: true; action: { type: "create_event"; event: EventDraft } | { type: "create_events"; events: EventDraft[] }; completedSourceIds?: string[] }
+  | { ok: true; optionNumber: number; action: { type: "create_event"; event: EventDraft } | { type: "create_events"; events: EventDraft[] }; completedSourceIds?: string[] }
   | { ok: true; canceled: true }
   | { ok: false; message: string };
 
@@ -86,8 +89,10 @@ export async function proposeSchedule(input: ScheduleProposalInput): Promise<{ o
 
   const listed = await input.calendar.listEvents({ date: input.date });
   if (!listed.ok) return { ok: false, message: listed.message };
+  if (!hasCompleteCalendarList(listed)) return { ok: false, message: "这次未能读取完整日历，暂时无法推荐空档。" };
 
   const busy = listed.data.map((event) => readBusyBlock(event, input.date)).filter((block): block is TimeBlock => Boolean(block));
+  if (input.notBefore) busy.push({ startMinute: 0, endMinute: timeToMinutes(input.notBefore) });
   const options: PendingScheduleState["options"] = [];
   const seen = new Set<string>();
   const optionCount = input.optionCount || DEFAULT_OPTION_COUNT;
@@ -120,7 +125,9 @@ export function confirmSchedule(input: ScheduleConfirmationInput): ScheduleConfi
   if (!input.pendingSchedule) return { ok: false, message: "没有待确认的排程推荐。" };
   if (!input.confirmed) return { ok: true, canceled: true };
 
-  const optionNumber = input.optionNumber || 1;
+  const onlyOption = input.pendingSchedule.options.length === 1 ? input.pendingSchedule.options[0].optionNumber : undefined;
+  const optionNumber = CALENDAR_RUNTIME_PROFILE === "wechat" ? (input.optionNumber ?? onlyOption) : (input.optionNumber || 1);
+  if (optionNumber === undefined) return { ok: false, message: "你想选哪个？告诉我编号或开始时间就行。" };
   const option = input.pendingSchedule.options.find((candidate) => candidate.optionNumber === optionNumber);
   if (!option) return { ok: false, message: `没有找到第 ${optionNumber} 个推荐位。` };
 
@@ -139,8 +146,8 @@ export function confirmSchedule(input: ScheduleConfirmationInput): ScheduleConfi
 
   const sourceIds = uniqueStrings(completedSourceIds);
   const completed = sourceIds.length > 0 ? { completedSourceIds: sourceIds } : {};
-  if (events.length === 1) return { ok: true, action: { type: "create_event", event: events[0] }, ...completed };
-  return { ok: true, action: { type: "create_events", events }, ...completed };
+  if (events.length === 1) return { ok: true, optionNumber, action: { type: "create_event", event: events[0] }, ...completed };
+  return { ok: true, optionNumber, action: { type: "create_events", events }, ...completed };
 }
 
 export function formatScheduleProposalReply(pendingSchedule: PendingScheduleState): string {

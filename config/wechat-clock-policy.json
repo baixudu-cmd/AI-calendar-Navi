@@ -1,0 +1,12 @@
+{
+  "presentation": "wechat",
+  "ambiguousEarlyHours": [],
+  "colloquialAfternoonHours": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "explicit24HourLeadingZero": true
+}
