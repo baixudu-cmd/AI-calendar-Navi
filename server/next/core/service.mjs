@@ -1,5 +1,6 @@
 // 服务端统一日程入口：个人数据共享、会话分别续接、消息持久去重与写前领取。
 import { createHash, randomUUID } from 'node:crypto';
+import { WECHAT_CHECK_CALENDAR_REPLY } from '../legacy/reply/index.js';
 import { createCoreStores, createCoreMemoryStore } from './stores.mjs';
 import { createAgentDecisionClient } from '../agent/runner.mjs';
 import { restoreBindings, recoveryTarget, targetForAction, updateBindings } from './targets.mjs';
@@ -53,7 +54,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       const prior = await tx.get('operations', turnKey);
       if (prior) {
         if (prior.data.fingerprint && prior.data.fingerprint !== fingerprint) throw Error('同一消息编号不能用于不同内容');
-        if (prior.data.status !== 'queued') return { existing: prior.data.result || { ok: false, status: prior.data.status === 'historical' ? 'historical' : 'uncertain', reply: '这条消息已有处理记录，我没有重新执行。', messageId: input.messageId, conversationId: input.conversationId } };
+        if (prior.data.status !== 'queued') return { existing: prior.data.result || { ok: false, status: prior.data.status === 'historical' ? 'historical' : 'uncertain', reply: prior.data.status === 'historical' ? '这是一条旧消息。你可以发具体的日期，我帮你查现在的安排。' : WECHAT_CHECK_CALENDAR_REPLY, messageId: input.messageId, conversationId: input.conversationId } };
         await enqueueTurn(tx, turnKey, prior.data.acceptedSequence);
         return {};
       }
@@ -75,7 +76,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       if (prior?.data.status !== 'queued') {
         if (!prior) throw Error('消息尚未持久接收');
         if (prior.data.fingerprint !== fingerprint) throw Error('同一消息编号不能用于不同内容');
-        return { existing: prior.data.result || { ok: false, status: 'uncertain', messageId: input.messageId, conversationId: input.conversationId, reply: '这条消息仍在处理或核对中，我没有重复执行。' } };
+        return { existing: prior.data.result || { ok: false, status: 'uncertain', messageId: input.messageId, conversationId: input.conversationId, reply: WECHAT_CHECK_CALENDAR_REPLY } };
       }
       const lease = await tx.get('leases', 'core');
       if (lease?.data.until > Date.parse(now)) return { existing: { ok: true, status: 'queued', messageId: input.messageId, conversationId: input.conversationId, reply: '我已经收到这条补充，会接着上一条处理。' } };
@@ -84,7 +85,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       // 旧进程越过领取期限后只保留未知事实，不能让状态查询永远显示处理中。
       const abandoned = lease?.data.turnKey ? await tx.get('operations', lease.data.turnKey) : undefined;
       if (abandoned?.data.status === 'processing' && abandoned.data.generation === lease.data.generation) {
-        const result = { ok: false, status: 'uncertain', messageId: abandoned.data.messageId, conversationId: abandoned.data.conversationId, reply: '上次处理已经中断，我保留了记录，需要先核对结果，避免重复安排。' };
+        const result = { ok: false, status: 'uncertain', messageId: abandoned.data.messageId, conversationId: abandoned.data.conversationId, reply: WECHAT_CHECK_CALENDAR_REPLY };
         await tx.put('operations', abandoned.id, { ...abandoned.data, status: 'uncertain', result, completedAt: now }, { expectedRevision: abandoned.revision });
         if (!await tx.get('messages', 'reply_' + abandoned.id)) await tx.put('messages', 'reply_' + abandoned.id, { role: 'assistant', conversationId: abandoned.data.conversationId, messageId: abandoned.data.messageId, text: result.reply, at: now, status: 'uncertain' });
       }
@@ -128,7 +129,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       state = modules.state.createShortTermStateStore(effectiveSessionState(modules, session?.data, now));
       const originalState = state.snapshot(), bindings = restoreBindings(session?.data, originalState);
       target = await calendarDirectory.getDefaultTarget(scope);
-      if (!target) throw Object.assign(Error('请先连接日历并选择默认写入目标'), { code: 'CALENDAR_REQUIRED' });
+      if (!target) throw Object.assign(Error('先连接日历，选一下新日程要记到哪里。'), { code: 'CALENDAR_REQUIRED' });
       const defaultTarget = target, recovery = recoveryTarget(originalState, bindings), adapters = new Map();
       let deciding = false;
       if (recovery.target) target = recovery.target;
@@ -165,7 +166,22 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       const inputOrigin = { type: input.inputMode || 'text', captureRequested: input.captureRequested === true };
       // 在执行时读个人默认档，已接收的消息仍沿用原指纹，重投不会被误判成新交代。
       const mode = input.mode && input.mode !== 'auto' ? input.mode : upstreamComplete?.decisionMode || 'auto';
-      const client = decisionFactory ? decisionFactory({ ...input, modules, calendar, ...stores, memoryStore, focus }) : createAgentDecisionClient({ modules, complete: turnComplete, calendar, seedStore: stores.seedStore, memoryStore, mode, focus, inputOrigin, onTrace: trace=>{if(trace.code==='FOCUS_RESTRICTED'){focusSelectionRejected=true;focusBlockedOperation=trace.focusOperation;}input.onTrace?.(trace);}, beforeRead: () => assertLease(scope, generation, input.authorization, true) });
+      // 诊断仅记录固定失败类别和次数，不输出用户原话、模型正文或日程资料。
+      const onTrace = trace => {
+        if (trace.code === 'FOCUS_RESTRICTED') {
+          focusSelectionRejected = true;
+          focusBlockedOperation = trace.focusOperation;
+        }
+        if (trace.event === 'reply_parse_failed') {
+          console.warn(JSON.stringify({ event: 'navi_reply_parse_failed', turnId: key([scope, turnKey]),
+            code: trace.code, attempt: trace.attempt, retrying: trace.retrying }));
+        }
+        input.onTrace?.(trace);
+      };
+      const client = decisionFactory
+        ? decisionFactory({ ...input, modules, calendar, ...stores, memoryStore, focus })
+        : createAgentDecisionClient({ modules, complete: turnComplete, calendar, seedStore: stores.seedStore, memoryStore,
+            mode, focus, inputOrigin, onTrace, beforeRead: () => assertLease(scope, generation, input.authorization, true) });
       for (const [method, phase] of [['replyToTurn', 'reply'], ['analyzeSchedule', 'analysis']]) if (typeof client[method] === 'function') {
         const call = client[method].bind(client); client[method] = (...args) => timing.measure(phase, () => call(...args));
       }
@@ -184,7 +200,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       result = await timing.measure('business', () => modules.api.handleCalendarAgentRequest({ presentation: 'wechat', text: input.text, messageId: input.messageId, requestId: turnKey, state, calendar, decisionClient: client, seedStore: stores.seedStore, wechatReminderStore: stores.reminderStore, memoryDreamStore: stores.dreamStore, confirmedMemoryStore: memoryStore, secretaryProfileSource: profileSource?.(scope), businessVocabularySource: vocabularySource?.(scope), saveInteractionState: save, now, timezone: target.timezone || 'Asia/Shanghai' }));
       // 服务连接失败不意味着用户少说了条件，避免错误地要求用户重报安排。
       if (modelUnavailable && !result.ok && !result.calendarChanged && result.actionType === 'rejected') {
-        result = { ...result, reply: '这会儿暂时没连上日程服务，之前的交代还在。你稍后再试就好。' };
+        result = { ...result, reply: '这会儿没连上日程服务。刚才这条我留着了，稍后可以接着说。' };
         const context = state.snapshot().conversation_context, last = context?.turns.at(-1);
         if (last?.id === input.messageId) state.update({ conversation_context: { ...context, turns: [...context.turns.slice(0, -1), { ...last, assistantText: result.reply }] } });
         // 决策尚未形成动作时也保存失败交代，下一句可以引用原话，但不会获得任何写入授权。
@@ -203,7 +219,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       result = { ...json(result), status: 'complete', messageId: input.messageId, conversationId };
       }
     } catch (error) {
-      result = { ok: false, status: businessStarted ? 'uncertain' : 'failed', code: error.code || 'TURN_INCOMPLETE', messageId: input.messageId, conversationId, reply: error.code === 'CALENDAR_REQUIRED' ? error.message : '这次处理没有完整结束，我保留了记录；请先核对上次结果，避免重复安排。' };
+      result = { ok: false, status: businessStarted ? 'uncertain' : 'failed', code: error.code || 'TURN_INCOMPLETE', messageId: input.messageId, conversationId, reply: error.code === 'CALENDAR_REQUIRED' ? error.message : businessStarted ? WECHAT_CHECK_CALENDAR_REPLY : '刚才这条还没开始处理。你可以再发一次。' };
     }
     // 实际结果保存失败时保留processing记录，不能伪造已完成回执。
     await timing.measure('receipt.save', () => repository.transaction(scope, async tx => {
@@ -244,12 +260,12 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         // 处理完成可能恰好发生在两次读取之间，先核对已提交的回执再判断中断。
         const latest = await repository.read(scope, 'operations', row.id);
         if (latest?.data.result && !['queued', 'processing'].includes(latest.data.status)) return json(latest.data.result);
-        return { ok: false, status: 'uncertain', conversationId, messageId, reply: '上次处理已经中断，我保留了记录，需要先核对结果，避免重复安排。' };
+        return { ok: false, status: 'uncertain', conversationId, messageId, reply: WECHAT_CHECK_CALENDAR_REPLY };
       }
     }
-    if (['queued', 'processing'].includes(row.data.status)) return { ok: true, status: 'pending', conversationId, messageId, reply: '我还在处理这条交代，请稍等。' };
+    if (['queued', 'processing'].includes(row.data.status)) return { ok: true, status: 'pending', conversationId, messageId, reply: '我还在处理刚才那条，稍等一下。' };
     if (row.data.result) return json(row.data.result);
-    return { ok: false, status: row.data.status === 'historical' ? 'historical' : 'uncertain', conversationId, messageId, reply: '这条消息的结果还需要核对，我没有重新执行。' };
+    return { ok: false, status: row.data.status === 'historical' ? 'historical' : 'uncertain', conversationId, messageId, reply: row.data.status === 'historical' ? '这是一条旧消息。你可以发具体的日期，我帮你查现在的安排。' : WECHAT_CHECK_CALENDAR_REPLY };
   }
 
   // 状态供各端直接显示，未排待办和未确认事项分别返回。

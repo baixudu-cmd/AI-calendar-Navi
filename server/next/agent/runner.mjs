@@ -224,7 +224,12 @@ function confirmsPendingDeletion(clauses, deletionClauses, pending, itemNumbers)
 
 // 每轮创建独立SDK实例与预算，避免把其他用户或其他请求留在进程级Agent里。
 export function createAgentDecisionClient({ modules, complete, calendar, seedStore, memoryStore, mode = 'auto', focus = {mode:'all',revision:0}, inputOrigin = { type: 'text', captureRequested: false }, limits = {}, onTrace = () => {}, signal, beforeRead = async () => {} }) {
-  const transport = textTransport(focus.mode==='all'?complete:payload=>complete({...payload,messages:[{role:'system',content:focusInstructions(focus)},...payload.messages]}));
+  const completeInFocus = focus.mode === 'all' ? complete : (payload, options) => complete({
+    ...payload, messages: [{ role: 'system', content: focusInstructions(focus) }, ...payload.messages],
+  }, options);
+  const transport = textTransport(completeInFocus);
+  let replySignal;
+  let formatRepairAvailable = true;
   return {
     async decide(request) {
       const budget = { reads: 0, maxReads: limits.maxReads ?? 4 };
@@ -491,7 +496,23 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       const hasHistory = Boolean(request.state.conversation_context?.turns.length);
       const contextualAnswer = hasHistory && request.actionTypes.some(type => ['conversation_reply', 'status_overview', 'analyze_schedule'].includes(type));
       const complex = contextualAnswer || request.operations.length >= policy.complexOperations || request.events.length >= policy.largeAgendaEvents;
-      return modules.reply.composeDialogueReply(request, { model: complex ? 'navi-thinking' : 'navi-fast', transport });
+      // 同一轮的格式修复和补查后的回复共享截止时间，格式修复最多领取一次。
+      if (!replySignal) {
+        const deadline = AbortSignal.timeout(limits.replyTimeoutMs ?? 55_000);
+        replySignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      }
+      const replyTransport = textTransport(payload => completeInFocus(payload, { signal: replySignal }));
+      return modules.reply.composeDialogueReply(request, {
+        model: complex ? 'navi-thinking' : 'navi-fast',
+        transport: replyTransport,
+        signal: replySignal,
+        claimFormatRepair() {
+          if (!formatRepairAvailable) return false;
+          formatRepairAvailable = false;
+          return true;
+        },
+        onTrace,
+      });
     },
     analyzeSchedule: request => modules.analysis.analyzeSchedule(request, { model: 'navi-thinking', transport }),
   };

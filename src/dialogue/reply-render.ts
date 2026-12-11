@@ -2,6 +2,7 @@
 import { calendarEventInterval } from '../calendar/time-interval.js';
 import { SCOPE_DECLINE_REPLY, businessQuestionForMissing } from '../business-scope/index.js';
 import { naturalDateLabel, formatCalendarEventDetail, formatCalendarQueryLabel } from '../reply/event-format.js';
+import { formatCreatedEventList, formatVerifiedCalendarReceipt, WECHAT_CHECK_CALENDAR_REPLY, WECHAT_EXPIRED_PLAN_REPLY } from '../reply/index.js';
 import { projectDialogueFacts } from './reply-facts.js';
 import { participantLookup } from './participant-query.js';
 import type { DialogueReplyInput, ReplyFact, ReplyProjection } from './reply-types.js';
@@ -26,6 +27,7 @@ export function canRenderCombinationReceipt(input: DialogueReplyInput): boolean 
   let creates = 0;
   const ids = new Set<string>();
   const receipts: string[] = [];
+  const wechatReceipts: string[] = [];
   for (const write of input.writes) {
     const event = write.event;
     if (!write.ok || !event || typeof event.id !== 'string' || !event.id || ids.has(event.id) ||
@@ -37,10 +39,11 @@ export function canRenderCombinationReceipt(input: DialogueReplyInput): boolean 
       creates++;
     } else return false;
     ids.add(event.id);
-    receipts.push((write.kind === 'update' ? '已修改' : '已新增') + '日程：\n' + formatCalendarEventDetail(event));
+    receipts.push(formatVerifiedCalendarReceipt(write.kind, event));
+    wechatReceipts.push(formatVerifiedCalendarReceipt(write.kind, event, input));
   }
-  const expected = receipts.join('\n\n');
-  return updates > 0 && creates > 0 && operation.reply === expected && (!input.fallbackReply || input.fallbackReply === expected);
+  const expected = [receipts.join('\n\n'), wechatReceipts.join('\n\n')];
+  return updates > 0 && creates > 0 && expected.some(reply => operation.reply === reply && (!input.fallbackReply || input.fallbackReply === reply));
 }
 
 // 只借用已成功删除日程的旧快照，不能用它推断当前占用。
@@ -77,11 +80,17 @@ function requiresOriginal(input: DialogueReplyInput): boolean {
   const knownReceipts = new Set(input.writes.flatMap(write => {
     const event = write.kind === 'delete' ? deletedEvent(write) : write.ok ? write.event : undefined;
     const verb = write.kind === 'create' ? '已新增' : write.kind === 'update' ? '已修改' : '已删除';
-    return event ? [`${verb}日程：\n${formatCalendarEventDetail(event)}`] : [];
+    if (!event) return [];
+    const known = [`${verb}日程：\n${formatCalendarEventDetail(event)}`];
+    if (write.kind === 'update' || write.kind === 'create') known.push(formatVerifiedCalendarReceipt(write.kind, event, input));
+    return known;
   }));
   if (combination) knownReceipts.add(input.operations[0].reply);
   const created = input.writes.filter(write => write.ok && write.kind === 'create' && write.event).map(write => write.event!);
-  if (created.length) knownReceipts.add(`已新增 ${created.length} 个日程：\n${created.map((event, index) => `${index + 1}. ${formatCalendarEventDetail(event)}`).join('\n')}`);
+  if (created.length) {
+    knownReceipts.add(formatCreatedEventList(created));
+    knownReceipts.add(formatCreatedEventList(created, input));
+  }
   const deleted = input.writes.map(deletedEvent).filter(event => event !== undefined);
   for (const event of deleted) knownReceipts.add('已删除日程：\n' + formatCalendarEventDetail(event, { details: true }));
   if (deleted.length) {
@@ -144,7 +153,12 @@ function pendingLines(facts: ReplyProjection, input: DialogueReplyInput): string
   for (const pending of facts.pending) {
     if(onlyCurrentQuestion&&currentDraft&&(pending.title!==currentDraft.title||pending.date!==currentDraft.date))continue;
     if (!pending.title) continue;
-    if (pending.status === 'expired') { lines.push(`“${pending.title}”原来的确认已过期，需要重新核对后才能安排。`); continue; }
+    if (pending.status === 'expired') {
+      lines.push(input.presentation === 'wechat'
+        ? `“${pending.title}”原来的确认已过期。发一下这场的新时间，我再查日历。`
+        : `“${pending.title}”原来的确认已过期，需要重新核对后才能安排。`);
+      continue;
+    }
     if (pending.status === 'uncertain') { lines.push(`“${pending.title}”的写入结果还需要核对，不能重复提交。`); continue; }
     if (input.actionTypes.some(type => ['clarify', 'create_and_clarify'].includes(type)) && pending.missing?.length) {
       lines.push(businessQuestionForMissing(pending.missing, { ...pending, now: input.now, timezone: input.timezone }));
@@ -161,8 +175,8 @@ function pendingLines(facts: ReplyProjection, input: DialogueReplyInput): string
   }
   if (!onlyCurrentQuestion&&facts.plan) {
     const plan = facts.plan;
-    if (plan.status !== 'draft') lines.push('当前规划正在执行或写入结果还需要核对，请先查询日历，不要重复确认。');
-    else if (plan.expired) lines.push('原规划草案已经过期，需要重新核对，不能直接按旧方案确认。');
+    if (plan.status !== 'draft') lines.push(input.presentation === 'wechat' ? WECHAT_CHECK_CALENDAR_REPLY : '当前规划正在执行或写入结果还需要核对，请先查询日历，不要重复确认。');
+    else if (plan.expired) lines.push(input.presentation === 'wechat' ? WECHAT_EXPIRED_PLAN_REPLY : '原规划草案已经过期，需要重新核对，不能直接按旧方案确认。');
     else if (plan.items.length || plan.unscheduled.length) lines.push(`另有待确认的规划，尚未写入日历：\n${plan.items.map(item => detail(item, input)).join('\n')}${plan.unscheduled.length ? '\n还没有排下：' + plan.unscheduled.map(item => `${item.title}（${item.reason}）`).join('、') : ''}`);
   }
   return lines;
@@ -209,7 +223,8 @@ function renderCalendarFacts(input: DialogueReplyInput): string {
         } else if (write.kind === 'update' && write.changedFields) {
           lines.push(formatUpdatedFields(write.changedFields, event, input, input.writes[index].beforeEvent));
         } else {
-          lines.push(finishSentence((write.kind === 'create' ? '记下了' : '已改好') + '：' + detail(event, input)));
+          lines.push(input.presentation === 'wechat' ? formatVerifiedCalendarReceipt(write.kind, { id: '', ...event }, input)
+            : finishSentence((write.kind === 'create' ? '记下了' : '已改好') + '：' + detail(event, input)));
         }
       }
     }

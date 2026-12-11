@@ -37,7 +37,7 @@ import { normalizeExplicitWeekdayCreateDates } from "../calendar/weekday-guard.j
 import { protectIncomingMessage } from "../entry/index.js";
 import { runDecisionLoop } from "../loop/index.js";
 import { formatCalendarEventLine, formatUnchangedUpdateReply } from "../reply/event-format.js";
-import { buildActionReply } from "../reply/index.js";
+import { buildActionReply, WECHAT_CHECK_CALENDAR_REPLY } from "../reply/index.js";
 import { buildSettingsSummary } from "../settings-summary/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import { briefingItemStateFromCalendarEvent, lastEventStateFromCalendarEvent } from "../state/calendar-event.js";
@@ -110,7 +110,7 @@ export async function handleCalendarAgentRequest(input: CalendarAgentRequest) : 
         }
     }
     catch {
-        recoveryReply='上次结果暂时未能完整核对，我保留了记录，没有重复执行。';
+        recoveryReply = input.presentation === 'wechat' ? WECHAT_CHECK_CALENDAR_REPLY : '上次结果暂时未能完整核对，我保留了记录，没有重复执行。';
         console.warn('自动只读核对未完成，保留未知记录。');
     }
     try {
@@ -119,7 +119,14 @@ export async function handleCalendarAgentRequest(input: CalendarAgentRequest) : 
     catch {
         const type = trace.action?.type, mayHaveChanged = !!type && !['list_events', 'review_agenda', 'analyze_schedule', 'conversation_reply', 'compare_availability', 'clarify', 'status_overview', 'settings_summary', 'daily_briefing', 'scope_decline'].includes(type);
         console.warn('日程请求未获完整结果，保留现有业务状态。');
-        result={ok:false,actionType:type||'rejected',requestId,...(mayHaveChanged?{calendarChanged:true}:{}),reply:mayHaveChanged?'这次处理的结果还需要核对，请先查看实际日历或待办，不要重复提交。':type?'这次没有完整读到安排，暂时无法确认，请稍后再试。':'这次暂时没能整理你的要求，请稍后再试；我保留了之前的事项。'};
+        const unchangedReply = type
+            ? '这次没能读全日历，稍后可以再查一次。'
+            : '刚才这条我没处理完，你可以再发一次。';
+        const reply = input.presentation === 'wechat'
+            ? mayHaveChanged ? WECHAT_CHECK_CALENDAR_REPLY : unchangedReply
+            : mayHaveChanged ? '这次处理的结果还需要核对，请先查看实际日历或待办，不要重复提交。'
+              : type ? '这次没有完整读到安排，暂时无法确认，请稍后再试。' : '这次暂时没能整理你的要求，请稍后再试；我保留了之前的事项。';
+        result = {ok:false,actionType:type||'rejected',requestId,...(mayHaveChanged?{calendarChanged:true}:{}),reply};
     }
     if (trace.cleanupWindow) bindClearanceToPreviews(input.state,beforeRequest,trace.cleanupWindow);
     try {
@@ -501,7 +508,8 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
       });
       return { ok: true, reply: repairedDraft.message, actionType: "clarify", requestId };
     }
-        return { ok: true, reply: buildActionReply(loopResult.action,undefined,input.decisionClient.replyToTurn?{contextual:true,natural:true,now:input.now,timezone:input.timezone}:{}), actionType: "clarify", requestId };
+        const contextual = input.presentation === 'wechat' || Boolean(input.decisionClient.replyToTurn);
+        return { ok: true, reply: buildActionReply(loopResult.action, undefined, { contextual, natural: contextual, now: input.now, timezone: input.timezone, presentation: input.presentation }), actionType: "clarify", requestId };
     }
     if (loopResult.action.type === "request_delete_event") {
     const pendingDelete = await resolvePendingDelete(loopResult.action, input.state, input.calendar,{now:input.now,timezone:input.timezone});
@@ -580,7 +588,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     });
   }
     if(loopResult.action.type==="plan_range"){const result=await proposeRangePlan({action:loopResult.action,state:input.state,calendar:input.calendar,seedStore:input.seedStore,now:input.now,timezone:input.timezone});return {...result,requestId};}
-    if(loopResult.action.type==="confirm_plan"){const result=await confirmRangePlan({action:loopResult.action,state:input.state,calendar:input.calendar,seedStore:input.seedStore,now:input.now,timezone:input.timezone,save:input.saveInteractionState,execute:event=>executeCalendarAgentAction({action:{type:"create_event",event},input,requestId,sourceText:protectedInput.message.text,confirmedRangePlan:true})});return {...result,requestId};}
+    if(loopResult.action.type==="confirm_plan"){const result=await confirmRangePlan({action:loopResult.action,state:input.state,calendar:input.calendar,seedStore:input.seedStore,now:input.now,timezone:input.timezone,presentation:input.presentation,save:input.saveInteractionState,execute:event=>executeCalendarAgentAction({action:{type:"create_event",event},input,requestId,sourceText:protectedInput.message.text,confirmedRangePlan:true})});return {...result,requestId};}
     if (loopResult.action.type === "propose_schedule") {
     const scheduleAction = await resolveScheduleTodoTargets(loopResult.action, input.seedStore, input.state);
     if (!scheduleAction.ok) {
@@ -1067,7 +1075,9 @@ async function executeCalendarAgentAction(input: {
     const reminderReceipt = await verifiedReminderChangeReply(writtenAction, execution.ok && !warning, input.input.wechatReminderStore, writtenData, input.input.now, input.input.timezone);
     return {
         ok: execution.ok,
-        reply: (creationUncertain && !writtenData ? "创建结果还需要核对，请先查询实际日历，不要重复提交。" : buildActionReply(normalizedAction, execution)) + warning,
+        reply: (creationUncertain && !writtenData
+          ? input.input.presentation === 'wechat' ? WECHAT_CHECK_CALENDAR_REPLY : "创建结果还需要核对，请先查询实际日历，不要重复提交。"
+          : buildActionReply(normalizedAction, execution, { presentation: input.input.presentation, now: input.input.now, timezone: input.input.timezone })) + warning,
         ...(warning ? { postWriteWarning: warning } : {}),
         actionType: normalizedAction.type,
         requestId: input.requestId,
@@ -1137,7 +1147,9 @@ async function executePendingConflictControl(input: {
     const reminderReceipt = await verifiedReminderChangeReply(writtenAction, execution.ok && !warning, input.wechatReminderStore, writtenData, input.receiptContext?.now, input.receiptContext?.timezone);
     return {
         ok: execution.ok,
-        reply: (creationUncertain && !writtenData ? "创建结果还需要核对，请先查询实际日历，不要重复确认。" : buildActionReply(pendingConflict.action, execution)) + warning,
+        reply: (creationUncertain && !writtenData
+          ? input.receiptContext?.presentation === 'wechat' ? WECHAT_CHECK_CALENDAR_REPLY : "创建结果还需要核对，请先查询实际日历，不要重复确认。"
+          : buildActionReply(pendingConflict.action, execution, { presentation: input.receiptContext?.presentation, now: input.receiptContext?.now, timezone: input.receiptContext?.timezone })) + warning,
         ...(warning ? { postWriteWarning: warning } : {}),
         ...(reminderReceipt ? { reminderReceipt } : {}),
         actionType: pendingConflict.action.type,

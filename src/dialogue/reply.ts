@@ -2,6 +2,7 @@
 import {buildDialogueLayout,finishDialogueReply} from './reply-layout.js';
 import type { EventQuery } from '../contract/index.js';
 import type { ModelDecisionTransport } from '../decision/model/client.js';
+import type { ModelMessage } from '../decision/model/prompt.js';
 import { NAVI_REPLY_TONE } from './reply-tone.js';
 import { participantLookup } from './participant-query.js';
 import { SCOPE_DECLINE_REPLY } from '../business-scope/index.js';
@@ -28,6 +29,36 @@ displayedReply是服务端即将给用户显示的事实与追问。你只补充
 写入成功、失败或未知的结论由服务端回执负责，你只补充有事实依据的回答与日程分析，不再复述写入成功句。服务端另附提醒失败等警告；不要声称通知已经送达。建议要明确只是建议，交通、精力等估计需要说明假设。引用合法不意味着语义一定正确，因此只写来源能够支持的具体判断。
 若确实缺少本轮实际日历才能回答，可以额外返回readRequest:{date:"YYYY-MM-DD"}或{range:{startDate:"YYYY-MM-DD",endDate:"YYYY-MM-DD"}}，范围最多31天。readRequest只能是日期读取，不允许账户、工具名或任何写入字段；不要重复请求已有完整读取。需要补查时paragraphs返回空数组，等待服务端补读。纯越界仅返回{"scope":"out_of_scope"}。`;
 
+const FORMAT_REPAIR_HINTS = {
+  invalid_json: '整段内容必须是一个有效的 JSON 对象。',
+  invalid_envelope: '根节点必须是一个 JSON 对象，包含 scope、outcomeStates 和 paragraphs。',
+  invalid_paragraphs: 'paragraphs 必须是数组，每段包含 text、refs 和可选的 basis。',
+  invalid_text: '段落的 text 必须是非空文字，最多 600 字。',
+  empty_reply: '没有可展示的清单时，paragraphs 至少要有一段带事实引用的回答。',
+};
+type FormatIssue = keyof typeof FORMAT_REPAIR_HINTS;
+type ValidationIssue = FormatIssue | 'payload_limit' | 'unexpected_fields' | 'outcome_mismatch' | 'invalid_reference'
+  | 'invalid_basis' | 'historical_evidence' | 'internal_reference' | 'invalid_read_request' | 'duplicate_read';
+type ReplyTrace = { event: 'reply_parse_failed'; code: ValidationIssue | 'invalid_fact_projection'; attempt: 1 | 2; retrying: boolean }
+  | { event: 'reply_transport_failed'; code: 'reply_deadline' | 'reply_transport_error'; attempt: 1 | 2 };
+
+type ReplyOptions = {
+  model: string;
+  transport: ModelDecisionTransport;
+  signal?: AbortSignal;
+  claimFormatRepair?: () => boolean;
+  onTrace?: (trace: ReplyTrace) => void;
+};
+
+class ReplyParseError extends Error {
+  constructor(readonly code: ValidationIssue) { super(code); }
+}
+
+// 日志只传固定分类，模型正文、日历内容和原错误均留在当前调用。
+function traceReply(options: ReplyOptions, trace: ReplyTrace): void {
+  try { options.onTrace?.(trace); } catch { /* 诊断回调不得打断业务回执。 */ }
+}
+
 // 已知引用来自投影，任意账户字段或历史中的旧编号不能获得引用权限。
 function references(facts: ReplyProjection): Set<string> {
   const refs = new Set<string>();
@@ -52,13 +83,14 @@ function paragraphBasis(facts:ReplyProjection):{historical:Set<string>;current:S
 }
 // 模型必须逐项保留操作状态；校验只能约束结构，不能证明自然语言语义完全正确。
 function checkOutcomes(value: unknown, facts: ReplyProjection): void {
-  if (!Array.isArray(value) || value.length !== facts.operations.length) throw Error('missing outcomes');
+  if (!Array.isArray(value) || value.length !== facts.operations.length) throw new ReplyParseError('outcome_mismatch');
   const expected = new Map(facts.operations.map(item => [item.operationId, item.state]));
   for (const item of value) {
-    if (!record(item) || Object.keys(item).some(key => !['operationId', 'state'].includes(key)) || !expected.has(item.operationId) || expected.get(item.operationId) !== item.state) throw Error('changed outcome');
+    if (!record(item) || Object.keys(item).some(key => !['operationId', 'state'].includes(key)) ||
+        !expected.has(item.operationId) || expected.get(item.operationId) !== item.state) throw new ReplyParseError('outcome_mismatch');
     expected.delete(item.operationId);
   }
-  if (expected.size) throw Error('missing outcome');
+  if (expected.size) throw new ReplyParseError('outcome_mismatch');
 }
 // 同一个范围已经完整读取时不能要求入口再查一次；真正的补查仍由入口统一预算。
 function duplicateRead(query: EventQuery, facts: ReplyProjection): boolean {
@@ -68,33 +100,109 @@ function duplicateRead(query: EventQuery, facts: ReplyProjection): boolean {
 }
 // 只解析约定正文和补读请求，拒绝动作、未知引用以及内部编号回显。
 function parseReply(content: string, facts: ReplyProjection, hasDisplayedReply: boolean): { paragraphs: string[]; readRequest?: EventQuery } | 'decline' {
-  if (typeof content !== 'string' || Buffer.byteLength(content) > 32 * 1024) throw Error('large reply');
-  const value = JSON.parse(content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/, '$1'));
-  if (!record(value)) throw Error('invalid reply');
+  if (typeof content !== 'string') throw new ReplyParseError('invalid_envelope');
+  if (Buffer.byteLength(content) > 32 * 1024) throw new ReplyParseError('payload_limit');
+  let value: unknown;
+  try {
+    value = JSON.parse(content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/, '$1'));
+  } catch {
+    throw new ReplyParseError('invalid_json');
+  }
+  if (!record(value)) throw new ReplyParseError('invalid_envelope');
   if (value.scope === 'out_of_scope' && Object.keys(value).length === 1) return 'decline';
-  if (value.scope !== 'scheduling' || Object.keys(value).some(key => !['scope', 'outcomeStates', 'paragraphs', 'readRequest'].includes(key))) throw Error('invalid shape');
+  if (value.scope !== 'scheduling' || Object.keys(value).some(key => !['scope', 'outcomeStates', 'paragraphs', 'readRequest'].includes(key))) {
+    throw new ReplyParseError('unexpected_fields');
+  }
   checkOutcomes(value.outcomeStates, facts);
   // 补读与正文同时返回时先丢弃未核对正文，只执行已受限的只读请求。
-  if(value.readRequest!==undefined){const query=readQuery(value.readRequest);if(duplicateRead(query,facts))throw Error('unnecessary read');return {paragraphs:[],readRequest:query};}
+  if (value.readRequest !== undefined) {
+    let query: EventQuery;
+    try { query = readQuery(value.readRequest); } catch { throw new ReplyParseError('invalid_read_request'); }
+    if (duplicateRead(query, facts)) throw new ReplyParseError('duplicate_read');
+    return { paragraphs: [], readRequest: query };
+  }
   const known = references(facts),basisRefs=paragraphBasis(facts);
-  if (!Array.isArray(value.paragraphs) || value.paragraphs.length > 6) throw Error('invalid paragraphs');
-  const paragraphs = value.paragraphs.map(item => {
-    if (!record(item) || Object.keys(item).some(key => !['text', 'refs','basis'].includes(key))) throw Error('invalid paragraph');
-    const body = text(item.text, 600);
-    if (!Array.isArray(item.refs) || !item.refs.length || item.refs.length > 12 || item.refs.some(ref => typeof ref !== 'string' || !known.has(ref))) throw Error('unknown reference');
-    if(item.basis!==undefined&&!['current','historical'].includes(item.basis))throw Error('invalid paragraph basis');
-    const historical=item.refs.some((ref:string)=>basisRefs.historical.has(ref)),current=item.refs.some((ref:string)=>basisRefs.current.has(ref));
-    if(historical&&!current&&item.basis!=='historical')throw Error('history cannot authorize current claims');
-    if(item.basis==='historical'&&!historical)throw Error('missing historical evidence');
-    if ([...known].some(ref => body.includes(ref)) || facts.operations.some(operation => operation.operationId.length >= 4 && body.includes(operation.operationId))) throw Error('internal reference in reply');
-    return body;
-  });
-  if (paragraphs.join('\n').length > 2000) throw Error('large paragraphs');
-  if (!paragraphs.length && !hasDisplayedReply) throw Error('empty reply');
+  if (!Array.isArray(value.paragraphs)) throw new ReplyParseError('invalid_paragraphs');
+  if (value.paragraphs.length > 6) throw new ReplyParseError('payload_limit');
+  const paragraphs: string[] = [];
+  let invalidText = false;
+  for (const item of value.paragraphs) {
+    if (!record(item) || Object.keys(item).some(key => !['text', 'refs', 'basis'].includes(key))) {
+      throw new ReplyParseError('unexpected_fields');
+    }
+    if (!Array.isArray(item.refs) || !item.refs.length || item.refs.length > 12 ||
+        item.refs.some(ref => typeof ref !== 'string' || !known.has(ref))) throw new ReplyParseError('invalid_reference');
+    if (item.basis !== undefined && !['current', 'historical'].includes(item.basis)) throw new ReplyParseError('invalid_basis');
+    const historical = item.refs.some(ref => basisRefs.historical.has(ref)), current = item.refs.some(ref => basisRefs.current.has(ref));
+    if (historical && !current && item.basis !== 'historical' || item.basis === 'historical' && !historical) {
+      throw new ReplyParseError('historical_evidence');
+    }
+    if (typeof item.text === 'string' && ([...known].some(ref => item.text.includes(ref)) ||
+        facts.operations.some(operation => operation.operationId.length >= 4 && item.text.includes(operation.operationId)))) {
+      throw new ReplyParseError('internal_reference');
+    }
+    if (typeof item.text !== 'string' || !item.text.trim() || item.text.length > 600) invalidText = true;
+    else paragraphs.push(item.text.trim());
+  }
+  if (paragraphs.join('\n').length > 2000) throw new ReplyParseError('payload_limit');
+  if (invalidText) throw new ReplyParseError('invalid_text');
+  if (!paragraphs.length && !hasDisplayedReply) throw new ReplyParseError('empty_reply');
   return { paragraphs };
 }
-// 自然表达失败时只返回失败标记，由调用方保留业务事实回执；本层不重试模型。
-export async function composeDialogueReply(input: DialogueReplyInput, options: { model: string; transport: ModelDecisionTransport }): Promise<DialogueReplyResult> {
+// 同一截止时间覆盖两次请求。即使注入的传输没有处理取消，业务入口也会结束等待。
+async function requestReply(options: ReplyOptions, messages: ModelMessage[]): Promise<{ content: string }> {
+  const signal = options.signal;
+  signal?.throwIfAborted();
+  const request = options.transport({ model: text(options.model, 200), messages });
+  if (!signal) return request;
+  let abort: (() => void) | undefined;
+  try {
+    const deadline = new Promise<never>((_resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+    });
+    return await Promise.race([request, deadline]);
+  } finally {
+    if (abort) signal.removeEventListener('abort', abort);
+  }
+}
+
+// 格式损坏才用一条短提示再请求，原回应和异常正文不回传模型。
+async function modelReply(options: ReplyOptions, facts: ReplyProjection, displayedReply: string): Promise<ReturnType<typeof parseReply> | undefined> {
+  let messages: ModelMessage[] = [
+    { role: 'system', content: PROMPT },
+    { role: 'user', content: JSON.stringify({ ...facts, displayedReply }) },
+  ];
+  for (const attempt of [1, 2] as const) {
+    let response: { content: string };
+    try {
+      response = await requestReply(options, messages);
+    } catch {
+      traceReply(options, { event: 'reply_transport_failed', code: options.signal?.aborted ? 'reply_deadline' : 'reply_transport_error', attempt });
+      return;
+    }
+    try {
+      // 格式修复只重做正文，不能借修复发起补查或改变原决定。
+      const parsed = parseReply(response.content, facts, Boolean(displayedReply.trim()));
+      return attempt === 1 || parsed !== 'decline' && !parsed.readRequest ? parsed : undefined;
+    } catch (error) {
+      const code = error instanceof ReplyParseError ? error.code : 'invalid_fact_projection';
+      const hint = Object.hasOwn(FORMAT_REPAIR_HINTS, code) ? FORMAT_REPAIR_HINTS[code as FormatIssue] : undefined;
+      const retrying = attempt === 1 && !!hint && !options.signal?.aborted && options.claimFormatRepair?.() === true;
+      traceReply(options, { event: 'reply_parse_failed', code, attempt, retrying });
+      if (!retrying) return;
+      const repair: ModelMessage = {
+        role: 'system',
+        content: '上次回复未通过格式校验。' + hint + '请使用本轮原有事实和引用重新返回 JSON。不要新增动作、补查或变更操作状态。',
+      };
+      messages = [messages[0], repair, messages[1]];
+    }
+  }
+}
+
+// 自然表达失败时保留可核对的业务回执。
+export async function composeDialogueReply(input: DialogueReplyInput, options: ReplyOptions): Promise<DialogueReplyResult> {
   if (input.actionTypes.includes('scope_decline')) return { ok: true, reply: SCOPE_DECLINE_REPLY };
   if (input.factsPartial) return { ok: true, reply: withReplyWarnings(input.fallbackReply, input) };
   if (hasProtectedOutcome(input)) return { ok: true, reply: renderDialogueFacts(input) };
@@ -106,10 +214,9 @@ export async function composeDialogueReply(input: DialogueReplyInput, options: {
     if (facts.queries.some(query => query.purpose === 'answer' && (!query.ok || !query.complete))) return { ok: true, reply: renderDialogueFacts(input) };
     const layout = buildDialogueLayout(answerInput);
     const displayedReply=[...layout.before,...layout.after].join('\n\n');
-    const response = await options.transport({ model: text(options.model, 200), messages: [{ role: 'system', content: PROMPT }, { role: 'user', content: JSON.stringify({...facts,displayedReply}) }] });
-    const parsed = parseReply(response.content, facts, Boolean(displayedReply.trim()));
+    const parsed = await modelReply(options, facts, displayedReply);
     // 范围拒绝应在执行业务前决定；回复层不能抹掉已完成的待办或其他回执。
-    if (parsed === 'decline') return { ok: false };
+    if (!parsed || parsed === 'decline') return { ok: false };
     if (parsed.readRequest) return { ok: true, reply: renderDialogueFacts(input), readRequest: parsed.readRequest };
     const reply = finishDialogueReply(answerInput, layout, lookup ? [...parsed.paragraphs, lookup.notice] : parsed.paragraphs);
     if (reply.length > 2000) return { ok: false };

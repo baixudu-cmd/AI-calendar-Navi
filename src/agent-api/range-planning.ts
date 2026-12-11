@@ -7,6 +7,7 @@ import {TODO_NOTES_MAX_LENGTH} from '../contract/todo-notes.js';
 import {overlapsExcludedWindows} from '../scheduler/excluded-windows.js';
 import {applyConfirmedPlanTimes} from './plan-time-adjustment.js';
 import {naturalDateLabel,type CalendarEventFormatOptions} from '../reply/event-format.js';
+import { WECHAT_CHECK_CALENDAR_REPLY, WECHAT_EXPIRED_PLAN_REPLY } from '../reply/index.js';
 import {randomUUID} from 'node:crypto';
 import type {CalendarAdapter} from '../calendar/action-executor.js';
 import type {CalendarAction,EventDraft} from '../contract/index.js';
@@ -54,15 +55,16 @@ export async function proposeRangePlan(input:{action:RangePlanningAction;state:S
   return {ok:true,actionType:'plan_range',requestId:'',reply:formatRangePlan(plan,{now:input.now,timezone:input.timezone})};
 }
 // 只确认当前方案；先持久化执行状态，任何中断后都不能自动再次提交同一方案。
-export async function confirmRangePlan(input:{action:RangeConfirmAction;state:ShortTermStateStore;calendar:CalendarAdapter;seedStore?:SeedLiteStore;save?:()=>Promise<void>;now?:string;timezone?:string;execute:(event:EventDraft)=>Promise<CalendarAgentResponse>}):Promise<CalendarAgentResponse>{
+export async function confirmRangePlan(input:{action:RangeConfirmAction;state:ShortTermStateStore;calendar:CalendarAdapter;seedStore?:SeedLiteStore;save?:()=>Promise<void>;now?:string;timezone?:string;presentation?:CalendarEventFormatOptions['presentation'];execute:(event:EventDraft)=>Promise<CalendarAgentResponse>}):Promise<CalendarAgentResponse>{
+  const wechat = input.presentation === 'wechat';
   let plan=input.state.snapshot().pending_plan;
-  if(!plan||plan.id!==input.action.planId)return failure('方案已替换或不存在，请先查看当前方案，再决定是否确认。');
-  if(plan.status!=='draft')return failure('上次方案的执行结果需要核对，我不会重复提交。请先查询实际日历。');
+  if(!plan||plan.id!==input.action.planId)return failure(wechat ? '这份方案已经换了。发“看看待确认的方案”，我把现在那份给你看。' : '方案已替换或不存在，请先查看当前方案，再决定是否确认。');
+  if(plan.status!=='draft')return failure(wechat ? WECHAT_CHECK_CALENDAR_REPLY : '上次方案的执行结果需要核对，我不会重复提交。请先查询实际日历。');
   if(!input.action.confirmed){input.state.update({pending_plan:undefined});return {ok:true,actionType:'confirm_plan_cancel',requestId:'',reply:'已取消这份规划方案，日历没有变化。'};}
-  if(plan.expiresAt<=Date.parse(input.now||new Date().toISOString()))return failure('这份方案已过期，请重新生成并核对日历。');
+  if(plan.expiresAt<=Date.parse(input.now||new Date().toISOString()))return failure(wechat ? WECHAT_EXPIRED_PLAN_REPLY : '这份方案已过期，请重新生成并核对日历。');
   if(input.action.taskChanges){const adjusted=applyConfirmedPlanTimes(plan,input.action.taskChanges);if(!adjusted.ok)return failure(adjusted.message);plan=adjusted.plan;}
   const current=localPlanningTime(input.now,input.timezone);
-  if(plan.items.some(item=>item.date+' '+item.startTime<current.date+' '+current.startTime))return failure('方案中有时段已经过去，请重新规划后确认；尚未写入日历。');
+  if(plan.items.some(item=>item.date+' '+item.startTime<current.date+' '+current.startTime))return failure(wechat ? WECHAT_EXPIRED_PLAN_REPLY : '方案中有时段已经过去，请重新规划后确认；尚未写入日历。');
   if(!plan.items.length)return failure('这份方案没有可写入的时段，请先调整未排入事项。');
   // 确认前再次按任务限制核对所有分段，旧状态或精确改时不能跨过禁排时段。
   for(const item of plan.items){const task=plan.tasks.find(task=>task.id===item.taskId);if(!task||!withinTimeBounds(item.startTime,item.endTime,task,item.endDate!==undefined&&item.endDate!==item.date)||overlapsExcludedWindows(item.startTime,item.endTime,task.excludedWindows,item.endDate!==undefined&&item.endDate!==item.date))return failure('方案时段越过事项的禁排区间，请重新规划，尚未写入日历。');}

@@ -15,6 +15,7 @@ export type CalendarEventForReply = {
 };
 
 export type CalendarEventFormatOptions = {
+  presentation?: ReplyPresentation;
   fallbackDate?: string;
   details?: boolean;
   natural?: boolean;
