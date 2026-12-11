@@ -1,5 +1,5 @@
 // 启动公开服务端。带配置时使用管理员指定的私有目录，本机演示单独使用临时目录。
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,8 @@ import { loadConfig } from './next/runtime/config.mjs';
 
 // 演示模式只启动实际 HTTP/队列入口，不创建账号或调用模型。
 async function demoConfig() {
-    const directory = await mkdtemp(path.join(tmpdir(), 'navi-demo-'));
+    // macOS 的系统临时目录可能经过符号链接。只在演示模式下先解析其真实路径。
+    const directory = await mkdtemp(path.join(await realpath(tmpdir()), 'navi-demo-'));
     return {
         version: 1, http: { host: '127.0.0.1', port: Number(process.env.NAVI_PORT ?? 3000) },
         repository: { type: 'file', directory: path.join(directory, 'records') },
