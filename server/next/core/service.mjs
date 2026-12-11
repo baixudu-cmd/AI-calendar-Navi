@@ -172,7 +172,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         id: memoryOffer.pending.id, window: memoryOffer.pending.memory.window, sentAt: new Date(memoryOffer.sentAt).toISOString(),
         directReply: !(session?.data.savedAt >= memoryOffer.sentAt || reminder?.sentAt >= memoryOffer.sentAt || review),
       };
-      const offerState = stateWithProactiveMemoryOffer(state, memoryOffer);
+      const offerState = stateWithProactiveMemoryOffer(state, memoryOffer, () => typeof memoryOfferDecision === 'boolean');
       const conversationState = stateWithReminder(review ? stateWithEveningReview(offerState, review) : offerState, reminder);
       target = await calendarDirectory.getDefaultTarget(scope);
       if (!target) throw Object.assign(Error('先连接日历，选一下新日程要记到哪里。'), { code: 'CALENDAR_REQUIRED' });
@@ -257,7 +257,9 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       if (decide) client.decide = async request => {
         // 前置核对限定原来源，新的模型交代再恢复个人当前默认日历。
         deciding = true; target = defaultTarget; reminderTarget = false;
-        const action = await timing.measure('decision', () => decide(request));
+        const decisionRequest = memoryOffer
+          ? { ...request, state: { ...request.state, pending_memory: memoryOffer.pending } } : request;
+        const action = await timing.measure('decision', () => decide(decisionRequest));
         const metadata = modules.metadata?.getPreparedToolMetadata?.(action);
         if (action?.failureKind === 'unavailable') modelUnavailable = true;
         const scopedAction = reminder?.todo && action?.type === 'snooze_reminder' ? { type: 'manage_todos', operation: 'update' } : action;

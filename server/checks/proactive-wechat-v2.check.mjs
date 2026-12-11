@@ -204,12 +204,15 @@ test('换话题不保存习惯，明确回到晚报建议才继续确认', async
   const { turn } = memoryConversation(f, [
     context => {
       assert.equal(context.proactiveMemoryOffer.directReply, true);
-      return ['calendar.list_events', { date: '2026-12-12' }];
+      return ['assistant.review_agenda', { date: '2026-12-12' }];
     },
     confirmHabit(true, false),
   ]);
   const store = createCoreMemoryStore({ modules, repository: f.repository, scope });
-  assert.equal((await turn('other-topic', '明天的安排呢')).actionType, 'list_events');
+  const overview = await turn('other-topic', '明天有哪些日程？');
+  assert.equal(overview.actionType, 'review_agenda');
+  assert.match(overview.reply, /日历|日程/u);
+  assert.doesNotMatch(overview.reply, /习惯|记住|等你确认|优先选择下午/u);
   assert.deepEqual((await store.load()).entries, []);
   assert.equal((await f.repository.read(scope, 'core_state', sessionId)).data.state.pending_memory, undefined);
   assert.equal((await turn('return', '刚才晚报的建议可以，以后优先排下午')).actionType, 'confirm_memory');

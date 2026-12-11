@@ -145,13 +145,13 @@ export async function resolveProactiveMemoryOffer({ repository, scope, sessionId
   }, { readOnly: true });
 }
 
-// 预览不写入会话存储，内层流程仍可以创建自己的手动记忆预览。
-export function stateWithProactiveMemoryOffer(base, offer) {
+// 只有模型选中这条建议时，确认执行器才看得到预览；普通查询和回复不显示它。
+export function stateWithProactiveMemoryOffer(base, offer, selected) {
   if (!offer) return base;
   let visible = true;
   return {
     ...base,
-    snapshot() { const state = base.snapshot(); return visible ? { ...state, pending_memory: offer.pending } : state; },
+    snapshot() { const state = base.snapshot(); return visible && selected() ? { ...state, pending_memory: offer.pending } : state; },
     update(patch) { if (Object.hasOwn(patch, 'pending_memory')) visible = false; base.update(patch); },
   };
 }
