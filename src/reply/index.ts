@@ -49,11 +49,18 @@ export function buildActionReply(action: CalendarAction, result?: CalendarExecut
       return receipt + ' 日历还没确认重复设置。';
     }
     const end = rule.count ? `，共${rule.count}次` : rule.until ? `，截至${rule.until}` : '';
-    return receipt + ` ${recurrenceCadence(rule)}重复${end}。`;
+    return receipt + ` ${recurrenceCadence(rule)}重复${end}。` + recurrenceDateNote(rule.frequency, action.event.date);
   }
   if (action.type === "create_recurring_event") return `已新增重复日程：\n${formatCalendarEventDetail(result.data)}\n已核对首次日期起${CALENDAR_CAPABILITIES.recurringConflictDays}天内的冲突；重复提醒按未来${CALENDAR_CAPABILITIES.recurringReminderDays}天滚动续接，不补发已经过期的提醒。`;
   if (action.type === "update_event") return formatVerifiedCalendarReceipt("update", result.data, options);
   return `已处理：${result.data.title}`;
+}
+
+// 月份没有同一天或碰上非闰年时，日历会跳过那次重复。
+function recurrenceDateNote(frequency: string, date: string): string {
+  if (frequency === 'monthly' && Number(date.slice(8)) >= 29) return ' 碰到没有这一天的月份，会跳过那一次。';
+  if (frequency === 'yearly' && date.slice(5) === '02-29') return ' 非闰年会跳过这一天。';
+  return '';
 }
 
 // 回执只展示日历返回的日期、时间和标题，微信用短句确认。

@@ -12,7 +12,7 @@ export function expireIdleConfirmations(state:ShortTermState,now:number):ShortTe
   if(state.pending_delete){const draft=state.pending_delete;expired.push({kind:'delete',expiredAt,items:'items' in draft?draft.items:[draft]});}
   if(state.pending_conflict){const action=state.pending_conflict.action;expired.push({kind:'conflict',expiredAt,items:action.type==='create_events'?action.events:[action.event]});}
   if(state.pending_schedule)expired.push({kind:'schedule',expiredAt,items:state.pending_schedule.options.flatMap(option=>option.items)});
-  if(state.pending_image_draft)expired.push({kind:'image',expiredAt,items:[state.pending_image_draft]});
+  if(state.pending_image_draft)expired.push({kind:'image',expiredAt,items:'items' in state.pending_image_draft ? state.pending_image_draft.items : [state.pending_image_draft]});
   if(state.pending_clarification?.missing.includes('confirmed')){
     const clarification=state.pending_clarification;
     expired.push({kind:'clarification',expiredAt,items:clarification.createDraft?[clarification.createDraft]:[]});

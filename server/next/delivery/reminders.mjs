@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { createDeliveryService } from './index.mjs';
 import { rememberSentReminder, verifyReminderEvent } from '../core/reminder-follow-up.mjs';
 import { checkTodoReminderSource, todoReminderDeliveryId } from '../core/todo-reminders.mjs';
+import { meetingReminderExtra } from './meeting-reminder-extra.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 // 任务状态不改变发送内容身份，修改时间、提前量或对象才会生成另一份投递。
@@ -87,7 +88,12 @@ export function createReminderWorker({ repository, modules, identity, calendarDi
       let row = await repository.read(scope, 'deliveries', id) ?? await delivery.enqueue(scope, { id, channel: 'wechat', target: { ...owner.route, epoch: owner.epoch }, payload: { jobId: job.jobId, jobDigest, ...(job.todo && { todo: true }), message: modules.reminders.formatWechatReminderMessage(job, job.dueAt) }, dueAt: job.dueAt });
       if (row.data.status === 'failed' && clock() - row.data.startedAt >= 60000) await delivery.retryNotSent(scope, id, { retryAt: clock(), maxAttempts: 3 });
       const claim = await delivery.claim(scope, { id, workerId });
-      if (claim) row = await delivery.dispatch(scope, claim, request => send({ ...request, payload: { ...request.payload, message: modules.reminders.formatWechatReminderMessage(job, new Date(clock()).toISOString()) } }));
+      if (claim) row = await delivery.dispatch(scope, claim, async request => {
+        // 补充信息读不到时继续发原提醒，密码和链接不写入投递日志。
+        const extra = await meetingReminderExtra(repository, scope, job).catch(() => undefined);
+        const message = [modules.reminders.formatWechatReminderMessage(job, new Date(clock()).toISOString()), extra].filter(Boolean).join('\n');
+        return send({ ...request, payload: { ...request.payload, message } });
+      });
       else row = await repository.transaction(scope, async tx => {
         // 重启后也能补记回执；在同一事务内读取当前投递，防止旧结果盖住迟到的成功回执。
         const current = await tx.get('deliveries', id);

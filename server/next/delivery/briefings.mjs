@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { createDeliveryService } from './index.mjs';
 import { createCoreStores } from '../core/stores.mjs';
 import { effectiveSessionState } from '../core/session.mjs';
+import { memoryOfferMessage, prepareMemoryOffer, rememberMemoryOffer, reserveMemoryOffer } from '../core/memory-offers.mjs';
+import { morningTodoSlot } from './briefing-todo-slot.mjs';
 
 export const BRIEFING_DEFAULTS = Object.freeze({ morningTime: '08:30', eveningTime: '20:30', windowMinutes: 10, intervalSeconds: 60, modes: Object.freeze(['morning', 'evening']), conversationId: 'default' });
 const keyId = value => createHash('sha256').update(value).digest('hex');
@@ -34,11 +36,20 @@ function targetDay(date, mode) { const day = new Date(date + 'T00:00:00Z'); if (
 function sameOwner(owner, target) { return owner?.mode === 'candidate' && owner.epoch === target.epoch && owner.route?.bindingId === target.bindingId && owner.route.receivingAccountId === target.receivingAccountId && owner.route.platformUserId === target.platformUserId && owner.briefing?.enabled === true; }
 
 // 发送器由原受控宿主注入；这里既不读微信凭据，也不创建外层智能体。
-export function createBriefingWorker({ repository, modules, calendars, identity, send, clock = Date.now, workerId, isActive = async () => true }) {
+export function createBriefingWorker({ repository, modules, calendars, identity, send, clock = Date.now, workerId, memoryOffersEnabled = true, isActive = async () => true }) {
   if (!workerId || typeof send !== 'function' || typeof modules?.proactive?.runProactiveBriefing !== 'function' || !calendars?.bindAdapter || !calendars?.getDefaultTarget) throw Error('早晚报执行配置无效');
   const lastScan = new Map();
   // 发送前再核对接管记录与微信资格，暂停或换代后不能依赖旧扫描资格。
-  const delivery = createDeliveryService({ repository, clock, authorize: async ({ scope, delivery: row }) => {
+  const delivery = createDeliveryService({ repository, clock, authorizeTransaction: async (tx, row) => {
+    if (!row.payload.memoryOffer) return true;
+    const owner = (await tx.get('core_user', 'reminder_owner'))?.data;
+    if (!sameOwner(owner, row.target)) return false;
+    if (!memoryOffersEnabled) return { deferred: true };
+    const session = (await tx.get('core_state', 'session_' + fingerprint(row.payload.conversationId)))?.data;
+    if (session?.migration?.requiresReview) return { deferred: true };
+    const at = clock(), state = effectiveSessionState(modules, session, new Date(at).toISOString());
+    return reserveMemoryOffer(tx, row.payload.memoryOffer, at, state);
+  }, authorize: async ({ scope, delivery: row }) => {
     if (!await isActive(scope)) return { deferred: true };
     const owner = (await repository.read(scope, 'core_user', 'reminder_owner'))?.data;
     if (!sameOwner(owner, row.target)) return false;
@@ -60,6 +71,7 @@ export function createBriefingWorker({ repository, modules, calendars, identity,
       if (sameOwner(owner, row.data.target)) {
         const payload = row.data.payload;
         const sessionId = 'session_' + fingerprint(payload.conversationId || BRIEFING_DEFAULTS.conversationId);
+        await rememberMemoryOffer(tx, sessionId, row);
         const listed = payload.todoList;
         if (Array.isArray(listed?.ids) && Number.isFinite(Date.parse(listed.shownAt))) {
           const previous = await tx.get('core_todo_view', sessionId);
@@ -121,15 +133,16 @@ export function createBriefingWorker({ repository, modules, calendars, identity,
     if (!Array.isArray(raw) || seeds.length !== raw.length || fingerprint(await modules.seed.createMemorySeedLiteStore(raw).list()) !== fingerprint(seeds)) throw Error('待办资料已变化或需要核对，早晚报未发送');
     if (session?.data.migration?.requiresReview) throw Error('历史事项尚需核对，早晚报未发送');
     const pendingState = effectiveSessionState(modules, session?.data, new Date(clock()).toISOString());
-    return { listed, raw, seeds, pendingState, digest: fingerprint([listed.data, raw, pendingState]) };
+    return { adapter, listed, raw, seeds, pendingState, digest: fingerprint([listed.data, raw, pendingState]) };
   }
 
   // 原算法只修改副本，发送未知或失败均不推进待办。
   async function prepare(scope, config, mode, today, targetDate) {
-    const { listed, raw, seeds, pendingState, digest } = await readFacts(scope, config, targetDate);
+    const { adapter, listed, raw, seeds, pendingState, digest } = await readFacts(scope, config, targetDate);
     const active = seeds.filter(item => item.status !== 'shelved');
     const overview = modules.overview.buildStatusOverview({ presentation: 'wechat', state: pendingState, seedItems: active, today, now: new Date(clock()).toISOString(), timezone: config.timezone });
-    if (!listed.data.length && overview === modules.overview.buildStatusOverview({ presentation: 'wechat', state: {}, seedItems: [], today })) return undefined;
+    const availableHabit = mode === 'evening' && memoryOffersEnabled ? await prepareMemoryOffer(repository, scope, pendingState, clock()) : undefined;
+    if (!availableHabit && !listed.data.length && overview === modules.overview.buildStatusOverview({ presentation: 'wechat', state: {}, seedItems: [], today })) return undefined;
     const shadow = modules.seed.createMemorySeedLiteStore(seeds);
     let message;
     const result = await modules.proactive.runProactiveBriefing({ presentation: 'wechat', mode, today, now: new Date(clock()).toISOString(), timezone: config.timezone, calendar: { listEvents: async query => { if (query.date !== targetDate) throw Error('早晚报读取日期不一致'); return listed; } }, store: { hasSent: async () => false, markSent: async () => { throw Error('生成器不能提前写入发送回执'); } }, seedStore: shadow, pendingState, commit: false, delivery: { deliver: async value => { message = value; return { ok: true, mode: 'prepared', message: '已生成待发送简报' }; } } });
@@ -142,11 +155,18 @@ export function createBriefingWorker({ repository, modules, calendars, identity,
       if (Object.keys(patch).length) seedProgress.push({ seedId: item.seedId, beforeHash: fingerprint(original), after: patch });
     }
     const reviewedItem = result.eveningReviewId && raw.find(item => item.seedId === result.eveningReviewId);
+    const memoryOffer = reviewedItem ? undefined : availableHabit;
+    const rounded = localTime(Math.ceil(clock() / 60000) * 60000, config.timezone);
+    const notBefore = rounded.date > today ? '24:00' : [Math.floor(rounded.minute / 60), rounded.minute % 60].map(value => String(value).padStart(2, '0')).join(':');
+    const todoSlot = mode === 'morning' ? await morningTodoSlot({ modules, items: active, adapter, listed, today,
+      tomorrow: targetDay(today, 'evening'), notBefore, timezone: config.timezone }) : undefined;
     return {
       kind: 'briefing', key: message.key, mode, date: targetDate, timezone: config.timezone, conversationId: config.conversationId,
-      configDigest: fingerprint(config), factsDigest: digest, message: message.message, seedProgress,
+      configDigest: fingerprint(config), factsDigest: digest,
+      message: [message.message, todoSlot, memoryOffer && memoryOfferMessage(memoryOffer)].filter(Boolean).join('\n\n'), seedProgress,
       ...(result.todoList ? { todoList: result.todoList } : {}),
       ...(reviewedItem ? { eveningReview: { seedId: reviewedItem.seedId, beforeHash: fingerprint(reviewedItem) } } : {}),
+      ...(memoryOffer ? { memoryOffer } : {}),
     };
   }
 

@@ -179,7 +179,7 @@ export async function createRuntime(configuration, ports = {}) {
       return {...result,...(reminders ? {reminderReconciliation:reminders} : {})};
     }
     const reminders = roles.notify && config.reminders?.enabled ? createReminderWorker({ repository, modules, identity, calendarDirectory: guardedCalendars, isActive: async scope => await isActive(scope) && (!product?.notifications || await product.notifications.remindersAllowed(scope)), checkSource: checkReminderSource, send: ports.sendReminder, clock: now, workerId: config.reminders.workerId, maxPerTick: config.reminders.maxPerTick }) : undefined;
-    const briefings = roles.notify && config.briefings?.enabled ? createBriefingWorker({ repository, modules, calendars, identity, isActive, send: ports.sendReminder, clock: now, workerId: config.briefings.workerId }) : undefined;
+    const briefings = roles.notify && config.briefings?.enabled ? createBriefingWorker({ repository, modules, calendars, identity, isActive, send: ports.sendReminder, clock: now, workerId: config.briefings.workerId, memoryOffersEnabled: memoryDreamEnabled }) : undefined;
     // 手动核对与通知扫描共用同一入口，先整理有来源证明的旧提醒再尝试发送。
     const lastDirectChecks=new Map();
     async function tickReminders(scope,{scheduled=false}={}) { if(!reminders)return{active:false,sent:0,uncertain:0}; const key=JSON.stringify([scope.tenantId,scope.userId]),at=now(),last=lastDirectChecks.get(key); if(directReminders&&await isActive(scope)&&(!scheduled||last===undefined||at<last||at-last>=(config.reminders.reconcileIntervalMs||60000))){await directReminders.reconcile(scope);if(lastDirectChecks.size>=500)lastDirectChecks.delete(lastDirectChecks.keys().next().value);lastDirectChecks.set(key,now());} return reminders.tick(scope); }

@@ -2,6 +2,7 @@
 
 import type { ReplyPresentation } from '../dialogue/reply-types.js';
 import { calendarDayInterval, calendarEventInterval, calendarIntervalsOverlap, type CalendarTimeInterval } from '../calendar/time-interval.js';
+import { offlinePlace } from '../calendar/offline-place.js';
 
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
 
@@ -206,14 +207,6 @@ function briefingPlace(event: CalendarEventForReply): string {
   const digits = meetingId.replace(/\D/gu, '');
   if ([place, event.title].some(value => value.replace(/\D/gu, '').includes(digits))) return visible;
   return [visible, `会议号 ${meetingId}`].filter(Boolean).join(' · ');
-}
-
-// 只有明确的线下地点才提示赶场。线上地点、链接和待定值不参与比较。
-function offlinePlace(event: CalendarEventForReply): string | undefined {
-  const place = singleLine(event.location || '');
-  if (!place || /https?:\/\/|线上|在线|视频会议|腾讯会议|飞书会议|\b(?:zoom|teams|webex|google meet)\b/iu.test(place)) return undefined;
-  if (/^(?:待定|未定|待确认|暂无|无|未知|TBD|TBC|N\/A|-+)$/iu.test(place)) return undefined;
-  return place.replace(/[\s\p{P}]/gu, '').toLowerCase();
 }
 
 // 只把 adapter 的结构化日期时间转成中文日期；不从自然语言里猜时间。

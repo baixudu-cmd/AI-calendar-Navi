@@ -28,7 +28,7 @@ import { hasCompleteCalendarList } from '../calendar/read-completeness.js';
 import { findAgendaWarnings, formatAgendaWarning } from '../reply/event-format.js';
 import type { FeishuCalendarEvent } from '../calendar/feishu/types.js';
 import { localPlanningTime } from './range-planning.js';
-import { canAcceptScheduleChoice, canCancelScheduleChoice, resolveScheduleOption, supportsScheduleTimeChange } from './schedule-choice.js';
+import { canAcceptScheduleChoice, canAcceptSuggestedSlot, canCancelScheduleChoice, resolveScheduleOption, supportsScheduleTimeChange } from './schedule-choice.js';
 export async function executeScheduleProposal(input: {
   action: Extract<CalendarAction, { type: "propose_schedule" }>;
   calendar: CalendarAdapter;
@@ -195,6 +195,8 @@ export function resolveScheduleConfirmation(input: {
     if (input.presentation === "wechat" && input.sourceText !== undefined && input.action.confirmed && pendingSchedule) {
         if (!canAcceptScheduleChoice(input.sourceText || ''))
             return { ok: false as const, message: "你确定要按这份方案安排吗？" };
+        if (pendingSchedule.suggestedForClarification && !canAcceptSuggestedSlot(input.sourceText, pendingSchedule))
+            return { ok: false as const, message: "你想用刚才那个空档，还是定别的时间？" };
         if (pendingSchedule.options.length > 1) {
             optionNumber = resolveScheduleOption((input.sourceText || ''), pendingSchedule);
             if (optionNumber === undefined)

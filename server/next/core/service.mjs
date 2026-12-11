@@ -6,6 +6,7 @@ import { createAgentDecisionClient, isWechatBurstBoundary } from '../agent/runne
 import { restoreBindings, recoveryTarget, targetForAction, updateBindings } from './targets.mjs';
 import { effectiveSessionState } from './session.mjs';
 import { resolveEveningTodoReview } from './evening-todo-review.mjs';
+import { resolveProactiveMemoryOffer } from './memory-offers.mjs';
 import { loadQueue, readQueue, enqueueTurn, shiftTurns, breakWechatBurst } from './queue.mjs';
 import { completeWechatFollowers, silentWechatResult, wechatBurst, wechatBurstBinding } from './wechat-burst.mjs';
 import { createTurnTiming } from './timing.mjs';
@@ -159,6 +160,10 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         if (Number.isFinite(shownAt) && shownAt <= Date.parse(reserved.acceptedAt) &&
             (!Number.isFinite(manualShownAt) || shownAt > manualShownAt)) state.update({ todo_list_view: proactiveView });
       }
+      // “记住”只承接真实送达且仍有效的晚报习惯确认。
+      const memoryOffer = await resolveProactiveMemoryOffer({ repository, scope, sessionId, input,
+        state: state.snapshot(), acceptedAt: reserved.acceptedAt });
+      if (memoryOffer) state.update({ pending_memory: memoryOffer.pending });
       const originalState = state.snapshot(), bindings = restoreBindings(session?.data, originalState);
       const reminder = await recentSentReminder(repository, scope, input, originalState, reserved.acceptedAt);
       const review = !reminder && input.authorization?.kind === 'wechat'
@@ -242,7 +247,8 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       if (decide) client.decide = async request => {
         // 前置核对限定原来源，新的模型交代再恢复个人当前默认日历。
         deciding = true; target = defaultTarget; reminderTarget = false;
-        const action = await timing.measure('decision', () => decide(request)), metadata = modules.metadata?.getPreparedToolMetadata?.(action);
+        const action = memoryOffer?.action || await timing.measure('decision', () => decide(request));
+        const metadata = modules.metadata?.getPreparedToolMetadata?.(action);
         if (action?.failureKind === 'unavailable') modelUnavailable = true;
         const scopedAction = reminder?.todo && action?.type === 'snooze_reminder' ? { type: 'manage_todos', operation: 'update' } : action;
         if(!focusAllowsAction(focus,scopedAction)){focusBlocked=true;return {type:'scope_decline'};}
@@ -282,6 +288,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         now, timezone: target.timezone || 'Asia/Shanghai', imagePreviewOnly: input.inputMode === 'image_text',
         // 确认草案时沿用预览原来的个人日历，默认日历变更只影响新的交代。
         selectImageDraftCalendar() {
+          if (!focusAllowsAction(focus, { type: 'create_event' })) { focusBlocked = true; return false; }
           if (!bindings.pending_image_draft) return false;
           target = bindings.pending_image_draft;
           deciding = true;
@@ -305,6 +312,8 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         const context=state.snapshot().conversation_context,last=context?.turns.at(-1);
         if(last?.id===input.messageId)state.update({conversation_context:{...context,turns:[...context.turns.slice(0,-1),{...last,assistantText:result.reply}]}});
       }
+      if (memoryOffer && state.snapshot().pending_memory?.id === memoryOffer.pending.id)
+        state.update({ pending_memory: undefined });
       await save();
       result = { ...json(result), status: 'complete', messageId: input.messageId, conversationId };
       }

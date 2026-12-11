@@ -19,6 +19,7 @@ export async function loadLegacyCore(directory) {
     proactive: 'live/proactive-briefing.js',
     overview: 'status-overview/index.js',
     availability: 'scheduler/range-planner.js',
+    freeWindows: 'scheduler/free-windows.js',
   };
   const entries = await Promise.all(Object.entries(names).map(async ([name, relative]) => [name, await import(pathToFileURL(path.join(directory, relative)).href)]));
   const modules = Object.fromEntries(entries);

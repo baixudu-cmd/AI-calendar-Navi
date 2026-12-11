@@ -16,6 +16,7 @@ import {normalizeDialogueAction,normalizeDialogueQuery,type DialogueAction} from
 import {normalizeTodoConstraints,type TodoConstraints} from "./todo-constraints.js";
 import {normalizeTodoNotes} from "./todo-notes.js";
 import { normalizeTodoReminderAt } from "./todo-reminder.js";
+import { normalizeImagePreviewConfirmation, type ImagePreviewConfirmation } from "./image-confirmation.js";
 import {normalizeRangeAction,type RangePlanningAction,type RangeConfirmAction} from "./range-plan.js";
 import { hasValidEventParameterShape } from "./event-parameters.js";
 import { businessQuestionForMissing, isBusinessSettingsTopic, normalizeBusinessMissing } from "../business-scope/index.js";
@@ -125,6 +126,14 @@ export type RecoverUpdateAndCreateEventsAction = {
   target?: UpdateEventReference;
 };
 
+export type AvailabilityMessageArguments = {
+  dates: string[];
+  preferredWindow?: Exclude<SchedulePreferredWindow, 'later'>;
+  startTime?: string;
+  endTime?: string;
+  durationMinutes?: number;
+};
+
 export type CalendarAction =
   | MemoryAction
   | DialogueAction
@@ -133,6 +142,7 @@ export type CalendarAction =
   | { type: "create_event"; event: EventDraft }
   | { type: "create_recurring_event"; event: EventDraft & { recurrence: RecurrenceRuleDraft } }
   | { type: "create_events"; events: EventDraft[] }
+  | ({ type: "confirm_image_preview" } & ImagePreviewConfirmation)
   | { type: "create_and_clarify"; events: EventDraft[]; clarification: CreateClarification }
   | {
       type: "create_and_propose_schedule";
@@ -145,6 +155,7 @@ export type CalendarAction =
       optionCount?: number;
     }
   | { type: "list_events"; date?: string; range?: { startDate: string; endDate: string }; forDecision?: boolean }
+  | ({ type: "draft_availability_message" } & AvailabilityMessageArguments)
   | { type: "analyze_schedule"; date?: string; range?: { startDate: string; endDate: string } }
   | { type: "update_event"; target: UpdateEventReference; patch: EventUpdatePatch; adjustment?:TimeAdjustment }
   | DirectUpdateAndCreateEventsAction
@@ -285,6 +296,12 @@ function normalizeInternalCalendarAction(value: Record<string, unknown>): Contra
         ? { ok: true, action: { type: "compare_availability", ...availability } }
         : { ok: false, reason: "malformed_decision", message: "这份忙闲表的日期或时段还需要核对。" };
     }
+    case 'draft_availability_message': {
+      const { type, ...fields } = value;
+      const query = normalizeAvailabilityMessage(fields);
+      return query ? { ok: true, action: { type: 'draft_availability_message', ...query } }
+        : { ok: false, reason: 'malformed_decision', message: '请核对要查哪几天，以及要留多久。' };
+    }
     case 'manage_memory':case 'confirm_memory':{const action=normalizeMemoryAction(value.type,value);return action?{ok:true,action}:{ok:false,reason:'malformed_decision',message:'记忆参数不合法，尚未保存。'};}
     case "review_agenda":case "conversation_reply":case "compose_turn":return normalizeDialogueAction(value,normalizeDecision);
     case "plan_range":
@@ -345,6 +362,13 @@ function normalizeInternalCalendarAction(value: Record<string, unknown>): Contra
       return normalizeInternalDeleteConfirmation(value);
     case "confirm_create":
       return normalizeInternalCreateConfirmation(value);
+    case "confirm_image_preview": {
+      const { type: _type, ...fields } = value;
+      const confirmation = normalizeImagePreviewConfirmation(fields);
+      return confirmation
+        ? { ok: true, action: { type: "confirm_image_preview", ...confirmation } }
+        : { ok: false, reason: "malformed_decision", message: "我还没核对清楚截图里的场次或时间。请说一下要加哪几场。" };
+    }
     case "clarify":
       return normalizeClarify({ action: "clarify", question: value.question, missing: value.missing, createDraft: value.createDraft, responseMode:value.responseMode, resolution:value.resolution });
     default:
@@ -1016,6 +1040,22 @@ function questionForMissing(fields: string[]): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// 只接收日期和空档条件。时间由日历计算，模型不能传入外部联系或决定发给谁。
+export function normalizeAvailabilityMessage(value: Record<string, unknown>): AvailabilityMessageArguments | undefined {
+  if (Object.keys(value).some(key => !['dates', 'preferredWindow', 'startTime', 'endTime', 'durationMinutes'].includes(key))) return;
+  const { dates, preferredWindow, startTime, endTime, durationMinutes } = value;
+  if (!Array.isArray(dates) || dates.length < 1 || dates.length > 7 || dates.some(date => typeof date !== 'string' || !isValidDate(date))) return;
+  const unique = [...new Set(dates as string[])].sort();
+  if (Date.parse(unique.at(-1)!) - Date.parse(unique[0]) > 13 * 86400000) return;
+  if (preferredWindow !== undefined && preferredWindow !== 'morning' && preferredWindow !== 'afternoon' && preferredWindow !== 'evening') return;
+  const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/u;
+  if (startTime !== undefined && (typeof startTime !== 'string' || !clock.test(startTime))) return;
+  if (endTime !== undefined && (typeof endTime !== 'string' || !clock.test(endTime))) return;
+  if (startTime && endTime && startTime >= endTime) return;
+  if (durationMinutes !== undefined && (typeof durationMinutes !== 'number' || !Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > 720)) return;
+  return { dates: unique, preferredWindow, startTime, endTime, durationMinutes };
 }
 
 function isNonEmptyString(value: unknown): value is string {

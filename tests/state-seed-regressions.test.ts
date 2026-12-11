@@ -52,7 +52,7 @@ describe("confirmation state round-trip", () => {
     const draft = roundTrip({ pending_image_draft: {
       ...event, sourceIds: [" seed_existing ", "", " ", 7, null, "seed_existing", "seed_other"],
     } }).pending_image_draft;
-    expect(draft?.sourceIds).toEqual(["seed_existing", "seed_other"]);
+    expect(draft).toHaveProperty("sourceIds", ["seed_existing", "seed_other"]);
   });
 
   it.each(["seed_existing", ["", " ", null, 7]])("drops invalid source lists and reminder flags", (sourceIds) => {

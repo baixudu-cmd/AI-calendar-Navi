@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, realpath, rm, writeFile, readFile } from 'node:fs/promises';
 import { createModelGateway } from '../model-gateway.mjs';
@@ -272,4 +273,94 @@ test('微信图片即使图注要求直接写入，仍须另发确认，并凭�
   await bridge({ ...route, messageId: 'confirm-expired', text: '确认图片日程' });
   assert.match(replies.at(-1), /草案已经过期/u);
   assert.equal(writes.length, 1);
+});
+
+test('微信一图多场可按编号确认并微调时间，原日历、选中场次和回执逐一核对', async t => {
+  const f = await fixture(t), modules = await loadLegacyCore(legacyDirectory), repository = createMemoryRepository();
+  const scope = { tenantId: 'fixture-team', userId: 'grouped-image' };
+  const secret = 'synthetic-only-image-channel-secret';
+  const now = Date.parse('2027-05-09T08:00:00+08:00');
+  const date = '2027-05-10', writes = [], replies = [];
+  const originalTarget = { id: 'calendar-for-this-image', timezone: 'Asia/Shanghai' };
+  let activeTarget = originalTarget;
+  const meeting = (title, startTime, endTime) => ({ title, date, startTime, endTime, startTimeEvidence: startTime });
+  const planned = [meeting('核对看板', '09:10', '09:30'), meeting('展厅彩排', '14:25', '14:50'), meeting('设备交接', '17:10', '17:40')];
+  const ocr = planned.map(event => `${event.title} ${date} ${event.startTime}—${event.endTime}`).join('\n\n');
+  const core = createNaviCore({ repository, modules, clock: () => new Date(now).toISOString(),
+    calendarDirectory: {
+      async getDefaultTarget() { return activeTarget; },
+      async bindAdapter(_scope, { target }) {
+        return {
+          async listEvents() { return { ok: true, data: [], complete: true }; },
+          async createEvent(event) {
+            writes.push({ target, event });
+            return { ok: true, data: { id: 'fixture-image-event-' + writes.length, title: event.title,
+              start: `${event.date} ${event.startTime}`, end: `${event.date} ${event.endTime}` } };
+          },
+        };
+      },
+    },
+    async complete(payload) {
+      const request = JSON.parse(payload.messages.find(message => message.role === 'user').content);
+      if (!payload.tools) return { model: 'synthetic', choices: [{ message: { role: 'assistant', content: JSON.stringify({
+        scope: 'scheduling', outcomeStates: (request.operations || []).map(({ operationId, state }) => ({ operationId, state })), paragraphs: [],
+      }) } }] };
+      const choose = (name, args) => {
+        assert.ok(payload.tools.some(tool => tool.function.name === name));
+        return { model: 'synthetic', choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
+          tool_calls: [{ id: 'synthetic-image-model-call', type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+        } }] };
+      };
+      if (request.inputOrigin.type === 'image_text') return choose('select_calendar_create_events', { events: planned });
+      if (request.text === '彩排改到15:30') return choose('select_calendar_create_event', meeting('展厅彩排', '15:30', '15:55'));
+      if (request.text === '明天的安排') return choose('select_calendar_list_events', { date });
+      const ref = request.confirmationCandidates.find(item => item.kind === 'image')?.ref;
+      if (!ref) return choose('select_assistant_reply', { kind: 'acknowledge' });
+      const items = request.text === '只加第4场' ? [{ number: 4 }]
+        : request.text === '加第1、2场。第二场改到三点半' ? [{ number: 1 }, { number: 2, startTime: '15:30', startTimeEvidence: '三点半' }] : undefined;
+      return choose('select_calendar_confirm_image_preview', { confirmed: true, confirmationRef: ref, ...(items ? { items } : {}) });
+    },
+  });
+  const verify = createWechatVerifier({ secrets: async () => secret, clock: () => now });
+  const api = createApplication({ core, identity: { async resolveWechat({ envelope }) {
+    await verify(envelope);
+    return { scope, authorization: { kind: 'wechat', id: 'fixture-binding' } };
+  } } });
+  const resolveMedia = await createTrustedMediaResolver({ mediaDirectories: [], vision: f.vision,
+    fetch: async () => Response.json({ choices: [{ message: { content: ocr } }] }) });
+  const bridge = await createNextDirectWeixinBridge({ endpoint: 'http://127.0.0.1/api', legacyDirectory, journalPath: path.join(f.dir, 'group-journal.json'),
+    secretSource: async () => secret, now: () => now, resolveMedia, fetch: async (_url, request) => Response.json(await api.request(JSON.parse(request.body))) });
+  const route = { accountId: 'fixture-bot', senderId: 'fixture-sender', send: async reply => replies.push(reply) };
+  const send = (messageId, text) => bridge({ ...route, messageId, text });
+  const image = messageId => bridge({ ...route, messageId, text: '都直接加进日历', mediaType: 'image/png', loadMedia: async () => png });
+  await image('preview-multi');
+  assert.match(replies.at(-1), /1\. .*核对看板[\s\S]*2\. .*展厅彩排[\s\S]*3\. .*设备交接/u);
+  assert.equal(writes.length, 0);
+  activeTarget = { ...originalTarget, id: 'new-default-calendar' };
+  await send('generic-create-from-preview', '彩排改到15:30');
+  assert.match(replies.at(-1), /截图里的安排/u);
+  await send('invalid-selection', '只加第4场');
+  assert.match(replies.at(-1), /有 3 场/u);
+  assert.equal(writes.length, 0);
+  await send('natural-confirm', '加第1、2场。第二场改到三点半');
+  assert.equal(writes.length, 2);
+  assert.ok(writes.every(write => write.target.id === originalTarget.id));
+  assert.deepEqual(writes.map(({ event }) => [event.title, event.startTime, event.endTime]),
+    [['核对看板', '09:10', '09:30'], ['展厅彩排', '15:30', '15:55']]);
+  assert.match(replies.at(-1), /15:30.*15:55.*展厅彩排|展厅彩排.*15:30.*15:55/u);
+  await send('natural-confirm', '加第1、2场。第二场改到三点半');
+  await send('confirmation-again', '加进去');
+  assert.equal(writes.length, 2);
+
+  await image('preview-missing-binding');
+  const sessionId = 'session_' + createHash('sha256').update(JSON.stringify('default')).digest('hex');
+  await repository.transaction(scope, async tx => {
+    const session = await tx.get('core_state', sessionId), bindings = { ...session.data.bindings };
+    delete bindings.pending_image_draft;
+    await tx.put('core_state', sessionId, { ...session.data, bindings }, { expectedRevision: session.revision });
+  });
+  await send('calendar-read-with-orphan-draft', '明天的安排');
+  await send('confirmation-with-orphan-draft', '加进去');
+  assert.match(replies.at(-1), /原来的日历/u);
+  assert.equal(writes.length, 2);
 });

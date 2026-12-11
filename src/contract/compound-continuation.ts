@@ -128,7 +128,7 @@ export function compoundCoverage(kinds: readonly CompoundIntent[], name: string,
         if (tool==='calendar.update_and_create_events') { for (const _ of value.updates || []) selected.push('update'); for (const _ of value.events || []) selected.push('create'); return; }
         if (tool==='calendar.create_and_clarify') { for (const _ of value.events || []) selected.push('create'); selected.push('pending'); return; }
         if (tool==='calendar.create_events') { for (const _ of value.events || []) selected.push('create'); return; }
-        const byTool: Partial<Record<CalendarToolName, CompoundActionCount>> = {'calendar.create_event':'create','calendar.create_reminder':'create','calendar.update_event':'update','assistant.remember_todo':'todo','calendar.list_events':'read','assistant.review_agenda':'read','assistant.clarify':'pending'};
+        const byTool: Partial<Record<CalendarToolName, CompoundActionCount>> = {'calendar.create_event':'create','calendar.create_reminder':'create','calendar.update_event':'update','assistant.remember_todo':'todo','assistant.remind_todo':'todo','calendar.list_events':'read','assistant.review_agenda':'read','assistant.clarify':'pending'};
         const kind = byTool[tool as CalendarToolName];
         if (kind) selected.push(kind);
     };

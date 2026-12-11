@@ -50,6 +50,10 @@ Undo stores the most recent verified single-event write and its source calendar.
 
 The notification role runs a daily memory sweep at each person's local hour. It saves the derived experience and that day's marker together. Confirmed preferences stay authoritative. Recurrence rules used for writes and reminders share a single representation. The WeChat media bridge can transcribe or read supplied attachments through cloud endpoints after a bounded conversion. Image output can only enter the calendar through the confirmation flow.
 
+The scheduler subtracts verified busy intervals once for free-time suggestions, copyable availability and briefing suggestions. A prospective meeting uses the regular schedule confirmation. The executor checks again for conflicts before writing. The image flow keeps up to five numbered drafts for ten minutes and retains the original calendar. It validates chosen indices and any supplied clock before passing the confirmed drafts to the regular calendar executor.
+
+Briefings can suggest a verified open interval for a due or repeatedly postponed todo. A weekly memory question requires repeated scheduling feedback and a sent briefing receipt before an explicit answer can confirm it. Meeting reminders only add access details from a verified event snapshot or a single clearly related todo.
+
 
 ## Main Modules
 

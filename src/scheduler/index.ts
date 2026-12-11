@@ -482,6 +482,7 @@ function applyScheduleChange(
       ...(change?.reminderMinutes !== undefined || item.reminderMinutes !== undefined
         ? { reminderMinutes: change?.reminderMinutes !== undefined ? change.reminderMinutes : item.reminderMinutes }
         : {}),
+      ...(item.reminderAtStart === true ? { reminderAtStart: true } : {}),
       ...(change?.notes !== undefined || item.notes !== undefined ? { notes: change?.notes !== undefined ? change.notes : item.notes } : {}),
     },
   };

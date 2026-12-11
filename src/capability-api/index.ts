@@ -299,17 +299,19 @@ function modelToolCapability(toolName: CalendarToolName): CapabilityApiEntry {
 
 // 标注工具可能产生的外部副作用。
 function sideEffectsForTool(toolName: CalendarToolName): string[] {
-  if (toolName === "calendar.list_events" || toolName === "calendar.daily_briefing") return ["只读日历"];
+  if (toolName === "calendar.list_events" || toolName === "calendar.daily_briefing" || toolName === "calendar.draft_availability_message") return ["只读日历"];
   if (toolName === "assistant.settings_summary") return ["只读配置诊断", "不暴露密钥原文"];
   if (toolName === "assistant.status_overview") return ["只读短期状态和 Seed Lite"];
   if (toolName === "assistant.dismiss_context") return ["只清理短期 pending 状态", "不写日历", "不删除 Seed Lite"];
-  if (toolName === "assistant.manage_todos" || toolName === "assistant.remember_todo") return ["可写 Seed Lite"];
+  if (toolName === "assistant.manage_todos" || toolName === "assistant.remember_todo" || toolName === "assistant.remind_todo")
+    return ["可写待办", "已开启微信提醒时可更新该待办的投递任务"];
   if (toolName === "calendar.propose_schedule") return ["可读 Seed Lite", "可写 pending_schedule", "确认后可写日历"];
   if (toolName === "calendar.confirm_schedule") return ["可写 pending_schedule", "确认后可写日历"];
   if (toolName === "calendar.delete_event" || toolName === "calendar.delete_events" || toolName === "calendar.confirm_delete") {
     return ["可写 pending_delete", "确认后可删除日历事件"];
   }
   if (toolName === "calendar.confirm_create") return ["确认后可写日历"];
+  if (toolName === "calendar.confirm_image_preview") return ["确认后可写草案原日历", "可登记微信提醒"];
   if (toolName === "assistant.clarify") return ["可写 pending_clarification"];
   if (toolName === "calendar.update_event") return ["可写日历", "可刷新对应未发送微信提醒"];
   if (toolName === "calendar.create_recurring_event") return ["可写日历", "使用飞书原生 recurrence", "不展开微信提醒队列"];
@@ -321,9 +323,12 @@ function stateForTool(toolName: CalendarToolName): string[] {
   if (toolName === "calendar.update_event") return ["last_event", "briefing_items"];
   if (toolName === "calendar.propose_schedule") return ["pending_schedule", "seed_items", ...GROUPED_WATCHLIST_STATE];
   if (toolName === "calendar.confirm_schedule") return ["pending_schedule"];
-  if (toolName === "assistant.manage_todos") return ["seed_items", ...GROUPED_WATCHLIST_STATE];
+  if (toolName === "assistant.manage_todos" || toolName === "assistant.remember_todo" || toolName === "assistant.remind_todo")
+    return ["seed_items", "todo_list_view", ...GROUPED_WATCHLIST_STATE];
   if (toolName === "calendar.delete_event" || toolName === "calendar.delete_events" || toolName === "calendar.confirm_delete") return ["pending_delete"];
   if (toolName === "calendar.confirm_create") return ["pending_conflict"];
+  if (toolName === "calendar.confirm_image_preview") return ["pending_image_draft", "last_event"];
+  if (toolName === "calendar.draft_availability_message") return [];
   if (toolName === "calendar.daily_briefing") return ["briefing_items", "seed_items", ...GROUPED_WATCHLIST_STATE];
   if (toolName === "assistant.settings_summary") return [];
   if (toolName === "assistant.status_overview") {

@@ -8,6 +8,7 @@ import { eligibleDayList, eligibleFastCreate, matchesFastCreate, recoverClockCla
 import { decisionCoreInstructions, decisionScenarioInstructions } from './decision-instructions.mjs';
 import { isMobileTodoListRequest } from '../legacy/watchlist-pullback/mobile-list.js';
 import { MAX_SNOOZE_MINUTES, hasStandaloneShift, validatesSnoozeDuration } from '../legacy/agent-api/update-shift-source.js';
+import { parseMeetingInvitation, reconcileMeetingInvitation } from '../legacy/agent-api/meeting-invitation.js';
 
 // 工具的数据覆盖属于宿主能力合同，避免模型把未完成队列误当成全部安排。
 const READ_CONTRACTS = Object.freeze({
@@ -48,7 +49,8 @@ function actionDescription(modules, toolName) {
     'assistant.manage_memory': '新增、修改或撤回日程习惯时先生成预览。历史和推测不能当已确认偏好。',
     'calendar.plan_range': '用户要安排多天的待办时保留日期、时段、用时和截止日。续改使用现有方案与任务真实编号。',
     'calendar.propose_schedule': '如果用户交代在某具体时刻以后、以前或某两个钟点之间安排事项，带上已知日期、时段及场次名称，把明确边界填进 preferredStartTime 和 preferredEndTime，由服务查冲突并生成确认前的方案。',
-    'assistant.remember_todo': '用户明确要求在某个时刻提醒他做一件独立待办时，将该时刻填入 reminderAt（YYYY-MM-DD HH:mm）。已订日程的提醒用日历提醒动作；宽泛时间不要填成自选钟点。',
+    'assistant.remember_todo': '只记事时使用。用户明确说要在某个钟点提醒他做一件独立待办，选择 assistant.remind_todo，不能只填写处理日期或时段。',
+    'assistant.remind_todo': '按原话设置待办的一次微信提醒。完整填 title、reminderAt（YYYY-MM-DD HH:mm）和 startTimeEvidence。会议的已有日历提醒由会议工具处理。',
     'assistant.manage_todos': '用户说某项已经做完，选 complete；明确说取消那项、无需再做，选 delete。按标题或描述找到唯一事项时用真实 seedId，多个相似事项无法区分就追问。说“第 2 和第 4 个”填 itemNumbers，说单个序号填 itemNumber，不填 group。序号优先沿用上次展示的完整列表。',
     'assistant.status_overview': '仅覆盖未完成事项，不读取已排日历，不能单独回答已排与待排事项的完整状态。',
     'assistant.review_agenda': '覆盖范围内已排日历、待办和未确认方案；混合状态总结必须同时保留已排和待排两类事实。',
@@ -282,6 +284,9 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       if (context.state?.turn_receipts) context.state.turn_receipts = context.state.turn_receipts.map(({updateAndCreateRecovery, ...receipt}) => receipt);
       if(focus.mode!=='all')context.focusPolicy={mode:focus.mode,instruction:focusInstructions(focus)};
       context.inputOrigin = inputOrigin;
+      const invitation = inputOrigin?.type === 'text' ? parseMeetingInvitation(request.text) : undefined;
+      if (invitation) context.meetingInvitation = { platform: invitation.platform, time: invitation.time,
+        ambiguous: invitation.ambiguous, hasTitle: Boolean(invitation.title), hasLink: Boolean(invitation.link), hasPasscode: Boolean(invitation.passcode) };
       const openGroup = inputOrigin?.type === 'text' ? modules.api.openGroupReply?.(request.text,request.state,request.now,request.timezone) : undefined;
       if (openGroup?.members) context.unfinishedSteps = { members:openGroup.members, instruction:'只续这次补时间的事项。每个步骤用自己的 continuationId、原日期和对应时间；已经完成的步骤不用重做。' };
       const compound = inputOrigin?.type === 'text' && focus.mode === 'all' ? modules.api.compoundIntents?.(request.text) || [] : [];
@@ -321,7 +326,7 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       // 只有整句都能核对成单一条件新建时才直接选候选；执行器仍查询真实忙闲并核对冲突。
       const confirmedMemory = context.secretaryContext?.confirmedMemory;
       const hasAlias = confirmedMemory?.partial || confirmedMemory?.entries?.some(entry => entry.kind === 'alias');
-      if (availabilityDraft && !hasAlias && focus.mode === 'all' && !compound.length && !openGroup && !copyRequest && !reuseRequest) {
+      if (availabilityDraft && !invitation && !hasAlias && focus.mode === 'all' && !compound.length && !openGroup && !copyRequest && !reuseRequest) {
         try {
           const action = prepareCoreAction(modules, { toolName: 'calendar.create_event', arguments: availabilityDraft }, request);
           if (action.type === 'create_event') {
@@ -408,6 +413,14 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
         // 未完成动作的参数错误不能被一句普通确认掩盖；可继续修正、追问或据实讨论。
         if (unresolvedActionRejection && toolName === 'assistant.reply' && parameters.kind === 'acknowledge') return reject(toolName, 'UNRESOLVED_ACTION', '刚才的业务动作尚未通过核对，不能只确认后结束。请保留原交代，修正参数或追问实际缺项。');
         if (hasUnknownContextReference(parameters, knownRefs)) return reject(toolName, 'INVALID_CONTEXT_REFERENCE', '候选引用不在本轮eventCandidates中；只读日历事实不会新增context ref。');
+        if (invitation && toolName === 'calendar.create_event') {
+          const problem = reconcileMeetingInvitation(parameters, invitation, context.timezone);
+          if (problem) return reject(toolName, 'INVITATION_FACTS_UNVERIFIED', problem);
+        }
+        if (invitation && !invitation.ambiguous && toolName === 'assistant.clarify' && parameters.createDraft) {
+          const problem = reconcileMeetingInvitation(parameters.createDraft, invitation, context.timezone, true);
+          if (problem) return reject(toolName, 'INVITATION_FACTS_UNVERIFIED', problem);
+        }
         if (onlyWindowClocks && toolName === 'assistant.clarify' && !parameters.continuationId && !parameters.resolution &&
             parameters.createDraft?.title && parameters.createDraft.date && parameters.missing?.length === 1 &&
             parameters.missing[0] === 'startTime' && !['hold', 'review'].includes(parameters.responseMode)) {

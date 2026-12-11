@@ -17,6 +17,7 @@ import {normalizeTodoNotes} from '../contract/todo-notes.js';
 import {normalizeTurnReceipts,type TurnReceipt} from './turn-receipts.js';
 import {validDurationHold,type DurationHold} from '../agent-api/duration-continuation.js';
 import {reconcilePendingContext} from './pending-context.js';
+import { normalizePendingImagePreview, type ImagePreview } from './image-preview.js';
 
 export type LastEventState = {
   recurringSeries?:boolean;
@@ -122,6 +123,7 @@ export type PendingScheduleItemState = {
   durationMinutes: number;
   location?: string;
   reminderMinutes?: number | number[];
+  reminderAtStart?: boolean;
   notes?: string;
 };
 
@@ -133,6 +135,7 @@ export type PendingScheduleOptionState = {
 export type PendingScheduleState = {
   date: string;
   options: PendingScheduleOptionState[];
+  suggestedForClarification?: string;
   cleanupWindow?: CleanupWindow;
 };
 
@@ -153,7 +156,7 @@ export type ShortTermState = {
   pending_delete?: PendingDeleteState;
   pending_conflict?: PendingConflictState;
   pending_schedule?: PendingScheduleState;
-  pending_image_draft?: EventDraft;
+  pending_image_draft?: ImagePreview | EventDraft;
   seed_items?: SeedLiteItem[];
   todo_list_view?: MobileTodoView;
   pending_reminder_seed_items?: SeedLiteItem[];
@@ -243,7 +246,7 @@ function sanitizeState(value: Record<string, unknown>): ShortTermState {
   if (pendingConflict) next.pending_conflict = retainCleanupWindow(pendingConflict,value.pending_conflict);
   const pendingSchedule = normalizePendingSchedule(value.pending_schedule);
   if (pendingSchedule) next.pending_schedule = retainCleanupWindow(pendingSchedule,value.pending_schedule);
-  const pendingImageDraft = normalizeRequiredEventDraft(value.pending_image_draft);
+  const pendingImageDraft = normalizePendingImagePreview(value.pending_image_draft) || normalizeRequiredEventDraft(value.pending_image_draft);
   if (pendingImageDraft) next.pending_image_draft = pendingImageDraft;
   if (Array.isArray(value.seed_items)) {
     const seedItems = value.seed_items.map(normalizeSeedItem).filter((item): item is SeedLiteItem => Boolean(item));
@@ -434,7 +437,9 @@ function normalizePendingSchedule(value: unknown): PendingScheduleState | null {
   if (!isRecord(value) || !isNonEmptyString(value.date) || !isValidDate(value.date) || !Array.isArray(value.options)) return null;
   const options = value.options.map(normalizePendingScheduleOption).filter((option): option is PendingScheduleOptionState => Boolean(option));
   if (options.length === 0) return null;
-  return { date: value.date, options };
+  const link = value.suggestedForClarification;
+  return { date: value.date, options, ...(typeof link === 'string' && link.startsWith('ctx:') && link.length <= 210
+    ? { suggestedForClarification: link } : {}) };
 }
 
 function normalizePendingScheduleOption(value: unknown): PendingScheduleOptionState | null {
@@ -480,6 +485,7 @@ function normalizePendingScheduleItem(value: unknown): PendingScheduleItemState 
     ...(typeof value.reminderMinutes === "number" || Array.isArray(value.reminderMinutes)
       ? { reminderMinutes: value.reminderMinutes as number | number[] }
       : {}),
+    ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
     ...(typeof value.notes === "string" ? { notes: value.notes } : {}),
   };
   return item;

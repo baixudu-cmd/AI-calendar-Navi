@@ -126,6 +126,10 @@ function evidenceDescribesStartTime(value: Record<string, unknown>, options: Tim
         return false;
     const evidence = normalizeEvidenceText(value.startTimeEvidence);
     const hour = Number(value.startTime.split(":")[0]);
+    // 英文会议邀请提供明确 AM/PM 时，只接受该钟点的等价 24 小时写法。
+    const twelveHour = /^(0?[1-9]|1[0-2]):([0-5]\d)(am|pm)$/iu.exec(evidence);
+    if (twelveHour) return hour === (Number(twelveHour[1]) % 12) + (twelveHour[3].toLowerCase() === 'pm' ? 12 : 0)
+        && value.startTime.split(':')[1] === twelveHour[2];
     if (hour === 12 && evidence.includes('上午') || hour === 0 && evidence.includes('晚上'))
         return containsBoundedTimeVariant(evidence, canonicalStartTimeEvidenceVariants(value.startTime, false)
             .filter(variant => variant.startsWith(hour === 12 ? '上午' : '晚上')));

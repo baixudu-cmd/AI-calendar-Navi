@@ -10,6 +10,15 @@ export function canAcceptScheduleChoice(source: string) {
     return !/[?？“”「」]/.test(source) &&
         !/^(?:如果|假如|要是|先看看|先别|等等|不着急|别急)|(?:不选|不要|不行|不想|别选|别记|别排|先不|能不能|可以吗|行吗|怎么样|如何|还在考虑|几点开始|什么时候|有没有)|吗[。\s]*$/.test(source);
 }
+
+// 单一空档建议可以直接答应。把明确给出的另一个钟点交回原有待补事项。
+export function canAcceptSuggestedSlot(source: string, pending: PendingScheduleState): boolean {
+  if (!canAcceptScheduleChoice(source)) return false;
+  const reply = source.normalize('NFKC').trim().toLowerCase().replace(/[。.!！\s]+$/u, '');
+  const confirmations = ['行', '好', '好的', '可以', '可以的', '对', '对的', '就这样', '行啊', '好啊',
+    '好呀', '确认', '确认安排', '定了', '就这么定', '就按你说的', '就按你说的时间', '就按你说的时间排吧', 'ok', 'yes'];
+  return confirmations.includes(reply) || resolveScheduleOption(source, pending) === 1;
+}
 // 取消要有本轮操作意图，暂缓比较不消费待选方案。
 export function canCancelScheduleChoice(source: string) {
     const text = source.normalize("NFKC").trim();

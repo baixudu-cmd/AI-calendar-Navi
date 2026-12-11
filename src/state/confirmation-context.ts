@@ -1,6 +1,7 @@
 // 待确认引用绑定当前业务对象，不能把另一个旧确认误当成本轮授权。
 import {createHash} from 'node:crypto';
 import type {ShortTermState} from './index.js';
+import { activeImagePreview } from './image-preview.js';
 const TOOL_KIND:Record<string,string>={'calendar.confirm_delete':'delete','calendar.confirm_create':'conflict','calendar.confirm_schedule':'schedule'};
 // 引用只包含对象摘要和业务名称，不携带凭据或执行能力。
 export function confirmationContext(state:ShortTermState, now?:string){
@@ -13,6 +14,8 @@ export function confirmationContext(state:ShortTermState, now?:string){
  add('conflict',state.pending_conflict,'存在冲突的创建');
  add('schedule',state.pending_schedule,'待确认时段推荐');
  if(state.pending_plan?.status==='draft' && live(state.pending_plan.expiresAt))add('plan',state.pending_plan.id,'待确认多日规划');
+ const image = activeImagePreview(state, now);
+ if (image) add('image', image, image.items.length === 1 ? image.items[0].title : '截图中的日程');
  if(state.pending_clarification?.missing.includes('confirmed'))add('draft',state.pending_clarification.createDraft,state.pending_clarification.createDraft?.title||'待确认草案');
  return items;
 }
@@ -22,6 +25,11 @@ export function bindConfirmationCall<T extends {toolName:string;arguments?:Recor
 ):Omit<T,'arguments'> & {arguments?:Record<string,unknown>} {
   const all = confirmationContext(state,now);
   const args = value.arguments || {};
+  if (value.toolName === 'calendar.confirm_image_preview') {
+    const target = all.find(item => item.kind === 'image');
+    if (!target || args.confirmationRef !== target.ref) throw Error('当前图片草案已经变化或过期。');
+    return value;
+  }
   if(value.toolName === 'assistant.confirm_memory'){
     const target = all.find(item => item.kind === 'memory');
     if(!target || args.confirmationRef !== target.ref) throw Error('请明确确认当前这条记忆变更。');

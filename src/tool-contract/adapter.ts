@@ -21,6 +21,8 @@ export function toolCallToCalendarAction(call: AdaptableCalendarToolCall): Calen
       return { type: "create_event", event: call.arguments };
     case "calendar.create_events":
       return { type: "create_events", events: call.arguments.events };
+    case "calendar.confirm_image_preview":
+      return { type: "confirm_image_preview", ...call.arguments };
     case "calendar.create_and_clarify":
       return { type: "create_and_clarify", events: call.arguments.events, clarification: call.arguments.clarification };
     case "calendar.create_and_propose_schedule":
@@ -38,6 +40,8 @@ export function toolCallToCalendarAction(call: AdaptableCalendarToolCall): Calen
       return { type: "analyze_schedule", ...call.arguments };
     case "calendar.list_events":
       return { type: "list_events", ...call.arguments };
+    case 'calendar.draft_availability_message':
+      return { type: 'draft_availability_message', ...call.arguments };
     case "calendar.update_event":
       return { type: "update_event", target: call.arguments.target.kind==='context_event'?call.arguments.target:toEventReference(call.arguments.target), patch: call.arguments.patch,...(call.arguments.adjustment?{adjustment:call.arguments.adjustment}:{}) };
     case "calendar.update_and_create_events":

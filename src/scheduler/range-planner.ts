@@ -2,6 +2,7 @@
 import {normalizeExcludedWindows,type ExcludedWindow} from './excluded-windows.js';
 import type { FeishuCalendarEvent } from '../calendar/feishu/types.js';
 import { calendarDayInterval, calendarEventInterval } from '../calendar/time-interval.js';
+import { subtractBusyWindows as freeWindows } from './free-windows.js';
 
 export const RANGE_PLAN_DEFAULTS = Object.freeze({ workStart: '09:00', workEnd: '18:00', bufferMinutes: 15, stepMinutes: 15, minBlockMinutes: 30, weekdays: [1, 2, 3, 4, 5] as readonly number[] });
 export type RangePlanTask = { beforeEvent?:import('../contract/before-event.js').BeforeEventDependency; id: string; title: string; durationMinutes: number; durationEstimated?: boolean; excludedWindows?: ExcludedWindow[]; excludedWindowsEstimated?: boolean; priority?: 1 | 2 | 3; deadline?: string; preferredDate?: string; preferredStartTime?: string; preferredEndTime?:string; startTime?:string; preferredWindow?: 'morning' | 'afternoon' | 'evening'; splitAllowed?: boolean; minBlockMinutes?: number; sourceIds?: string[]; location?: string; notes?: string; reminderAtStart?: boolean; reminderMinutes?: number | number[] };
@@ -75,19 +76,6 @@ function taskWindows(task: RangePlanTask, config: Settings): Window[] {
   if(start<config.workStart||start<preferred[0]!||task.preferredStartTime&&start<clock(task.preferredStartTime)!)return [];
   if (start >= end) return [];
   return config.dates.filter(date => (!task.deadline || date <= task.deadline) && (!task.preferredDate || date === task.preferredDate) && config.weekdays.includes(new Date(date + 'T00:00:00Z').getUTCDay())).map(date => { const midnight = dateMinute(date)!; return { date, midnight, start: Math.max(midnight + start,config.notBefore??-Infinity), end: midnight + end }; });
-}
-
-// 用所有原占用和已规划任务扣除窗口，重叠、全天和跨日占用使用同一套边界。
-function freeWindows(windows: Window[], occupied: Block[], step: number): Window[] {
-  const blocks = [...occupied].sort((a, b) => a.start - b.start || a.end - b.end), result: Window[] = [];
-  for (const window of windows) {
-    let cursor = window.start;
-    // 候选开始按当天零点对齐步长，分钟余数不受运行机器时区影响。
-    const add = (end: number) => { const start = window.midnight + Math.ceil((cursor - window.midnight) / step) * step; if (start < end) result.push({ ...window, start, end }); };
-    for (const block of blocks) { if (block.end <= cursor) continue; if (block.start >= window.end) break; if (block.start > cursor) add(Math.min(block.start, window.end)); cursor = Math.max(cursor, block.end); if (cursor >= window.end) break; }
-    if (cursor < window.end) add(window.end);
-  }
-  return result;
 }
 
 // 一项任务先完整试排，未排完就返回空，不能把半个任务或临时占位带到下一项。

@@ -1,6 +1,7 @@
 // 为日程决策构建结构化上下文与提示词，供独立决策客户端和微信服务共用。
 import { readContextEventCandidates } from '../../state/business-resolution.js';
 import { activeTodoForDecision } from '../../state/active-todo.js';
+import { activeImagePreview } from '../../state/image-preview.js';
 import { buildConversationContext } from '../../state/conversation.js';
 import { confirmationContext } from '../../state/confirmation-context.js';
 import type { ReplyPresentation } from '../../dialogue/reply-types.js';
@@ -48,6 +49,7 @@ export function buildModelDecisionContext(request: DecisionRequest) {
     state: {
       ...state,
       active_todo: activeTodoForDecision(state, request.now),
+      pending_image_draft: activeImagePreview(state, request.now),
       conversation_context: undefined,
       turn_receipts: state.turn_receipts?.map(({ createRecovery, ...receipt }) => receipt),
     },

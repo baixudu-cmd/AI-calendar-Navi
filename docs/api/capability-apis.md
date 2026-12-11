@@ -32,16 +32,19 @@
 | `model_tool.calendar.confirm_plan` | implemented | `src/agent-api/range-planning.ts` | 确认或取消当前版本，逐段保存进度 | 明确确认后可写日历与提醒 |
 | `model_tool.assistant.scope_decline` | implemented | `src/business-scope/index.ts` | 固定回复业务以外的请求 | 不改业务状态 |
 | `model_tool.calendar.list_events` | implemented | `src/tool-contract` | 查询一天或一段日期日程 | 只读日历 |
+| `model_tool.calendar.draft_availability_message` | implemented | `src/agent-api/availability-message.ts` | 从真实空档生成可复制的约时间消息 | 只读日历 |
 | `model_tool.calendar.update_event` | implemented | `src/tool-contract` | 修改本地状态引用的日程，支持刚展示日程编号，或按结构化日期、时间段、标题查找唯一日程后修改 | 可写日历；可刷新对应未发送微信提醒 |
 | `model_tool.calendar.update_and_create_events` | implemented | `src/tool-contract` | 同一句里先修改已有日程，再创建明确时间的新日程 | 可写日历；先执行修改，再执行创建；可刷新或登记提醒 |
 | `model_tool.calendar.propose_schedule` | implemented | `src/tool-contract` | 推荐排程空档，可引用待推进目标，也可基于当前推荐重新推荐；回复会显示候选数量和确认边界 | 读 Seed Lite，写 `pending_schedule`，确认后才写日历 |
 | `model_tool.calendar.confirm_schedule` | implemented | `src/tool-contract` | 确认、取消或修改推荐位 | 确认后可写日历 |
 | `model_tool.assistant.remember_todo` | implemented | `src/tool-contract` | 记录待推进事项，可携带日期和粗时段 | 可写 Seed Lite，可按粗时段自动安排安全时间 |
-| `model_tool.assistant.manage_todos` | implemented | `src/tool-contract` | 查看、完成、取消、搁置、查看搁置区、恢复、修改待推进，支持批量完成 / 取消，也可记录提醒时间或关闭提醒 | 只改 Seed Lite，不写日历、不登记提醒队列 |
+| `model_tool.assistant.remind_todo` | implemented | `src/tool-contract` | 记录带明确通知时间的独立待办 | 写待办，可登记微信提醒 |
+| `model_tool.assistant.manage_todos` | implemented | `src/tool-contract` | 查看、完成、取消或修改待办及其通知时间 | 写待办并同步对应的微信投递任务 |
 | `model_tool.calendar.delete_event` | implemented | `src/tool-contract` | 发起单个删除确认；支持刚展示日程编号，也可按结构化日期、时间段、标题查找候选 | 写 `pending_delete` |
 | `model_tool.calendar.delete_events` | implemented | `src/tool-contract` | 发起批量删除确认 | 写 `pending_delete` |
 | `model_tool.calendar.confirm_delete` | implemented | `src/tool-contract` | 确认或取消删除 | 确认后可删日历，并取消对应未发送微信提醒 |
 | `model_tool.calendar.confirm_create` | implemented | `src/tool-contract` | 确认或取消冲突后的创建 | 确认后可写日历 |
+| `model_tool.calendar.confirm_image_preview` | implemented | `src/agent-api/image-preview.ts` | 确认图片中的全部或指定场次，可修改开始时间 | 明确确认后可写草案原日历 |
 | `model_tool.calendar.daily_briefing` | implemented | `src/tool-contract` | 生成早报或晚报；用户明确问某一天安排时可带 `date` | 读日历；可更新 Seed Lite 拉回次数、搁置状态和分组 Watchlist 短期状态 |
 | `model_tool.assistant.settings_summary` | implemented | `src/tool-contract` | 总结关键设置和修改入口 | 只读配置诊断，不暴露密钥原文 |
 | `model_tool.assistant.status_overview` | implemented | `src/tool-contract` | 总结当前还挂着的待处理上下文，并给出自然下一步 | 只读短期状态和 Seed Lite，会同步 `state.seed_items` 供后续编号续接 |

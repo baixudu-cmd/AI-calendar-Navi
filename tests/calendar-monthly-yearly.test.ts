@@ -7,8 +7,20 @@ import { normalizeDecision, type EventDraft, type RecurrenceRuleDraft } from '..
 import { createShortTermStateStore } from '../src/state/index.js';
 import { validateToolCall, toolCallToCalendarAction } from '../src/tool-contract/index.js';
 import { createMemoryWechatReminderStore } from '../src/wechat-reminder/index.js';
+import { buildActionReply } from '../src/reply/index.js';
 
 const draft = { title: '合成设备结算', date: '2027-01-31', startTime: '09:00', endTime: '09:30' };
+
+it.each([
+  { date: '2027-01-31', frequency: 'monthly' as const, note: '碰到没有这一天的月份，会跳过那一次。' },
+  { date: '2028-02-29', frequency: 'yearly' as const, note: '非闰年会跳过这一天。' },
+])('微信仅在供应商确认重复日期后提示 $frequency 缺日', ({date, frequency, note}) => {
+  const action = { type: 'create_recurring_event' as const, event: { ...draft, date, recurrence: { frequency } } };
+  const data = { id: 'calendar-event', title: draft.title, start: date + ' 09:00', end: date + ' 09:30' };
+  const options = { presentation: 'wechat' as const, now: '2026-12-11T10:00:00+08:00' };
+  expect(buildActionReply(action, { ok: true, data: { ...data, recurrence: 'FREQ=' + frequency.toUpperCase() } }, options)).toContain(note);
+  expect(buildActionReply(action, { ok: true, data }, options)).not.toContain(note);
+});
 
 // 展开固定范围，只断言实际发生日。
 function dates(event: EventDraft & { recurrence: RecurrenceRuleDraft }, startDate: string, endDate: string) {

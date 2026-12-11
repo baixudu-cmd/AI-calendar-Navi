@@ -39,6 +39,10 @@ describe('微信待办提醒回执', () => {
     expect(validateToolCall({ toolName: 'assistant.manage_todos', arguments: {
       operation: 'update', target: { itemNumber: 1 }, patch: { reminderAt: '今天下午' },
     } })).toMatchObject({ ok: false });
+    expect(validateToolCall({ toolName: 'assistant.remind_todo', arguments: { title: args.title } }, { sourceText: text }))
+      .toMatchObject({ ok: false, reason: 'invalid_arguments' });
+    expect(validateToolCall({ toolName: 'assistant.remind_todo', arguments: args }, { sourceText: text }))
+      .toMatchObject({ ok: true, call: { toolName: 'assistant.remember_todo', arguments: { reminderAt: args.reminderAt } } });
   });
 
   it.each([true, false])('提醒投递成功预约=%s 时按实际回执说话', async scheduled => {

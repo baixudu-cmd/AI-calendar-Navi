@@ -1,6 +1,7 @@
 // 夜间整理只读取本人待办和隔日观察，保存候选与每日回执，无需模型或日历写入。
 import { zonedParts } from '../../calendar-connectors/time.mjs';
 import { assertPersonalOpenInTransaction } from '../product/personal-contracts.mjs';
+import { recordNightlyHabitCandidate } from '../core/memory-offers.mjs';
 
 const USER = 'core_user', EXPERIENCE = 'experience', NIGHTLY = 'memory-dream-nightly';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -43,12 +44,14 @@ export function createNightlyMemoryDream({ repository, modules, calendarDirector
       const remember = (completedAt, observationCount) => tx.put(USER, NIGHTLY, { date, timezone, completedAt, observationCount }, { expectedRevision: marker?.revision ?? 0 });
       if (previous && localDay(previous.at, timezone).date === date) {
         // 独立整理任务已成功运行过时，延用旧快照，避免重复计入同一批观察。
+        await recordNightlyHabitCandidate(tx, experience.data.observations, at, timezone);
         await remember(previous.at, Number.isSafeInteger(previous.observationCount) ? previous.observationCount : 0);
         return { status: 'already_done' };
       }
       const todo = await tx.get(USER, 'todos');
       if (todo && !Array.isArray(todo.data)) throw Error('待办快照无法核对，未覆盖旧记录');
       if (!experience && !todo?.data.length) {
+        await recordNightlyHabitCandidate(tx, [], at, timezone);
         await remember(at, 0);
         return { status: 'empty' };
       }
@@ -57,7 +60,9 @@ export function createNightlyMemoryDream({ repository, modules, calendarDirector
       // 上次截止的毫秒已读过。相邻日期按真实间隔续接，停机多日最多回看 48 小时。
       const since = new Date(previous ? Math.max(previous.at + 1, at - 2 * DAY_MS) : at - DAY_MS).toISOString();
       const result = await dream.consolidateMemoryDream({ store, seedStore, now: new Date(at).toISOString(), since });
-      await tx.put(USER, EXPERIENCE, await store.load(), { expectedRevision: experience?.revision ?? 0 });
+      const snapshot = await store.load();
+      await tx.put(USER, EXPERIENCE, snapshot, { expectedRevision: experience?.revision ?? 0 });
+      await recordNightlyHabitCandidate(tx, snapshot.observations, at, timezone);
       await remember(at, result.observationCount);
       return { status: 'complete', observationCount: result.observationCount };
     });

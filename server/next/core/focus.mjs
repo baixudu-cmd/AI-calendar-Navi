@@ -8,7 +8,7 @@ const COMMANDS=new Map([
  ['/navi focus memory',{kind:'set',mode:'memory'}],['只记习惯',{kind:'set',mode:'memory'}],
  ['/navi focus discuss',{kind:'set',mode:'discuss'}],['只讨论方案',{kind:'set',mode:'discuss'}],
 ]);
-const READ_ACTIONS=new Set(['list_events','review_agenda','analyze_schedule','status_overview','settings_summary','conversation_reply','compare_availability','scope_decline','clarify','dismiss_context']);
+const READ_ACTIONS=new Set(['list_events','review_agenda','analyze_schedule','status_overview','settings_summary','conversation_reply','compare_availability','draft_availability_message','scope_decline','clarify','dismiss_context']);
 // 固定设置指令不会把含有这些词的普通安排识别成切换模式。
 export function focusCommand(text){return typeof text==='string'?COMMANDS.get(text.trim()):undefined;}
 // 会话编号只进入摘要，避免把自由文本用作存储路径。

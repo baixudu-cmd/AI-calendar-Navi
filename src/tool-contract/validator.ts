@@ -14,10 +14,12 @@ import {normalizeDialogueQuery,normalizeConversationReply,type ConversationReply
 import {normalizeTodoConstraints,type TodoConstraints} from "../contract/todo-constraints.js";
 import {normalizeTodoNotes} from "../contract/todo-notes.js";
 import { normalizeTodoReminderAt } from "../contract/todo-reminder.js";
+import { normalizeImagePreviewConfirmation, type ImagePreviewConfirmation } from "../contract/image-confirmation.js";
 import {toolCallToCalendarAction} from "./adapter.js";
 import {normalizeBusinessResolution,normalizeTimeAdjustment,type ContextEventReference,type TimeAdjustment} from "../state/business-resolution.js";
 import {resolveClarifyDraft,unqualifiedDraftFields,type ClarifyEventDraft} from "../contract/clarify-draft.js";
 import type {
+  AvailabilityMessageArguments,
   CreateClarification,
   EventDraft,
   EventUpdatePatch,
@@ -30,7 +32,7 @@ import type {
   TodoTarget,
 } from "../contract/index.js";
 import { normalizeRecurrenceRule } from "../contract/recurrence.js";
-import { normalizeCreateClarification } from "../contract/index.js";
+import { normalizeAvailabilityMessage, normalizeCreateClarification } from "../contract/index.js";
 import { hasValidEventParameterShape } from "../contract/event-parameters.js";
 import {normalizeRangeAction,type RangePlanningAction,type RangeConfirmAction} from "../contract/range-plan.js";
 import { TOOL_NAMES, type CalendarToolName } from "./schemas.js";
@@ -80,6 +82,7 @@ export type CalendarToolCall =
   | {toolName:'assistant.manage_memory';arguments:Omit<Extract<MemoryAction,{type:'manage_memory'}>,'type'>}
   | {toolName:'assistant.confirm_memory';arguments:Omit<Extract<MemoryAction,{type:'confirm_memory'}>,'type'>}
   | {toolName:"assistant.review_agenda";arguments:import("../contract/index.js").EventQuery}
+  | {toolName:"calendar.draft_availability_message";arguments:AvailabilityMessageArguments}
   | {toolName:"assistant.reply";arguments:ConversationReplyArguments}
   | {toolName:"assistant.compose_turn";arguments:{actions:import("../contract/index.js").CalendarAction[]}}
   | {toolName:"calendar.plan_range";arguments:Omit<RangePlanningAction,"type">}
@@ -88,6 +91,7 @@ export type CalendarToolCall =
   | { toolName: "calendar.create_recurring_event"; arguments: EventDraft & { recurrence: RecurrenceRuleDraft } }
   | { toolName: "calendar.create_reminder"; arguments: EventDraft & { reminderAtStart: true } }
   | { toolName: "calendar.create_events"; arguments: { events: EventDraft[] } }
+  | { toolName: "calendar.confirm_image_preview"; arguments: ImagePreviewConfirmation }
   | { toolName: "calendar.create_and_clarify"; arguments: { events: EventDraft[]; clarification: CreateClarification } }
   | {
       toolName: "calendar.create_and_propose_schedule";
@@ -218,6 +222,11 @@ export function validateToolCall(value: unknown, options: ToolValidationOptions 
     }
     case "calendar.list_events":
       return validateListEvents(value.arguments);
+    case 'calendar.draft_availability_message': {
+      const arguments_ = normalizeAvailabilityMessage(value.arguments);
+      return arguments_ ? { ok: true, call: { toolName: 'calendar.draft_availability_message', arguments: arguments_ } }
+        : fail('invalid_arguments', '请提供两周内要查的 1–7 天，以及用户明确要求的时段和用时。');
+    }
     case "calendar.update_event":
       return validateUpdateEvent(value.arguments);
     case "calendar.update_and_create_events":
@@ -237,6 +246,8 @@ export function validateToolCall(value: unknown, options: ToolValidationOptions 
       return validateConfirmSchedule(value.arguments);
     case "assistant.remember_todo":
       return validateRememberTodo(value.arguments, options);
+    case "assistant.remind_todo":
+      return validateTimedTodoReminder(value.arguments, options);
     case "assistant.manage_todos":
       return validateManageTodos(value.arguments);
     case "calendar.delete_event":
@@ -247,6 +258,12 @@ export function validateToolCall(value: unknown, options: ToolValidationOptions 
       return validateConfirmDelete(value.arguments);
     case "calendar.confirm_create":
       return validateConfirmCreate(value.arguments);
+    case "calendar.confirm_image_preview": {
+      const confirmation = normalizeImagePreviewConfirmation(value.arguments);
+      return confirmation
+        ? { ok: true, call: { toolName: "calendar.confirm_image_preview", arguments: confirmation } }
+        : fail("invalid_arguments", "请使用当前截图草案的确认引用、原有编号和明确说出的新时间。");
+    }
     case "calendar.daily_briefing":
       return validateDailyBriefing(value.arguments);
     case "assistant.scope_decline":
@@ -616,6 +633,14 @@ function isSchedulePreferredWindow(value: unknown): value is SchedulePreferredWi
 
 function isScheduleContextRef(value: unknown): value is ScheduleContextRef {
   return value === "pending_schedule";
+}
+
+// 选定定时提醒必须提交时间和证据，避免静默变成一条没有通知的记录。
+function validateTimedTodoReminder(value: Record<string, unknown>, options: ToolValidationOptions): ToolValidationResult {
+  if (Object.keys(value).some(key => !['title', 'reminderAt', 'startTimeEvidence', 'notes'].includes(key)) ||
+      !isNonEmptyString(value.startTimeEvidence) || value.startTimeEvidence.length > 300 || !normalizeTodoReminderAt(value.reminderAt))
+    return fail('invalid_arguments', '定时提醒要有明确日期、钟点和原话里的时间。');
+  return validateRememberTodo(value, options);
 }
 
 function validateRememberTodo(value: Record<string, unknown>, options: ToolValidationOptions): ToolValidationResult {
@@ -1011,6 +1036,6 @@ function fail(reason: ToolValidationFailureReason, message: string): ToolValidat
 }
 
 // 组合动作逐个经过同一工具校验；拒绝递归、隐式确认和扩大直接创建容量。
-function validateComposedTurn(value:Record<string,unknown>,options:ToolValidationOptions):ToolValidationResult{if(Object.keys(value).some(k=>k!=='steps')||!Array.isArray(value.steps)||!value.steps.length||value.steps.length>4)return fail('invalid_arguments','同一轮最多处理四项明确业务要求。');const actions:import('../contract/index.js').CalendarAction[]=[];let clarifying=false;for(const step of value.steps){if(!isRecord(step)||!['calendar.create_event','calendar.create_recurring_event','calendar.create_reminder','calendar.create_events','assistant.remember_todo','calendar.list_events','assistant.review_agenda','assistant.clarify'].includes(String(step.toolName)))return fail('guard_rejected','确认、删除和修改需使用各自的受控流程。');if(step.toolName==='assistant.clarify')clarifying=true;else if(clarifying)return fail('guard_rejected','待补事项需要连续放在本轮末尾，追问之后不能再执行其他操作。');const meta=getPreparedToolMetadata(step);const result=validateToolCall(step,meta?{...options,sourceText:meta.sourceText,bareClockEvidence:meta.bareClockEvidence}:options);if(!result.ok)return result;const action=toolCallToCalendarAction(result.call);if(meta)setPreparedToolMetadata(action,meta);if(!COMPOSABLE_ACTIONS.has(action.type))return fail('guard_rejected','组合要求含不可执行步骤。');actions.push(action);}const checked=normalizeDialogueActionForTools(actions);return checked?{ok:true,call:{toolName:'assistant.compose_turn',arguments:{actions:checked}}}:fail('guard_rejected','组合要求重复或超过创建数量，尚未执行。');}
+function validateComposedTurn(value:Record<string,unknown>,options:ToolValidationOptions):ToolValidationResult{if(Object.keys(value).some(k=>k!=='steps')||!Array.isArray(value.steps)||!value.steps.length||value.steps.length>4)return fail('invalid_arguments','同一轮最多处理四项明确业务要求。');const actions:import('../contract/index.js').CalendarAction[]=[];let clarifying=false;for(const step of value.steps){if(!isRecord(step)||!['calendar.create_event','calendar.create_recurring_event','calendar.create_reminder','calendar.create_events','assistant.remember_todo','assistant.remind_todo','calendar.list_events','assistant.review_agenda','assistant.clarify'].includes(String(step.toolName)))return fail('guard_rejected','确认、删除和修改需使用各自的受控流程。');if(step.toolName==='assistant.clarify')clarifying=true;else if(clarifying)return fail('guard_rejected','待补事项需要连续放在本轮末尾，追问之后不能再执行其他操作。');const meta=getPreparedToolMetadata(step);const result=validateToolCall(step,meta?{...options,sourceText:meta.sourceText,bareClockEvidence:meta.bareClockEvidence}:options);if(!result.ok)return result;const action=toolCallToCalendarAction(result.call);if(meta)setPreparedToolMetadata(action,meta);if(!COMPOSABLE_ACTIONS.has(action.type))return fail('guard_rejected','组合要求含不可执行步骤。');actions.push(action);}const checked=normalizeDialogueActionForTools(actions);return checked?{ok:true,call:{toolName:'assistant.compose_turn',arguments:{actions:checked}}}:fail('guard_rejected','组合要求重复或超过创建数量，尚未执行。');}
 // 聚合校验不改变已验证动作；避免同一事项被两步重复提交。
 function normalizeDialogueActionForTools(actions:import('../contract/index.js').CalendarAction[]){let count=0;const seen=new Set<string>();for(const action of actions){const events=action.type==='create_events'?action.events:action.type==='create_event'||action.type==='create_recurring_event'?[action.event]:[];count+=events.length;if(count>5)return null;for(const event of events){const key=JSON.stringify([event.title,event.date,event.startTime]);if(seen.has(key))return null;seen.add(key);}}return actions;}

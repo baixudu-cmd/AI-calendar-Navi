@@ -22,6 +22,7 @@ export const TOOL_NAMES = [
   "calendar.create_and_propose_schedule",
   "calendar.create_and_clarify",
   "calendar.list_events",
+  "calendar.draft_availability_message",
   "calendar.analyze_schedule",
   "calendar.update_event",
   "calendar.update_and_create_events",
@@ -30,11 +31,13 @@ export const TOOL_NAMES = [
   "calendar.confirm_plan",
   "calendar.confirm_schedule",
   "assistant.remember_todo",
+  "assistant.remind_todo",
   "assistant.manage_todos",
   "calendar.delete_event",
   "calendar.delete_events",
   "calendar.confirm_delete",
   "calendar.confirm_create",
+  "calendar.confirm_image_preview",
   "calendar.daily_briefing",
   "assistant.scope_decline",
   "assistant.settings_summary",
@@ -84,7 +87,7 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
  'assistant.confirm_memory':{toolName:'assistant.confirm_memory',description:'用当前记忆预览的confirmationRef明确确认或取消，不接受其他对象的确认。',parameters:{type:'object',additionalProperties:false,required:['confirmationRef','confirmed'],properties:{confirmationRef:{type:'string'},confirmed:{type:'boolean'}}}},
 "assistant.review_agenda":{"toolName":"assistant.review_agenda","description":"综合查看实际日历、未排待办与待确认方案，只读。","parameters":{"type":"object","additionalProperties":false,"required":[],"properties":{"date":{"type":"string","format":"date"},"range":{"type":"object","required":["startDate","endDate"],"properties":{"startDate":{"type":"string","format":"date"},"endDate":{"type":"string","format":"date"}}}}}},
 "assistant.reply":{"toolName":"assistant.reply","description":"在日程业务内讨论或简短回应；discuss可用query指定本轮需要核对的日期，最多31天。acknowledge不读取。","parameters":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"type":"string","enum":["acknowledge","discuss"]},"query":{"type":"object","additionalProperties":false,"oneOf":[{"required":["date"]},{"required":["range"]}],"properties":{"date":{"type":"string","format":"date"},"range":{"type":"object","additionalProperties":false,"required":["startDate","endDate"],"properties":{"startDate":{"type":"string","format":"date"},"endDate":{"type":"string","format":"date"}}}}}}}},
-"assistant.compose_turn":{"toolName":"assistant.compose_turn","description":"按原顺序处理同一句中可分离的日程、待办与查询要求，最多四步，不含确认或删除。","parameters":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"steps":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","required":["toolName","arguments"],"properties":{"toolName":{"type":"string","enum":["calendar.create_event","calendar.create_recurring_event","calendar.create_reminder","calendar.create_events","assistant.remember_todo","calendar.list_events","assistant.review_agenda","assistant.clarify"]},"arguments":{"type":"object"}}}}}}},
+"assistant.compose_turn":{"toolName":"assistant.compose_turn","description":"按原顺序处理同一句中可分离的日程、待办与查询要求，最多四步，不含确认或删除。","parameters":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"steps":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","required":["toolName","arguments"],"properties":{"toolName":{"type":"string","enum":["calendar.create_event","calendar.create_recurring_event","calendar.create_reminder","calendar.create_events","assistant.remember_todo","assistant.remind_todo","calendar.list_events","assistant.review_agenda","assistant.clarify"]},"arguments":{"type":"object"}}}}}}},
   "calendar.create_event": {
     toolName: "calendar.create_event",
     description: "创建一个明确日期和开始时间的日程。",
@@ -214,6 +217,20 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
             endDate: { type: "string", format: "date" },
           },
         },
+      },
+    },
+  },
+  "calendar.draft_availability_message": {
+    toolName: "calendar.draft_availability_message",
+    description: "用户想把可用时间复制、转发给别人时使用。只读取真实空档，生成一句可复制的话，不帮用户发消息或约会。只填用户指定的日期、时段与用时，不能填写猜测的空闲结果。",
+    parameters: {
+      type: 'object', additionalProperties: false, required: ['dates'],
+      properties: {
+        dates: { type: 'array', minItems: 1, maxItems: 7, items: { type: 'string', format: 'date' }, description: '列出用户指定的自然日。选择不连续的日期时不要补中间日期。' },
+        preferredWindow: { type: 'string', enum: ['morning', 'afternoon', 'evening'] },
+        startTime: { type: 'string', pattern: '^(?:[01]\\d|2[0-3]):[0-5]\\d$', description: '用户明确给的最早时刻' },
+        endTime: { type: 'string', pattern: '^(?:[01]\\d|2[0-3]):[0-5]\\d$', description: '用户明确给的最晚时刻' },
+        durationMinutes: { type: 'integer', minimum: 1, maximum: 720, description: '用户明确给的最短连续空档或会面用时，不确定则不填' },
       },
     },
   },
@@ -350,6 +367,21 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
       },
     },
   },
+  "assistant.remind_todo": {
+    toolName: "assistant.remind_todo",
+    description: "在明确日期和钟点提醒用户做一件独立的事。将该事项记为待办并预约一次微信提醒，无需创建日历事件。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["title", "reminderAt", "startTimeEvidence"],
+      properties: {
+        title: { type: "string" },
+        reminderAt: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2} (?:[01]\\d|2[0-3]):[0-5]\\d$", description: "用户明确指定的本地 YYYY-MM-DD HH:mm 投递时间。" },
+        startTimeEvidence: { type: "string", maxLength: 300, description: "用户原话中的钟点，包含上午、下午等时段。" },
+        notes: { type: "string", maxLength: TODO_NOTES_MAX_LENGTH },
+      },
+    },
+  },
   "assistant.manage_todos": {
     toolName: "assistant.manage_todos",
     description: "查看、完成、取消或修改当前待推进收件箱；不能写日历。",
@@ -450,6 +482,25 @@ preferredWindow:{anyOf:[{type:"string",enum:["morning","afternoon","evening"]},{
       properties: {
         confirmationRef:{type:"string",description:"多种确认并存时从confirmationCandidates选择当前对象的ref；不能沿用已变化的旧引用。"},
         confirmed: { type: "boolean" },
+      },
+    },
+  },
+  "calendar.confirm_image_preview": {
+    toolName: "calendar.confirm_image_preview",
+    description: "明确确认加入或放弃当前微信截图草案。只能选择草案里的编号，可用用户原话修改单项的开始时间。",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["confirmed", "confirmationRef"],
+      properties: {
+        confirmed: { type: "boolean" },
+        confirmationRef: { type: "string", description: "从 confirmationCandidates 读取 kind 为 image 的当前引用。" },
+        items: {
+          type: "array", minItems: 1, maxItems: 5, description: "省略表示整组。单独选几场或微调开始时间时按原序号选。",
+          items: { type: "object", additionalProperties: false, required: ["number"], properties: {
+            number: { type: "integer", minimum: 1, maximum: 5 },
+            startTime: { type: "string", description: "只用于用户明确补充的开始时间，格式 HH:MM。" },
+            startTimeEvidence: { type: "string", description: "新时间的当前用户原话，保留昼夜和分钟信息。" },
+          } },
+        },
       },
     },
   },

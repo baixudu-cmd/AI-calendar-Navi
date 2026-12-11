@@ -8,7 +8,7 @@ const isCombinedReceipt = item => Boolean(item?.updateAndCreateRecovery || typeo
 export function restoreBindings(session, state) {
   const bindings = { ...(session?.bindings || {}) }, target = session?.target;
   if (!target) return bindings;
-  for (const name of Object.keys(state).filter(name => name.startsWith('pending_') && state[name])) bindings[name] ||= target;
+  for (const name of Object.keys(state).filter(name => name.startsWith('pending_') && state[name] && name !== 'pending_image_draft')) bindings[name] ||= target;
   for (const item of state.conversation_context?.pending || []) bindings['continuation:' + item.id] ||= target;
   for (const item of state.turn_receipts || []) if (!isCombinedReceipt(item)) bindings['receipt:' + item.id] ||= target;
   return bindings;
@@ -47,7 +47,11 @@ export function updateBindings(bindings, previous, current, target) {
   else if (!previous.last_calendar_write || !equal(previous.last_calendar_write.after, current.last_calendar_write.after))
     bindings.last_calendar_write = target;
   for (const name of Object.keys(bindings).filter(name => name.startsWith('pending_'))) if (!current[name]) delete bindings[name];
-  for (const name of Object.keys(current).filter(name => name.startsWith('pending_') && current[name])) if (!bindings[name] || !equal(previous[name], current[name])) bindings[name] = target;
+  for (const name of Object.keys(current).filter(name => name.startsWith('pending_') && current[name])) {
+    const changed = !equal(previous[name], current[name]);
+    // 已有图片草案缺失原日历时，读取或其他会话动作不能用当前默认日历补造出处。
+    if (changed || !bindings[name] && name !== 'pending_image_draft') bindings[name] = target;
+  }
   const continuations = new Set((current.conversation_context?.pending || []).map(item => 'continuation:' + item.id));
   const receipts = new Set((current.turn_receipts || []).map(item => 'receipt:' + item.id));
   for (const name of Object.keys(bindings).filter(name => name.startsWith('continuation:') || name.startsWith('receipt:'))) if (!continuations.has(name) && !receipts.has(name)) delete bindings[name];
