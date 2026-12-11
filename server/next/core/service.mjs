@@ -9,7 +9,7 @@ import { loadQueue, readQueue, enqueueTurn, shiftTurns, breakWechatBurst } from 
 import { completeWechatFollowers, silentWechatResult, wechatBurst, wechatBurstBinding } from './wechat-burst.mjs';
 import { createTurnTiming } from './timing.mjs';
 import {assertPersonalOpenInTransaction} from '../product/personal-contracts.mjs';
-import {focusCommand,readFocus,applyFocusCommand,focusAllowsAction,focusRestrictionReply,assertFocusCalendarWrite} from './focus.mjs';
+import {focusCommand,focusRecordId,readFocus,applyFocusCommand,focusAllowsAction,focusRestrictionReply,assertFocusCalendarWrite} from './focus.mjs';
 
 const json = value => JSON.parse(JSON.stringify(value));
 const key = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -37,8 +37,8 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
     const timing = createTurnTiming({ turnId: key([scope, turnKey]), onTiming, onError: onTimingError });
     const task = timing.measure('request.total', async () => {
       const accepted = await timing.measure('accept', () => accept(input, turnKey, fingerprint));
-      if (accepted.existing) return accepted.existing;
-      if (!execute) return { ok: true, status: 'queued', conversationId: input.conversationId, messageId: input.messageId, reply: '我已经收到，会按顺序接着处理。' };
+      if (accepted.existing) return { result: accepted.existing };
+      if (!execute) return { result: { ok: true, status: 'queued', conversationId: input.conversationId, messageId: input.messageId, reply: '我已经收到，会按顺序接着处理。' } };
       const scopeKey = key(scope), previous = queues.get(scopeKey) || Promise.resolve();
       const current = previous.catch(() => {}).then(() => processTurn(input, turnKey, fingerprint, timing)), tail = current.catch(() => {});
       queues.set(scopeKey, tail);
@@ -63,7 +63,8 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       const message = await tx.put('messages', 'user_' + turnKey, { role: 'user', conversationId: input.conversationId, messageId: input.messageId, text: input.displayText || input.text, at: now, attachments: input.attachments || [], inputMode: input.inputMode || 'text' });
       const storedInput = json({ conversationId: input.conversationId, messageId: input.messageId, text: input.text, displayText: input.displayText, mode: input.mode, inputMode: input.inputMode, captureRequested: input.captureRequested, attachments: input.attachments, authorization: input.authorization });
       const binding = wechatDebounceMs && !isWechatBurstBoundary(input.text) ? wechatBurstBinding(input) : undefined;
-      const wechatSource = binding ? { wechatBurst: { binding, barrier: (await loadQueue(tx)).data.wechatBarrier ?? 0 } } : {};
+      const wechatSource = binding ? { wechatBurst: { binding, barrier: (await loadQueue(tx)).data.wechatBarrier ?? 0,
+        cutoff: Date.parse(now) + wechatDebounceMs } } : {};
       await tx.put('operations', turnKey, { fingerprint, status: 'queued', conversationId: input.conversationId, messageId: input.messageId, acceptedAt: now, acceptedSequence: message.sequence, input: storedInput, ...wechatSource });
       await enqueueTurn(tx, turnKey, message.sequence);
       return {};
@@ -72,9 +73,10 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
 
   // 在调用模型或日历前保存消息与执行所有权，避免中断后盲目重做。
   async function reserve(input, turnKey, fingerprint) {
-    const now = clock(), generation = randomUUID();
+    const generation = randomUUID();
     return repository.transaction(input.scope, async tx => {
       await assertPersonalOpenInTransaction(tx);
+      const now = clock();
       const prior = await tx.get('operations', turnKey);
       if (prior?.data.status !== 'queued') {
         if (!prior) throw Error('消息尚未持久接收');
@@ -87,9 +89,13 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       if (queue.data.turns[0]?.key !== turnKey) return { existing: { ok: true, status: 'queued', messageId: input.messageId, conversationId: input.conversationId, reply: '我已经收到这条补充，会按原来的顺序接着处理。' } };
       const burst = await wechatBurst(tx, queue, prior, now, wechatDebounceMs, async () => {
         const session = await tx.get('core_state', 'session_' + key(input.conversationId));
-        return effectiveSessionState(modules, session?.data, now);
+        return {
+          state: effectiveSessionState(modules, session?.data, now),
+          readFocus: async () => (await tx.get('conversation_settings', focusRecordId(input.conversationId)))?.data ?? { mode: 'all' },
+        };
       });
-      if (burst.waiting) return { existing: { ok: true, status: 'queued', messageId: input.messageId, conversationId: input.conversationId, reply: '我已经收到，会按顺序接着处理。' } };
+      if (burst.waitUntil) return { waitUntil: burst.waitUntil, existing: { ok: true, status: 'queued', messageId: input.messageId,
+        conversationId: input.conversationId, reply: '我已经收到，会按顺序接着处理。' } };
       // 旧进程越过领取期限后只保留未知事实，不能让状态查询永远显示处理中。
       const abandoned = lease?.data.turnKey ? await tx.get('operations', lease.data.turnKey) : undefined;
       if (abandoned?.data.status === 'processing' && abandoned.data.generation === lease.data.generation) {
@@ -127,7 +133,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
   // 单一业务执行链使用当前个人的日历与存储，查询插话不会覆盖其他会话。
   async function processTurn(input, turnKey, fingerprint, timing) {
     const reserved = await timing.measure('state.reserve', () => reserve(input, turnKey, fingerprint));
-    if (reserved.existing) return reserved.existing;
+    if (reserved.existing) return { result: reserved.existing, waitUntil: reserved.waitUntil };
     if (reserved.combinedText !== undefined) input = { ...input, text: reserved.combinedText };
     const { generation, now } = reserved, { scope, conversationId } = input;
     timing.queueWait(reserved.acceptedAt, now);
@@ -195,7 +201,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       };
       const client = decisionFactory
         ? decisionFactory({ ...input, modules, calendar, ...stores, memoryStore, focus })
-        : createAgentDecisionClient({ modules, complete: turnComplete, calendar, seedStore: stores.seedStore, memoryStore,
+        : createAgentDecisionClient({ modules, complete: turnComplete, modelRequest: upstreamComplete?.modelRequest, calendar, seedStore: stores.seedStore, memoryStore,
             mode, focus, inputOrigin, onTrace, beforeRead: () => assertLease(scope, generation, input.authorization, true) });
       for (const [method, phase] of [['replyToTurn', 'reply'], ['analyzeSchedule', 'analysis']]) if (typeof client[method] === 'function') {
         const call = client[method].bind(client); client[method] = (...args) => timing.measure(phase, () => call(...args));
@@ -247,19 +253,20 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       await tx.put('messages', 'reply_' + turnKey, { role: 'assistant', conversationId, messageId: input.messageId, text: result.reply, at: clock(), status: result.status });
       await tx.put('leases', 'core', { generation, until: 0 }, { expectedRevision: lease.revision });
     }));
-    return result;
+    return { result };
   }
 
   // 重启或其他工作者暂占领取权后，宿主可以继续处理已经持久接收的消息。
-  async function resumeQueued(scope) {
+  async function resumeQueued(scope, onWaitUntil) {
     const queue = await readQueue(repository, scope), results = [];
     for (const turn of queue.data.turns) {
       const row = await repository.read(scope, 'operations', turn.key);
       if (!row?.data.input) throw Error('活动消息索引与回执不一致，请先核对');
       // 另一个工作者或同批首条可能已领取这条消息。
       if (row.data.status !== 'queued') continue;
-      const result = await run({ ...row.data.input, scope }, true);
+      const { result, waitUntil } = await run({ ...row.data.input, scope }, true);
       results.push(result);
+      if (waitUntil) onWaitUntil?.(waitUntil);
       if (['queued', 'pending'].includes(result.status)) break;
     }
     return results;
@@ -314,6 +321,6 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
     const stores = createCoreStores({ modules, repository, scope });
     return { ok: true, focus: await readFocus(repository,scope,conversationId), state: effectiveSessionState(modules, session?.data, clock()), todos: await stores.seedStore.list(), reminders: await stores.reminderStore.list(), memory: await createCoreMemoryStore({ modules, repository, scope }).load() };
   }
-  return { handle: input => run(input, !deferExecution), history, status, result, resumeQueued,
+  return { handle: async input => (await run(input, !deferExecution)).result, history, status, result, resumeQueued,
     breakWechatBurst: scope => wechatDebounceMs ? repository.transaction(scope, breakWechatBurst) : undefined };
 }

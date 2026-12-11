@@ -1,5 +1,6 @@
 // Chat Completions 与 Responses 的协议转换；保留客户端工具调用和结果，不执行工具、不补写丢失参数。
 import { randomUUID } from 'node:crypto';
+import { reasoningEffortForModel } from './model-request-options.mjs';
 
 // 可公开的协议错误只使用本模块定义的文案，不把模型和客户端原文放入响应。
 export class GatewayError extends Error {
@@ -100,13 +101,30 @@ function convertTools(tools) {
 }
 
 // 只接收能够真实传递或在网关实现的生成选项。
-export function toResponses(request) {
- const refused=['max_tokens','max_completion_tokens','temperature','top_p','store','reasoning_effort','response_format','stop','user','metadata','prompt_cache_key','prompt_cache_retention'].filter(key=>Object.hasOwn(request||{},key));if(refused.length)console.error(JSON.stringify({event:'gateway_unsupported_parameters',fields:refused}));
-  only(request, ['model', 'messages', 'stream', 'tools', 'tool_choice', 'parallel_tool_calls', 'stream_options', 'n']);
+export function toResponses(request, requestOptions = {}) {
+  const allowed = ['model', 'messages', 'stream', 'tools', 'tool_choice', 'parallel_tool_calls', 'stream_options', 'n'];
+  const effort = reasoningEffortForModel(request?.model, requestOptions.reasoningEffort);
+  if (effort !== undefined) allowed.push('reasoning_effort');
+  if (requestOptions.replyJsonObject === true) allowed.push('response_format');
+  const refused = ['max_tokens', 'max_completion_tokens', 'temperature', 'top_p', 'store', 'reasoning_effort', 'response_format', 'stop', 'user', 'metadata', 'prompt_cache_key', 'prompt_cache_retention']
+    .filter(key => Object.hasOwn(request || {}, key) && !allowed.includes(key));
+  if (refused.length) console.error(JSON.stringify({ event: 'gateway_unsupported_parameters', fields: refused }));
+  only(request, allowed);
   if (!['navi-auto', 'navi-fast', 'navi-thinking'].includes(request.model)) throw new GatewayError(400, 'unsupported_model', '只能选择 navi-auto、navi-fast 或 navi-thinking');
   if (request.stream !== undefined && typeof request.stream !== 'boolean') throw new GatewayError(400, 'invalid_stream', '流式选项无效');
   if (request.n !== undefined && request.n !== 1) throw new GatewayError(400, 'unsupported_parameter', '每次只支持一个模型结果');
   const input = { messages: convertMessages(request.messages), mode: request.model === 'navi-auto' ? 'auto' : request.model === 'navi-thinking' ? 'thinking' : 'fast' };
+  if (request.reasoning_effort !== undefined) {
+    if (request.reasoning_effort !== effort) throw new GatewayError(400, 'unsupported_parameter', '当前模型档位未配置此推理级别');
+    input.reasoningEffort = effort;
+  }
+  if (request.response_format !== undefined) {
+    only(request.response_format, ['type']);
+    if (request.response_format.type !== 'json_object' || request.tools !== undefined || request.tool_choice !== undefined || request.parallel_tool_calls !== undefined) {
+      throw new GatewayError(400, 'unsupported_parameter', '只支持纯文字回复使用 JSON 对象格式');
+    }
+    input.responseFormat = 'json_object';
+  }
   if (request.tools !== undefined) input.tools = convertTools(request.tools);
   if (request.tool_choice !== undefined) {
     if (typeof request.tool_choice === 'string' && ['auto', 'none', 'required'].includes(request.tool_choice)) input.toolChoice = request.tool_choice;

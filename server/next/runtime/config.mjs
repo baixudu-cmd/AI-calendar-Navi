@@ -6,6 +6,7 @@ import { runtimeRoles } from './roles.mjs';
 import { portalAddress } from '../portal/contracts.mjs';
 import { MAX_WECHAT_DEBOUNCE_MS } from '../core/wechat-burst.mjs';
 import { parse } from 'dotenv';
+import { validModelRequestOptions } from '../../model-request-options.mjs';
 
 // 配置错误只公开字段名称，不能携带字段值或文件正文。
 function invalid(field) { throw Object.assign(Error('服务配置无效：' + field), { code: 'INVALID_RUNTIME_CONFIG' }); }
@@ -23,12 +24,13 @@ export function validModelSourceId(value) { return typeof value === 'string' && 
 
 // 默认与可选来源采用同一凭据合同，可选来源不能夹带授权表或嵌套来源。
 function modelSource(value, field, extra = []) {
-  fields(value, ['url', 'tokenFile', 'envFile', 'urlEnv', 'tokenEnv', 'timeoutMs', ...extra], field);
+  fields(value, ['url', 'tokenFile', 'envFile', 'urlEnv', 'tokenEnv', 'timeoutMs', 'requestOptions', ...extra], field);
   if ((value.tokenFile !== undefined) === (value.envFile !== undefined)) invalid(field + '.credentials');
   if (value.tokenFile) { absolute(value.tokenFile, field + '.tokenFile'); if (typeof value.url !== 'string' || value.urlEnv !== undefined || value.tokenEnv !== undefined) invalid(field + '.url'); }
   else { absolute(value.envFile, field + '.envFile'); for (const name of ['urlEnv', 'tokenEnv']) if (value[name] !== undefined && (typeof value[name] !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(value[name]))) invalid(field + '.' + name); }
   if (value.url !== undefined) modelAddress(value.url, field + '.url');
   if (value.timeoutMs !== undefined && (!Number.isSafeInteger(value.timeoutMs) || value.timeoutMs < 1000 || value.timeoutMs > 120000)) invalid(field + '.timeoutMs');
+  if (value.requestOptions !== undefined && !validModelRequestOptions(value.requestOptions)) invalid(field + '.requestOptions');
 }
 
 // 来源只连HTTPS或明确的本机网关；错误不含地址及其中的凭据。

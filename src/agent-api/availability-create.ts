@@ -1,5 +1,5 @@
 // 只从用户原话核实名称、时段与「有空才建」的条件，日历读写仍由原执行器完成。
-import { copyLocalClock, readCopyDate, type CopyClock } from '../contract/copy-date.js';
+import { copyDayOffset, copyLocalClock, readCopyDate, type CopyClock } from '../contract/copy-date.js';
 
 const enAvailability = String.raw`(?:only\s+)?(?:if|provided(?: that)?|as long as)\s+(?:i\s+am\s+(?:free|available)|i['’]m\s+(?:free|available)|i\s+(?:have\s+(?:nothing|no conflict)(?:\s+scheduled)?|(?:do not|don['’]t)\s+have\s+anything\s+scheduled)|(?:my|the)\s+calendar\s+is\s+clear)(?:\s+(?:then|at that time))?`;
 const zhAvailability = String.raw`(?:只在|如果|要是|若|只要)(?:我)?(?:到时|到时候|那时|那时候|当时|那段时间)?(?:有空|没安排|没有安排|没别的安排|没有冲突|不冲突)(?:的话|时)?`;
@@ -28,21 +28,29 @@ export function explicitAvailabilityCondition(text: string | undefined): string 
 }
 
 // 已指定 24 小时钟点或明确中文时段；模糊口语仍由普通工具链澄清。
-function clock(value: string): string | undefined {
+function clock(value: string): number | undefined {
     const bare=/^(\d{1,2}):([0-5]\d)$/u.exec(value);
     const chinese=/^(凌晨|早上|上午|下午|傍晚|晚上)(\d{1,2})点(半|一刻|三刻|[0-5]?\d分)?$/u.exec(value);
     if (bare) {
         const hour = Number(bare[1]);
-        return hour <= 23 ? String(hour).padStart(2, "0") + ":" + bare[2] : undefined;
+        return hour <= 23 ? hour * 60 + Number(bare[2]) : undefined;
     }
     if (!chinese) return;
     const hour = Number(chinese[2]);
     if (hour < 1 || hour > 12) return;
-    const afternoon = /^(?:下午|傍晚|晚上)$/u.test(chinese[1]);
-    const adjusted = hour % 12 + (afternoon ? 12 : 0);
+    const period = chinese[1];
+    const afternoon = /^(?:下午|傍晚|晚上)$/u.test(period);
+    const adjusted = hour === 12 && period === '晚上' ? 24
+        : hour === 12 && period === '上午' ? 12
+        : hour % 12 + (afternoon ? 12 : 0);
     const groups: Readonly<Partial<Record<string, number>>> = { 半: 30, 一刻: 15, 三刻: 45 };
     const minute = groups[chinese[3]] ?? Number(chinese[3]?.slice(0, -1) || 0);
-    return String(adjusted).padStart(2,'0')+':'+String(minute).padStart(2,'0');
+    return adjusted * 60 + minute;
+}
+
+// 取实际日期内的钟点，跨日另记日期。
+function formatClock(minutes: number): string {
+    return [Math.floor(minutes / 60) % 24, minutes % 60].map(part => String(part).padStart(2, '0')).join(':');
 }
 // 日期从钟点之外的文字中读取，只接受明确的单日。
 function dateFromRemainder(value: string, context: CopyClock) {
@@ -70,11 +78,21 @@ export function availabilityCreateDraft(text: string, context: CopyClock) {
     if (!title || !/\p{L}/u.test(title)) return;
     const windows=[...body.matchAll(timeRange)];
     if (windows.length!==1) return;
-    const match=windows[0], start=clock(match[1]), end=match[2]&&clock(match[2]);
-    if (!start || (match[2] && (!end || end<=start))) return;
+    const match = windows[0];
+    const start = clock(match[1]);
+    const end = match[2] ? clock(match[2]) : undefined;
+    if (start === undefined || (match[2] && (end === undefined || end <= start))) return;
     const rest=(body.slice(0,match.index)+' '+body.slice(match.index+match[0].length)).replace(/\s+/g,' ').trim();
-    const date=dateFromRemainder(rest,context);
-    const local=copyLocalClock(context);
-    if (!date || !local || date<local.date || date===local.date&&start<=local.time.slice(0,5)) return;
-    return {title,date,startTime:start,startTimeEvidence:match[1].trim(),...(end&&{endTime:end})};
+    const statedDate = dateFromRemainder(rest, context);
+    if (!statedDate) return;
+    const date = copyDayOffset(statedDate, Math.floor(start / 1440));
+    const startTime = formatClock(start);
+    const local = copyLocalClock(context);
+    if (!date || !local || date < local.date || date === local.date && startTime <= local.time.slice(0, 5)) return;
+    const endDate = end === undefined ? undefined : copyDayOffset(statedDate, Math.floor(end / 1440));
+    return {
+        title, date, startTime, startTimeEvidence: match[1].trim(),
+        ...(end !== undefined && { endTime: formatClock(end) }),
+        ...(endDate && endDate !== date && { endDate }),
+    };
 }

@@ -126,6 +126,7 @@ export async function createNextDirectWeixinBridge(options) {
     fetch: fetchReceipt('wechat_message'),
     statusFetch: fetchReceipt('wechat_status'),
     uncertainReply: WECHAT_CHECK_CALENDAR_REPLY,
+    sendRetryWait: options.sendRetryWait,
   });
   // input来自插件完成配对核对后的通道，公开HTTP不能调用此函数伪造发送人。
   function submit(input, returnAfterQueue = false) {
@@ -140,7 +141,11 @@ export async function createNextDirectWeixinBridge(options) {
       inputMode: input.inputMode,
       onQueued: returnAfterQueue ? () => { queuedConfirmed = true; queued.resolve(); } : undefined,
     };
-    const delivery = context.run(snapshot, () => bridge({ accountId: snapshot.accountId, senderId: snapshot.senderId, messageId: snapshot.messageId, text: snapshot.text, send: reply => input.send(publicReceipt(reply)) }));
+    const delivery = context.run(snapshot, () => bridge({
+      accountId: snapshot.accountId, senderId: snapshot.senderId, messageId: snapshot.messageId,
+      text: snapshot.text, deliveryContextToken: input.deliveryContextToken,
+      send: (reply, route) => input.send(publicReceipt(reply), route),
+    }));
     if (!returnAfterQueue) return delivery;
     void delivery.catch(() => {
       if (queuedConfirmed) options.log?.({ event: 'navi_next_direct', outcome: 'queued_delivery_failed' });
@@ -148,7 +153,10 @@ export async function createNextDirectWeixinBridge(options) {
     return Promise.race([queued.promise, delivery]).then(() => ({ delivered: delivery }));
   }
   // 插件逐条等待处理函数。只有持久入队成功才放行下一条，回复仍由这次任务发送。
-  return Object.assign(input => submit(input), { accept: input => submit(input, true) });
+  return Object.assign(input => submit(input), {
+    accept: input => submit(input, true),
+    recover: (accountId, send) => bridge.recover(accountId, (reply, route) => send(publicReceipt(reply), route)),
+  });
 }
 
 let productionBridge;
@@ -172,3 +180,9 @@ export async function handleDirectWeixinMessage(input) { return (await getProduc
 
 // 新版补丁只等待可信服务确认入队，随后继续接收用户的下一条消息。
 export async function acceptDirectWeixinMessage(input) { return (await getProductionBridge()).accept(input); }
+
+// OpenClaw 已启动单独账号，按私有记录里的原接收人和上下文补送未领走的回执。
+export async function recoverDirectWeixinReplies({ accountId, send }) {
+  if (typeof accountId !== 'string' || !/^[A-Za-z0-9_.:@-]{1,160}$/.test(accountId) || typeof send !== 'function') invalid();
+  return (await getProductionBridge()).recover(accountId, send);
+}

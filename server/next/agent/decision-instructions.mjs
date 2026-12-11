@@ -14,13 +14,23 @@ const CONTINUATION = '补充时只续原对象，保留原话里的日期、时�
 const COMBINATION = '用 pendingCombinedOperations 中的 recoveryId 续办。target 只用于当前未执行的更新；已办部分不重做。新交代不能冒用旧编号。';
 
 // 场景由可信状态、规范化消息类型识别；多人忙闲的细则由专用工具描述提供。
-export function decisionInstructions(context) {
+export function decisionScenarioInstructions(context) {
   const state = context.state || {};
-  const sections = [CORE];
+  const sections = [];
   if (state.pending_plan || state.pending_schedule) sections.push(PLAN);
   if (state.pending_memory || context.secretaryContext?.confirmedMemory?.entries?.length) sections.push(MEMORY);
   if (context.inputOrigin?.type === 'image_text') sections.push(IMAGE);
   if (context.conversation?.pending?.length || context.unfinishedSteps?.members?.length) sections.push(CONTINUATION);
   if (context.pendingCombinedOperations?.length) sections.push(COMBINATION);
-  return sections.join('\n');
+  return sections;
+}
+
+// 各轮复用同一份规则前缀，会话自己的场景说明放在用户输入末尾。
+export function decisionCoreInstructions() {
+  return CORE;
+}
+
+// 保留同步读取完整规则的入口，供测试和调试。
+export function decisionInstructions(context) {
+  return [decisionCoreInstructions(), ...decisionScenarioInstructions(context)].join('\n');
 }

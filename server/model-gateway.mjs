@@ -7,6 +7,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { GatewayError, toResponses, toCompletion, completionEvents } from './model-gateway-protocol.mjs';
+import { validModelRequestOptions } from './model-request-options.mjs';
 
 const MAX_REQUEST = 1024 * 1024;
 const MAX_OUTPUT = 4 * 1024 * 1024;
@@ -61,9 +62,11 @@ async function modelList(invoke) {
 }
 
 // 返回可listen/close的HTTP服务；覆盖listen只允许本构造器审核过的回环绑定。
-export function createModelGateway({ host = '127.0.0.1', port = 0, token, invoke }) {
+export function createModelGateway({ host = '127.0.0.1', port = 0, token, invoke, requestOptions = {} }) {
   listenAddress(host, port, true); validateToken(token);
   if (typeof invoke !== 'function') throw new Error('模型网关缺少独立服务调用器');
+  if (!validModelRequestOptions(requestOptions)) throw new Error('模型网关请求选项配置无效');
+  const enabledOptions = structuredClone(requestOptions);
   const server = http.createServer(async (request, response) => {
     try {
       if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress) || !authorized(request.headers.authorization, token)) {
@@ -79,7 +82,7 @@ export function createModelGateway({ host = '127.0.0.1', port = 0, token, invoke
       if (request.url !== '/v1/chat/completions') { request.resume(); throw new GatewayError(404, 'not_found', '接口不存在'); }
       if (request.method !== 'POST') { request.resume(); throw new GatewayError(405, 'method_not_allowed', '这个接口需要POST请求'); }
       if (!/^application\/json(?:\s*;|$)/i.test(request.headers['content-type'] || '')) throw new GatewayError(415, 'unsupported_media_type', '请求需要 application/json');
-      const converted = toResponses(await body(request));
+      const converted = toResponses(await body(request), enabledOptions);
       const upstream = upstreamResult(await invoke('chatgpt_complete', converted.input));
       const completion = toCompletion(upstream, converted.model, converted.input);
       const payload = converted.stream ? completionEvents(completion, converted.includeUsage) : JSON.stringify(completion);

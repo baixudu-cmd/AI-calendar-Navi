@@ -126,6 +126,9 @@ function evidenceDescribesStartTime(value: Record<string, unknown>, options: Tim
         return false;
     const evidence = normalizeEvidenceText(value.startTimeEvidence);
     const hour = Number(value.startTime.split(":")[0]);
+    if (hour === 12 && evidence.includes('上午') || hour === 0 && evidence.includes('晚上'))
+        return containsBoundedTimeVariant(evidence, canonicalStartTimeEvidenceVariants(value.startTime, false)
+            .filter(variant => variant.startsWith(hour === 12 ? '上午' : '晚上')));
     if (/凌晨|午夜|深夜|夜里|清晨|早晨|明早/.test(evidence) && hour >= 12)
         return false;
     if ((evidence.includes("上午") || evidence.includes("早上")) && hour >= 12)
@@ -250,6 +253,10 @@ function canonicalStartTimeEvidenceVariants(value: string, hasPeriodContext: boo
         addPeriodVariants("上午", hour);
         addPeriodVariants("早上", hour);
     }
+    if (hour === 12)
+        addPeriodVariants("上午", 12);
+    if (hour === 0)
+        addPeriodVariants("晚上", 12);
     if (hour >= 12 && hour < 18)
         addPeriodVariants("下午", hour === 12 ? 12 : hour - 12);
     if (hour >= 11 && hour <= 14)

@@ -25,7 +25,7 @@ function grants(value, sources) {
 }
 
 // 来源加载只由宿主回调执行；旧接口与没有sourceId的旧授权继续调用原完成器。
-export function createModelScopeRouter({ grantsFile, complete, sourceIds = [], completeForSource }) {
+export function createModelScopeRouter({ grantsFile, complete, sourceIds = [], completeForSource, requestOptionsForSource = () => undefined }) {
   if (!Array.isArray(sourceIds) || sourceIds.some(id => !validModelSourceId(id)) || new Set(sourceIds).size !== sourceIds.length || sourceIds.length > 1000) invalid();
   const sources = new Set(sourceIds);
   // 每次读取都检查整份配置；文件错误不能把路径带入业务回执。
@@ -42,8 +42,13 @@ export function createModelScopeRouter({ grantsFile, complete, sourceIds = [], c
   return async rawScope => {
     const scope = normalizeScope(rawScope);
     const initial = await assignment(scope);
+    // 已启动的轮次不能把旧来源专用选项提交给刚换绑的账户。
+    const assertRequestSource = (sourceId, payload) => {
+      if (sourceId !== initial.sourceId && (payload?.reasoning_effort !== undefined || payload?.response_format !== undefined)) denied();
+    };
     const authorized = async (...args) => {
       const selected = await assignment(scope);
+      assertRequestSource(selected.sourceId, args[0]);
       let target;
       if (selected.sourceId === undefined) return complete(...args);
       else {
@@ -64,9 +69,10 @@ export function createModelScopeRouter({ grantsFile, complete, sourceIds = [], c
       // 换绑和撤权只会取消已冻结调用，不能把旧费用迁移到新来源。
       const assertCurrent=async()=>{const latest=await assignment(scope);if(latest.sourceId!==selected.sourceId)denied();};
       await assertCurrent();
-      return {source,assertCurrent,complete:async(...args)=>{await assertCurrent();return target(...args);}};
+      return {source,assertCurrent,complete:async(...args)=>{await assertCurrent();assertRequestSource(selected.sourceId,args[0]);return target(...args);}};
     };
     authorized.decisionMode = initial.decisionMode;
+    authorized.modelRequest = requestOptionsForSource(initial.sourceId);
     return authorized;
   };
 }

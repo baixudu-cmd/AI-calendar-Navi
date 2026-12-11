@@ -29,7 +29,7 @@ import { recordBusinessResolution, markBusinessResolutionUncertain } from "../st
 import { executeDailyBriefing } from "../briefing/index.js";
 import { executeCalendarAction } from "../calendar/action-executor.js";
 import { detectCreateConflicts } from "../calendar/conflict-guard.js";
-import { explicitAvailabilityCondition } from './availability-create.js';
+import { availabilityCreateDraft, explicitAvailabilityCondition } from './availability-create.js';
 export { availabilityCreateDraft } from './availability-create.js';
 import { bindClearanceToPreviews, checkClearBeforeCreate } from './clear-before-create.js';
 import { calendarEventInterval } from "../calendar/time-interval.js";
@@ -954,7 +954,14 @@ async function executeCalendarAgentAction(input: {
     const series=await input.input.wechatReminderStore?.listRecurringSeries?.();
     if(last?.eventId===id&&last.recurringSeries||series?.some(item=>item.eventId===id))return {ok:false,actionType:"update_event",requestId:input.requestId,reply:"请先查询要修改的具体日期，再修改那一次日程；暂时不能从这里修改整个重复系列。"};
   }
-    const weekdayGuard = input.confirmedRangePlan || input.confirmedSchedule ? { ok: true as const, action: executableAction.action } : normalizeExplicitWeekdayCreateDates({
+    // 「周四晚上12点」落在周五零点。只有从整条条件原话核实过的日期和时刻才能保留这个跨日。
+    const conditionalDraft = executableAction.action.type === 'create_event' && executableAction.action.event.startTime.startsWith('00:')
+        ? availabilityCreateDraft(input.sourceText, input.input) : undefined;
+    const midnightDateVerified = Boolean(conditionalDraft?.startTimeEvidence.startsWith('晚上12点'));
+    if (midnightDateVerified && conditionalDraft && executableAction.action.type === 'create_event'
+        && (conditionalDraft.date !== executableAction.action.event.date || conditionalDraft.startTime !== executableAction.action.event.startTime))
+        return { ok: false, actionType: 'clarify', requestId: input.requestId, reply: '你说的晚上12点是次日零点。请发一下具体日期，我再帮你核对空档。' };
+    const weekdayGuard = input.confirmedRangePlan || input.confirmedSchedule || midnightDateVerified ? { ok: true as const, action: executableAction.action } : normalizeExplicitWeekdayCreateDates({
         text: input.sourceText,
         retainedDate: input.continuationId ? buildConversationContext(input.input.state.snapshot()).pending.find(p => p.id === input.continuationId)?.draft.date : undefined,
         action: executableAction.action,

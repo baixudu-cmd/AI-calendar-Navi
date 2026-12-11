@@ -8,8 +8,8 @@ import { toResponses, toCompletion } from './model-gateway-protocol.mjs';
 
 const TOKEN = 'navi-test-access-token-0123456789';
 // 每项HTTP检查使用随机回环端口，并在检查后停止自身服务。
-async function gateway(t, invoke, host = '127.0.0.1') {
-  const server = createModelGateway({ host, port: 0, token: TOKEN, invoke });
+async function gateway(t, invoke, host = '127.0.0.1', requestOptions) {
+  const server = createModelGateway({ host, port: 0, token: TOKEN, invoke, requestOptions });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(resolve); });
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }));
   const url = `http://${host === '::1' ? '[::1]' : host}:${server.address().port}`;
@@ -89,6 +89,34 @@ test('拒绝无法真实传递的生成参数和未知模型，不调用上游',
     assert.equal((await f.request('/v1/chat/completions', { ...base, ...extra })).status, 400);
   }
   assert.equal(calls, 0);
+});
+
+test('网关只转发明确启用的 JSON 回复和本档位推理级别', async t => {
+  const calls = [];
+  const f = await gateway(t, async (_, input) => { calls.push(input); return textOutput('{"reply":"收到"}'); }, '127.0.0.1', {
+    replyJsonObject: true, reasoningEffort: { fast: 'low', thinking: 'high' },
+  });
+  const base = { model: 'navi-fast', messages: [{ role: 'user', content: '以 JSON 回复' }] };
+  const accepted = await f.request('/v1/chat/completions', { ...base, response_format: { type: 'json_object' }, reasoning_effort: 'low' });
+  assert.equal(accepted.status, 200);
+  assert.equal((await accepted.json()).choices[0].message.content, '{"reply":"收到"}');
+  assert.equal(calls[0].responseFormat, 'json_object');
+  assert.equal(calls[0].reasoningEffort, 'low');
+  assert.equal((await f.request('/v1/chat/completions', { ...base, model: 'navi-thinking', reasoning_effort: 'high' })).status, 200);
+  assert.equal(calls[1].reasoningEffort, 'high');
+  for (const settings of [
+    { response_format: null },
+    { response_format: { type: 'json_schema' } },
+    { response_format: { type: 'json_object', schema: {} } },
+    { response_format: { type: 'json_object' }, tools: [toolDefinition()] },
+    { reasoning_effort: null },
+    { reasoning_effort: 'high' },
+    { model: 'navi-auto', reasoning_effort: 'low' },
+  ]) {
+    const rejected = await f.request('/v1/chat/completions', { ...base, ...settings });
+    assert.equal(rejected.status, 400);
+  }
+  assert.equal(calls.length, 2);
 });
 
 test('畸形工具和未实现的消息格式明确拒绝，工具参数不会被静默省略', async t => {

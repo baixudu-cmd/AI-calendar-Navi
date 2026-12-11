@@ -1,8 +1,8 @@
 // 微信插件鉴权后的直连入口：原文只交给 Navi，不再通过外层模型调用 shell。
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { parse } from "dotenv";
-import { createDirectMessageJournal, DirectMessageJournalError } from "./direct-message-journal.js";
+import { createDirectMessageJournal, directReplyKey, DirectMessageJournalError, validDirectReplyRoute, type DirectReplyRoute } from "./direct-message-journal.js";
 
 export type DirectMessage = {
   accountId: string;
@@ -11,7 +11,8 @@ export type DirectMessage = {
   text: string;
   mediaPath?: string;
   mediaType?: string;
-  send: (reply: string) => Promise<unknown>;
+  deliveryContextToken?: string;
+  send: (reply: string, route?: DirectReplyRoute) => Promise<unknown>;
 };
 
 export type DirectBridgeOptions = {
@@ -25,11 +26,18 @@ export type DirectBridgeOptions = {
   ttlMs?: number;
   journalPath?: string;
   now?: () => number;
+  sendRetryWait?: (ms: number) => Promise<void>;
   log?: (record: { event: string; elapsedMs: number; outcome: string }) => void;
 };
 
 const UNCERTAIN_REPLY = "这次请求的结果暂时无法确认，请先查询日程，避免重复提交。";
 const BUSY_REPLY = "当前请求较多，请稍后再试。";
+const SEND_RETRY_MS = [250, 1000];
+
+// 只有调用发送接口之前报告的明确失败可以撤销领取并补发。
+function confirmedNotSent(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "WECHAT_REPLY_CONFIRMED_UNSENT";
+}
 
 // 限量保存已计算回执；发送失败时只重发回执，不重复执行日历操作。
 export function createDirectWeixinBridge(options: DirectBridgeOptions) {
@@ -48,12 +56,17 @@ export function createDirectWeixinBridge(options: DirectBridgeOptions) {
   const journal = options.journalPath ? createDirectMessageJournal({ path: options.journalPath, maxEntries, ttlMs, now }) : undefined;
   const records = new Map<string, { createdAt: number; reply?: string; sent: boolean; task?: Promise<void> }>();
 
-  return async (input: DirectMessage): Promise<void> => {
+  async function handle(input: DirectMessage, readyOnly = false): Promise<void> {
     if (!input.accountId || !input.senderId || input.messageId === undefined || input.messageId === null || String(input.messageId).trim() === "") {
       throw new Error("微信消息缺少稳定标识，未执行日历操作。");
     }
     const started = now();
-    const key = createHash("sha256").update(JSON.stringify([input.accountId, input.senderId, String(input.messageId)])).digest("hex");
+    const messageId = String(input.messageId);
+    const key = directReplyKey(input.accountId, input.senderId, messageId);
+    const inputRoute = input.deliveryContextToken === undefined ? undefined : {
+      accountId: input.accountId, senderId: input.senderId, messageId, contextToken: input.deliveryContextToken,
+    };
+    if (inputRoute && (!journal || !validDirectReplyRoute(inputRoute))) throw new Error("微信缺少可核对的原消息路由。");
     for (const [id, item] of records) if (!item.task && started - item.createdAt >= ttlMs) records.delete(id);
     const existing = records.get(key);
     if (existing?.task) return existing.task;
@@ -69,8 +82,9 @@ export function createDirectWeixinBridge(options: DirectBridgeOptions) {
     record.task = Promise.resolve().then(async () => {
       let outcome = "sent";
       try {
-        const saved = journal ? await journal.prepare(key) : undefined;
+        const saved = journal ? await journal.prepare(key, inputRoute, readyOnly) : undefined;
         if (journal && !saved) {
+          if (readyOnly) return;
           outcome = "busy";
           await input.send(BUSY_REPLY);
           return;
@@ -80,6 +94,10 @@ export function createDirectWeixinBridge(options: DirectBridgeOptions) {
             record.createdAt = saved.record.sentAt;
             record.sent = true;
             outcome = "duplicate";
+            return;
+          }
+          if (saved.record.status === "sending" || inputRoute && saved.record.status === "reply_ready" && !saved.record.route) {
+            outcome = "delivery_uncertain";
             return;
           }
           if (saved.record.status === "reply_ready") record.reply = saved.record.reply;
@@ -133,8 +151,23 @@ export function createDirectWeixinBridge(options: DirectBridgeOptions) {
           outcome = "merged";
           return;
         }
-        if (journal && saved?.record.status !== "reply_ready") await journal.update(key, "reply_ready", record.reply!);
-        await input.send(record.reply!);
+        const route = saved && "route" in saved.record && saved.record.route || inputRoute;
+        if (journal && saved?.record.status !== "reply_ready") await journal.update(key, "reply_ready", record.reply!, route);
+        if (journal && route) {
+          // 在联网前落盘领取。请求或落盘中断都不得再次发送这条回执。
+          for (let attempt = 0; ; attempt++) {
+            await journal.update(key, "sending");
+            try { await input.send(record.reply!, route); }
+            catch (error) {
+              if (!confirmedNotSent(error)) throw error;
+              await journal.update(key, "not_sent", record.reply!, route);
+              if (attempt >= SEND_RETRY_MS.length) throw error;
+              await (options.sendRetryWait || delay)(SEND_RETRY_MS[attempt]);
+              continue;
+            }
+            break;
+          }
+        } else await input.send(record.reply!);
         if (journal) {
           await journal.update(key, "sent");
           // 恢复旧记录后从发送确认时刻计算保留期，避免刚恢复就再次过期。
@@ -154,7 +187,22 @@ export function createDirectWeixinBridge(options: DirectBridgeOptions) {
       }
     });
     return record.task;
-  };
+  }
+
+  // 用同一入口领恢复记录，避免启动检查与微信重投同时发送一份回复。
+  async function recover(accountId: string, send: (reply: string, route: DirectReplyRoute) => Promise<unknown>) {
+    if (!journal) return;
+    for (const route of await journal.recoverable(accountId)) {
+      try {
+        await handle({ ...route, text: "", deliveryContextToken: route.contextToken,
+          send: (reply, address) => send(reply, address || route) }, true);
+      } catch (error) {
+        if (error instanceof DirectMessageJournalError) throw error;
+      }
+    }
+  }
+
+  return Object.assign((input: DirectMessage) => handle(input), { recover });
 }
 
 let productionBridge: ReturnType<typeof createDirectWeixinBridge> | undefined;

@@ -135,12 +135,18 @@ export async function createRuntime(configuration, ports = {}) {
         if (!sourceCompletions.has(sourceId)) sourceCompletions.set(sourceId, modelOptions(source).then(createHttpCompletion).catch(error => { sourceCompletions.delete(sourceId); throw error; }));
         return sourceCompletions.get(sourceId);
       });
-      completionFor ||= createModelScopeRouter({ grantsFile: config.model.grantsFile, complete, sourceIds: (config.model.sources || []).map(item => item.id), completeForSource });
+      completionFor ||= createModelScopeRouter({
+        grantsFile: config.model.grantsFile, complete, sourceIds: (config.model.sources || []).map(item => item.id), completeForSource,
+        requestOptionsForSource: sourceId => sourceId === undefined
+          ? config.model.requestOptions
+          : config.model.sources?.find(source => source.id === sourceId)?.requestOptions,
+      });
       // 授权端口先通过个人分配核验，之后才预留用量；统计失败不能丢失模型已有回复。
       const scopedCompletion = async scope => {
         const authorized = await completionFor(scope);
         const active = async (...args) => { await assertActive(scope); return observe(scope, 'model', () => authorized(...args)); };
-        if(!usage)return Object.assign(active,{decisionMode:authorized.decisionMode});
+        const modelPolicy = { decisionMode: authorized.decisionMode, modelRequest: authorized.modelRequest };
+        if(!usage)return Object.assign(active,modelPolicy);
         const reserveTokens=payload=>usageSource?usageSource.reserveTokensFor(scope,payload):ports.reserveTokens(scope,payload);
         const prepare=typeof authorized.prepare==='function'?async()=>{const frozen=await authorized.prepare();return {...frozen,complete:async(...values)=>{await assertActive(scope);return observe(scope,'model',()=>frozen.complete(...values));}};}:undefined;
         const metered=createMeteredCompletion({service:usage,scope,complete:active,...(prepare?{prepare}:{}),clock:now,reserveTokens,onAccountingError:onError});
@@ -153,7 +159,7 @@ export async function createRuntime(configuration, ports = {}) {
           }});
           return combined(...args);
         };
-        return Object.assign(dispatch,{decisionMode:authorized.decisionMode});
+        return Object.assign(dispatch,modelPolicy);
       };
       core = createNaviCore({ modules, repository, calendarDirectory: calendars, completionFor: scopedCompletion, deferExecution: roles.deferExecution, wechatDebounceMs: config.queue?.wechatDebounceMs ?? DEFAULT_WECHAT_DEBOUNCE_MS, onTiming: ports.onTiming, onTimingError: onError, clock: () => new Date(now()).toISOString(), profileSource: ports.profileSource, vocabularySource: ports.vocabularySource, authorize: async (scope, authorization) => { await authorize(scope, { authorization }); await onboarding?.assertActive(scope, { authorization }); return true; } });
     }
@@ -183,10 +189,11 @@ export async function createRuntime(configuration, ports = {}) {
       const failed = results.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
     } : undefined;
-    const workerOptions = { repository, identity, onError, concurrency: config.queue?.concurrency || 4, intervalMs: config.queue?.intervalMs || 1000, keepAlive: !roles.serve };
+    const workerOptions = { repository, identity, now, onError, concurrency: config.queue?.concurrency || 4, intervalMs: config.queue?.intervalMs || 1000, keepAlive: !roles.serve };
     // 空队列也记录扫描完成，不能用没有业务日志推断工作者仍在运行。
     const heartbeat = role => config.operations ? createHeartbeatWriter({filename:path.join(config.operations.heartbeatDirectory,role+'.json'),role,clock:now}) : undefined;
-    const chatWorker = roles.chat ? createQueueWorker({ ...workerOptions, onSweep:heartbeat('chat-worker'), core: { resumeQueued: async scope => await isActive(scope) ? observe(scope, 'queue', () => core.resumeQueued(scope)) : [] } }) : undefined;
+    const chatWorker = roles.chat ? createQueueWorker({ ...workerOptions, onSweep:heartbeat('chat-worker'),
+      core: { resumeQueued: async (scope, onWaitUntil) => await isActive(scope) ? observe(scope, 'queue', () => core.resumeQueued(scope, onWaitUntil)) : [] } }) : undefined;
     const notificationWorker = roles.notify && afterScope ? createQueueWorker({ ...workerOptions, onSweep:heartbeat('notification-worker'), afterScope }) : undefined;
     const syncWorker = roles.sync && config.sync?.enabled && sync ? createQueueWorker({ ...workerOptions, onSweep:heartbeat('sync-worker'), intervalMs: config.sync.intervalMs || 60000, afterScope: async scope => { if (!await isActive(scope)) return; let failed=false;
       if (ports.runPersonalSync) try {

@@ -11,12 +11,12 @@ const reliesOnHistory = /上次|上回|前面|原来|原定|老地方|同上|那
 
 // 当前上下文涉及续接或一个请求含多个动作时，完整流程保留所有业务选择。
 function canVerifySingleTurn(context, inputOrigin, focus, readOnly = false) {
-  const {state, conversation, confirmationCandidates, pendingCombinedOperations, currentDate} = context;
+  const {state, conversation, confirmationCandidates, pendingCombinedOperations} = context;
   return focus.mode === 'all' && inputOrigin.type === 'text' && !inputOrigin.captureRequested &&
     !context.calendarInspection && (readOnly || !conversation?.partial) && !conversation?.pending?.length && !confirmationCandidates?.length &&
     !pendingCombinedOperations?.length && !state?.active_todo && !state?.pending_clarification &&
     !state?.pending_resolution && !state?.pending_image_draft && !state?.pending_plan &&
-    !state?.turn_receipts?.some(receipt => receipt.status !== 'complete') && /^\d{4}-\d{2}-\d{2}$/.test(currentDate);
+    !state?.turn_receipts?.some(receipt => receipt.status !== 'complete');
 }
 
 // 用模型上下文里已经核过时区的当地日期计算单日范围。
@@ -25,17 +25,24 @@ function relativeDate(today, relative) {
   return new Date(Date.parse(today) + offset * 86400000).toISOString().slice(0, 10);
 }
 
-// 只有完整的一日清单问句才缩小工具集合，查询时段、某一项或接上文时使用完整工具。
-export function eligibleDayList(context, inputOrigin, focus) {
+// 微信队列和决策模型使用同一条单日清单规则，不把指定时段或依赖上下文的请求拆开。
+export function eligibleDayListPeriod(context, inputOrigin, focus) {
   if (!canVerifySingleTurn(context,inputOrigin,focus,true)) return;
   const text = context.text.normalize('NFKC').replace(/\s+/gu,'');
   const match = /^(?:(?:请|麻烦)?(?:帮我)?(?:查一下|看一下|看看|查查|查))?(?:我(?:的)?)?(今天|明天|后天)(?:我|的)?(?:有什么|有哪些|有啥|有什么样的)?(?:日程|安排|行程)(?:有哪些|有什么|怎么样|是什么)?[?？。!！]?$/u.exec(text);
-  return match && relativeDate(context.currentDate, match[1]);
+  return match?.[1];
+}
+
+// 决策仍按日历所在时区计算具体日期，队列层不生成查询或执行日历调用。
+export function eligibleDayList(context, inputOrigin, focus) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(context.currentDate)) return;
+  const period = eligibleDayListPeriod(context, inputOrigin, focus);
+  return period && relativeDate(context.currentDate, period);
 }
 
 // 省略“记录”的交代只接受一个独立活动，关闭涉及代词、条件和未决状态的快捷入口。
 export function eligibleFastCreate(context, inputOrigin, focus, allowImplicit = false) {
-  if (!canVerifySingleTurn(context,inputOrigin,focus)) return;
+  if (!canVerifySingleTurn(context,inputOrigin,focus) || !/^\d{4}-\d{2}-\d{2}$/.test(context.currentDate)) return;
   const {text,currentDate} = context;
   const normalized = text.normalize('NFKC').trim();
   if (normalized.length > 180 || needsFull.test(normalized) || reliesOnHistory.test(normalized)) return;

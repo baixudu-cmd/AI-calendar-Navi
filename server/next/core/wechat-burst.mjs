@@ -1,6 +1,8 @@
 // 微信队首短窗合并。每条原消息独立保存；同组共用执行权，只在首条发送回复。
+import { eligibleDayListPeriod } from '../agent/fast-create.mjs';
+
 const MAX_BURST_MESSAGES = 8, MAX_BURST_TEXT = 2000;
-export const DEFAULT_WECHAT_DEBOUNCE_MS = 2500;
+export const DEFAULT_WECHAT_DEBOUNCE_MS = 1400;
 export const MAX_WECHAT_DEBOUNCE_MS = 10000;
 
 // 确认和选择正等待答复时，让确认链逐条核对原话。
@@ -19,13 +21,25 @@ export function wechatBurstBinding(input) {
   return input.authorization.id;
 }
 
-// 一组以首条接收时间结束；后续收到的文字不能反复延长等候。
-export async function wechatBurst(tx, queue, leader, now, debounceMs, hasConfirmation) {
+// 一组以首条接收时保存的截止结束，重启和跟随消息都不会延长原等候。
+export async function wechatBurst(tx, queue, leader, now, debounceMs, readContext) {
   const source = leader.data.wechatBurst, at = Date.parse(leader.data.acceptedAt);
   if (!debounceMs || !source || !Number.isFinite(at)) return { followers: [] };
-  if (awaitsConfirmation(await hasConfirmation())) return { followers: [] };
-  const cutoff = at + debounceMs;
-  if (Date.parse(now) < cutoff) return { waiting: true };
+  const { state, readFocus } = await readContext();
+  if (awaitsConfirmation(state)) return { followers: [] };
+  let focus;
+  const completeDayList = async input => {
+    const period = eligibleDayListPeriod(
+      { text: input.text, state, conversation: state.conversation_context },
+      { type: input.inputMode, captureRequested: input.captureRequested },
+      { mode: 'all' },
+    );
+    return period && (focus ??= await readFocus()).mode === 'all';
+  };
+  if (await completeDayList(leader.data.input)) return { followers: [] };
+  const cutoff = Number.isSafeInteger(source.cutoff) && source.cutoff > at && source.cutoff - at <= MAX_WECHAT_DEBOUNCE_MS
+    ? source.cutoff : at + debounceMs;
+  if (Date.parse(now) < cutoff) return { waitUntil: cutoff };
   const followers = [];
   let length = [...leader.data.input.text].length;
   for (const turn of queue.data.turns.slice(1, MAX_BURST_MESSAGES)) {
@@ -34,7 +48,7 @@ export async function wechatBurst(tx, queue, leader, now, debounceMs, hasConfirm
         next.input?.authorization?.kind !== 'wechat' || next.input.authorization.id !== source.binding ||
         next.conversationId !== leader.data.conversationId || next.input?.mode !== leader.data.input.mode) break;
     const accepted = Date.parse(next.acceptedAt);
-    if (!(accepted >= at && accepted < cutoff)) break;
+    if (!(accepted >= at && accepted < cutoff) || await completeDayList(next.input)) break;
     length += 1 + [...next.input.text].length;
     if (length > MAX_BURST_TEXT) break;
     followers.push(row);

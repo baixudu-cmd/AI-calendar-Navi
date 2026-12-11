@@ -125,6 +125,64 @@ describe("微信直连持久化", () => {
     expect(input.send).toHaveBeenCalledWith("请补充日期");
   });
 
+  it("主账号只对明确尚未发送的回执限次重试，并且不会重跑业务", async () => {
+    const fetch = vi.fn(async () => response());
+    const sendRetryWait = vi.fn().mockResolvedValue(undefined);
+    const input = { ...message(), deliveryContextToken: "private-test-context" };
+    input.send.mockImplementationOnce(async () => {
+      expect((await entries())[key()]).toEqual(expect.objectContaining({ status: "sending" }));
+      throw Object.assign(new Error("本地发送钩子失败"), { code: "WECHAT_REPLY_CONFIRMED_UNSENT" });
+    });
+    const bridge = createDirectWeixinBridge({ ...base, journalPath, fetch, sendRetryWait });
+    await bridge(input);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(sendRetryWait.mock.calls).toEqual([[250]]);
+    expect(input.send).toHaveBeenCalledTimes(2);
+    expect((await entries())[key()]).toEqual(expect.objectContaining({ status: "sent" }));
+    expect(JSON.stringify(await entries())).not.toContain(input.deliveryContextToken);
+  });
+
+  it("主账号重启会补发明确未送达的回执，保留原接收人与上下文", async () => {
+    const fetch = vi.fn(async () => response());
+    const sendRetryWait = vi.fn().mockResolvedValue(undefined);
+    const input = { ...message(), deliveryContextToken: "context-for-original-message" };
+    input.send.mockRejectedValue(Object.assign(Error("还没开始发送"), { code: "WECHAT_REPLY_CONFIRMED_UNSENT" }));
+    await expect(createDirectWeixinBridge({ ...base, journalPath, fetch, sendRetryWait })(input)).rejects.toThrow("微信回执发送失败");
+    expect(input.send).toHaveBeenCalledTimes(3);
+    expect(sendRetryWait.mock.calls).toEqual([[250], [1000]]);
+    expect((await entries())[key()]).toEqual(expect.objectContaining({ status: "reply_ready" }));
+    expect((await fs.stat(journalPath)).mode & 0o777).toBe(0o600);
+    const restarted = createDirectWeixinBridge({ ...base, journalPath, fetch, sendRetryWait });
+    const send = vi.fn().mockResolvedValue(undefined);
+    await restarted.recover("another-bot", send);
+    expect(send).not.toHaveBeenCalled();
+    await restarted.recover("bot", send);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith("已新增日程",
+      { accountId: "bot", senderId: "owner", messageId: "42", contextToken: input.deliveryContextToken });
+    await restarted.recover("bot", send);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("主账号的发送结果不明时，重投和重启检查都不会重复发送", async () => {
+    const fetch = vi.fn(async () => response());
+    const sendRetryWait = vi.fn().mockResolvedValue(undefined);
+    const input = { ...message(), deliveryContextToken: "original-context" };
+    input.send.mockRejectedValueOnce(Error("平台响应中断"));
+    const started = createDirectWeixinBridge({ ...base, journalPath, fetch, sendRetryWait });
+    await expect(started(input)).rejects.toThrow("微信回执发送失败");
+    expect((await entries())[key()]).toEqual(expect.objectContaining({ status: "sending" }));
+    expect(JSON.stringify(await entries())).not.toContain(input.deliveryContextToken);
+    await started(input);
+    const restarted = createDirectWeixinBridge({ ...base, journalPath, fetch, sendRetryWait });
+    await restarted.recover("bot", input.send);
+    await restarted(input);
+    expect(input.send).toHaveBeenCalledTimes(1);
+    expect(sendRetryWait).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("首次并发加载和异步更新不丢记录，同消息共享任务", async () => {
     const read = vi.spyOn(fs, "readFile");
     const fetch = vi.fn(async () => response());

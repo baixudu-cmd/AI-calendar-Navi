@@ -20,6 +20,29 @@ function store(){const values=new Map();return{values,get:async key=>structuredC
 function stream(events,chunkSize=19){const bytes=Buffer.from(events.map(event=>`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));return new Response(new ReadableStream({start(controller){for(let n=0;n<bytes.length;n+=chunkSize)controller.enqueue(bytes.subarray(n,n+chunkSize));controller.close();}}),{headers:{'Content-Type':'text/event-stream'}});}
 // 生成最小已完成的模型回复。
 function success(text='收到'){return stream([{type:'response.output_text.delta',delta:text},{type:'response.completed',response:{id:'resp_fixture',status:'completed',model:'gpt-6-luna',output:[{type:'message',content:[{type:'output_text',text}]}],usage:{input_tokens:10,output_tokens:2}}}]);}
+
+test('套餐服务透传 JSON 格式和已配置推理级别，旧请求保持原选项', async () => {
+  const responseText = '{"reply":"收到"}';
+  const f = fixture(url => url.endsWith('/responses') ? success(responseText) : undefined);
+  const provider = createChatGPTProvider({ secretStore: store(), hostId: 'vm-json-fixture', fetch: f.fetch });
+  await provider.importCredentials(credential());
+  const messages = [{ role: 'user', content: '用 JSON 回复' }];
+  const result = await provider.completeProtocol({ messages, mode: 'thinking', responseFormat: 'json_object', reasoningEffort: 'high' });
+  await provider.completeProtocol({ messages });
+  assert.equal(result.text, responseText);
+  assert.equal(result.reasoningEffort, 'high');
+  const responses = f.calls.filter(call => call.url.endsWith('/responses')).map(call => JSON.parse(call.body));
+  assert.deepEqual(responses[0].text, { format: { type: 'json_object' } });
+  assert.equal(responses[0].reasoning.effort, 'high');
+  assert.equal(responses[1].text, undefined);
+  assert.equal(responses[1].reasoning.effort, defaults.fastReasoningEffort);
+  const status = await provider.status();
+  const tested = status.modelCatalog.find(model => model.slug === result.requestedModel);
+  assert(tested.verifiedReasoningEfforts.includes('high'));
+  await assert.rejects(provider.completeProtocol({ messages, responseFormat: 'json_schema' }), { code: 'invalid_input' });
+  await assert.rejects(provider.completeProtocol({ messages, reasoningEffort: 'unlimited' }), { code: 'invalid_input' });
+  assert.equal(f.calls.filter(call => call.url.endsWith('/responses')).length, 2);
+});
 // 填写一次本机 OAuth 回调，不接触真实授权站点。
 async function callback(attempt,values={}){const auth=new URL(attempt.authorizationUrl),url=new URL(auth.searchParams.get('redirect_uri'));url.search=new URLSearchParams({state:auth.searchParams.get('state'),code:'fixture-code',client_id:'oaiapp_fixture',...values});return globalThis.fetch(url);}
 

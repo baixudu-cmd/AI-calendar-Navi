@@ -9,6 +9,8 @@ import { createApplication } from '../next/api/application.mjs';
 import { createNextDirectWeixinBridge } from '../next/channels/direct-bridge.mjs';
 import { createWechatVerifier, signWechatEnvelope } from '../next/channels/wechat.mjs';
 import { createNaviCore } from '../next/core/service.mjs';
+import { DEFAULT_WECHAT_DEBOUNCE_MS } from '../next/core/wechat-burst.mjs';
+import { createQueueWorker, trackIdentity } from '../next/runtime/queue.mjs';
 import { createMemoryRepository } from '../next/persistence/memory.mjs';
 
 const scope = { tenantId: 'isolated', userId: 'calendar-owner' };
@@ -40,7 +42,7 @@ function fixture({ wechatDebounceMs = 2500, leaseMs = 180000, onBusiness } = {})
     },
   };
   const authorize = async (_scope, auth) => { authorizations.push(auth.id); return true; };
-  const core = () => createNaviCore({ clock, repository, modules, wechatDebounceMs, leaseMs, deferExecution: true, authorize,
+  const core = (workerDebounceMs = wechatDebounceMs) => createNaviCore({ clock, repository, modules, wechatDebounceMs: workerDebounceMs, leaseMs, deferExecution: true, authorize,
     decisionFactory: () => ({}), calendarDirectory: { getDefaultTarget: async () => ({ timezone: 'Asia/Shanghai' }) } });
   const api = createApplication({ identity, core: core(), product: {
     controls: { handle: async (_principal, envelope) => envelope.text === '日历设置' ? { ok: true, status: 'complete', reply: '设置' } : undefined,
@@ -178,4 +180,67 @@ test('正式桥接先确认入队再放行，重启时只查询静默回执，�
   const signedFollower = asWechatId('acct-a', 'sender-a', 'b');
   assert.equal(calls.filter(([action, id]) => action === 'wechat_message' && id === signedFollower).length, 1);
   assert.ok(calls.some(([action, id]) => action === 'wechat_status' && id === signedFollower));
+});
+
+
+test('清楚的单日查询可以马上处理，遇到待补事项则继续按原流程判断', async () => {
+  const { request, core, repository, received, advance } = fixture({ wechatDebounceMs: 1400 });
+  await request('a', '明天有什么安排？');
+  assert.equal((await core().resumeQueued(scope))[0].status, 'complete');
+  assert.deepEqual(received, ['明天有什么安排？']);
+
+  const session = 'session_' + digest('default');
+  await repository.transaction(scope, async tx => {
+    const current = await tx.get('core_state', session);
+    await tx.put('core_state', session, { state: { pending_clarification: { missing: ['startTime'] } } },
+      { expectedRevision: current.revision });
+  });
+  await request('b', '后天有什么安排？');
+  assert.equal((await core().resumeQueued(scope))[0].status, 'queued');
+  advance(1400);
+  await core().resumeQueued(scope);
+  assert.deepEqual(received, ['明天有什么安排？', '后天有什么安排？']);
+});
+
+test('清楚的单日查询单独回复，仍排在早收到的事项之后', async () => {
+  const { request, core, received, advance } = fixture({ wechatDebounceMs: 1400 });
+  await request('a', '帮我安排一次盘点');
+  advance(800);
+  await request('b', '后天有什么日程？');
+  assert.equal((await core().resumeQueued(scope))[0].status, 'queued');
+  assert.deepEqual(received, []);
+  advance(600);
+  await core().resumeQueued(scope);
+  assert.deepEqual(received, ['帮我安排一次盘点', '后天有什么日程？']);
+  assert.equal((await core().result(scope, { messageId: 'b' })).reply, '收到，后天有什么日程？');
+});
+
+test('重启后的工作者按接收时保存的截止唤醒，早于下一次常规扫描', async t => {
+  assert.equal(DEFAULT_WECHAT_DEBOUNCE_MS, 1400);
+  const f = fixture({ wechatDebounceMs: DEFAULT_WECHAT_DEBOUNCE_MS });
+  const identity = trackIdentity({ resolveSession: async () => ({ scope }), assertStoredScope: async () => {} }, f.repository);
+  await identity.resolveSession();
+  await f.request('a', '记录一个验收事项');
+  f.advance(1000);
+
+  const firstSweep = Promise.withResolvers(), secondSweep = Promise.withResolvers();
+  const waiting = [firstSweep, secondSweep];
+  t.mock.timers.enable({ apis: ['setTimeout'], now: f.now() });
+  const worker = createQueueWorker({
+    repository: f.repository, identity, core: f.core(2500), intervalMs: 1000, now: f.now, keepAlive: true,
+    onSweep: result => waiting.shift()?.resolve(result),
+  });
+  t.after(() => worker.stop());
+  worker.start();
+  t.mock.timers.tick(0);
+  await worker.sweep();
+  await firstSweep.promise;
+  assert.deepEqual(f.received, []);
+  f.advance(399);
+  t.mock.timers.tick(399);
+  assert.deepEqual(f.received, []);
+  f.advance(1);
+  t.mock.timers.tick(1);
+  await secondSweep.promise;
+  assert.deepEqual(f.received, ['记录一个验收事项']);
 });

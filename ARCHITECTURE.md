@@ -38,7 +38,11 @@ The self-hosted WeChat service lives under [server/](server/README.md). The sign
 
 Decision prompts have a small common section and optional instructions selected from trusted turn state. The WeChat runner puts availability-table details on the matching tool and only attaches follow-up instructions when their state exists. Server-side validation, authorization and calendar receipts continue to govern execution.
 
+Each tool definition stays the same across sessions. Current event references are supplied at the end of the request and checked on the server. Routine actions use the fast route. The runner can expand the tool set when a turn requires planning or additional facts. A trusted gateway can opt in to JSON responses and a reasoning budget per route.
+
 The WeChat ingress records each verified message and deduplicates its original ID before building a short batch. The queue claims only a consecutive prefix for the same conversation and binding under one lease. A batch has one visible reply and separate durable receipts for each original message. The same mobile todo formatter serves chat, status and briefings. It sorts a display copy, so it cannot change stored order or action references.
+
+The queue wakes at the persisted batch deadline. The direct bridge keeps a local reply journal and recovers replies saved before the send attempt. If WeChat might already have accepted a reply, the bridge holds the outcome for review.
 
 
 ## Main Modules

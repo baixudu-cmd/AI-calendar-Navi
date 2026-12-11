@@ -4,6 +4,7 @@ import { ChatGPTError, settings, transport, readJson, limitedText, responseError
 import { verifyIdentity, credentialsFromResponse } from './identity.mjs';
 import { validClientId, validateHostId, sharingAllowed } from './sign-in.mjs';
 import { consumeResponseStream } from './stream.mjs';
+import { validReasoningEffort } from '../model-request-options.mjs';
 const credentialQueues=new Map();
 
 // 同一常驻进程中的同一会话串行续期；宿主只允许一个进程持有账户状态。
@@ -13,7 +14,7 @@ function publicProfile(credential){if(!credential?.profile)return null;const pro
 // 检查存储记录，不把缺失授权当作可用连接。
 function validateRecord(value,{requireSharing=true}={}){if(!value||!validClientId(value.clientId)||typeof value.scope!=='string'||!Number.isFinite(value.expiresAt)||typeof value.profile?.id!=='string'||value.issuer!=='https://auth.openai.com')throw new ChatGPTError('not_connected','请先使用 ChatGPT 登录并允许 Navi 使用套餐额度。');if(requireSharing&&!sharingAllowed(value.scope))throw new ChatGPTError('sharing_not_enabled','当前 ChatGPT 连接没有获得套餐使用权限。');if((requireSharing||sharingAllowed(value.scope))&&(typeof value.accessToken!=='string'||!value.accessToken||typeof value.refreshToken!=='string'||!value.refreshToken))throw new ChatGPTError('invalid_credentials','ChatGPT 套餐使用需要有效访问令牌和刷新令牌。');return value;}
 // 从用户设定和真实账号目录中选择模型；目录可见只代表候选，实际完成请求后才记为已验证。
-function selectModel(models,mode,config){const thinking=['thinking','complex','plan'].includes(mode),configured=config.modelByMode?.[thinking?'thinking':'fast'],candidates=configured?[configured]:(thinking?config.thinkingCandidates:config.fastCandidates);const selected=candidates.map(slug=>models.find(model=>model.slug===slug)).find(Boolean);if(!selected)throw new ChatGPTError('model_unavailable','当前 ChatGPT 账户没有配置中的模型，请刷新模型列表并重新选择。');const effort=thinking?config.thinkingReasoningEffort:config.fastReasoningEffort;if(!['none','minimal','low','medium','high','xhigh'].includes(effort))throw new ChatGPTError('invalid_config','ChatGPT 推理级别配置无效。');return{model:selected.slug,displayName:selected.displayName,reasoningEffort:effort};}
+function selectModel(models,mode,config){const thinking=['thinking','complex','plan'].includes(mode),configured=config.modelByMode?.[thinking?'thinking':'fast'],candidates=configured?[configured]:(thinking?config.thinkingCandidates:config.fastCandidates);const selected=candidates.map(slug=>models.find(model=>model.slug===slug)).find(Boolean);if(!selected)throw new ChatGPTError('model_unavailable','当前 ChatGPT 账户没有配置中的模型，请刷新模型列表并重新选择。');const effort=thinking?config.thinkingReasoningEffort:config.fastReasoningEffort;if(!validReasoningEffort(effort))throw new ChatGPTError('invalid_config','ChatGPT 推理级别配置无效。');return{model:selected.slug,displayName:selected.displayName,reasoningEffort:effort};}
 // 转换已有对话的角色，避免 SIWC 拒绝显式 system 消息。
 function responseInput(messages,config){if(!Array.isArray(messages)||!messages.length||Buffer.byteLength(JSON.stringify(messages))>config.maxInputBytes)throw new ChatGPTError('invalid_input','ChatGPT 对话为空或超过允许大小。');return messages.map(message=>{const role=message.role==='system'?'developer':message.role;if(!['developer','user','assistant'].includes(role)||typeof message.content!=='string'&&!Array.isArray(message.content))throw new ChatGPTError('invalid_input','ChatGPT 对话内容格式无效。');if(Array.isArray(message.content)&&message.content.some(item=>!item||!['input_text','input_image','input_file','output_text'].includes(item.type)))throw new ChatGPTError('invalid_input','ChatGPT 对话包含暂不支持的附件类型。');return{role,content:structuredClone(message.content)};});}
 
@@ -59,9 +60,11 @@ export function createChatGPTProvider({secretStore,hostId,config:input,fetch,log
   // 生成页面需要的两档配置，不把目录可见说成真实推理已经成功。
   async function modelStatus(current,state){const configured=await modelConfig(current),result={fast:false,thinking:false,fastReasoningEffort:configured.fastReasoningEffort,thinkingReasoningEffort:configured.thinkingReasoningEffort};for(const mode of ['fast','thinking']){try{const selected=selectModel(state.catalog,mode,configured);result[mode+'Name']=selected.displayName;result[mode+'Model']=selected.model;result[mode+'Available']=true;result[mode]=(state.catalog.find(model=>model.slug===selected.model)?.verifiedReasoningEfforts||[]).includes(selected.reasoningEffort);}catch{result[mode+'Name']='尚未选择可用模型';result[mode+'Available']=false;}}return result;}
   // 统一提交一次 Responses 请求，工具由调用端执行，服务只返回模型的选择。
-  async function infer(inputMessages,{mode='fast',focus,tools,toolChoice,parallelToolCalls,allowToolCalls=false}={}) {
+  async function infer(inputMessages,{mode='fast',focus,tools,toolChoice,parallelToolCalls,allowToolCalls=false}={}, {responseFormat,reasoningEffort:override}={}) {
     const {current,models,state}=await availableModels(),selection=selectModel(models,mode,await modelConfig(current));
-    const body={model:selection.model,input:inputMessages,reasoning:{effort:selection.reasoningEffort},store:false,stream:true};
+    const reasoningEffort = override ?? selection.reasoningEffort;
+    const body={model:selection.model,input:inputMessages,reasoning:{effort:reasoningEffort},store:false,stream:true};
+    if (responseFormat) body.text = { format: { type: responseFormat } };
     if(typeof focus==='string'&&focus)body.instructions=`本次请求的 Focus 为 ${focus.slice(0,80)}。请遵守对话中规定的权限和确认要求。`;
     if(tools?.length)body.tools=[{type:'namespace',name:'functions',description:'由调用客户端提供和执行的工具。',tools}];
     if(toolChoice!==undefined)body.tool_choice=typeof toolChoice==='object'?{...toolChoice,namespace:'functions'}:toolChoice;
@@ -70,9 +73,9 @@ export function createChatGPTProvider({secretStore,hostId,config:input,fetch,log
     if(!response.ok){let errorBody;try{errorBody=JSON.parse(await limitedText(response,config.maxJsonBytes));}catch{}throw responseError(response,errorBody);}
     const result=await consumeResponseStream(response,{config,allowToolCalls});
     if(result.output?.some(item=>item.type==='function_call'&&item.namespace&&item.namespace!=='functions'))throw new ChatGPTError('invalid_tool_call','ChatGPT 返回了未知工具范围，尚未执行工具。');
-    state.verifiedModels.add(selection.model);state.catalog=state.catalog.map(model=>model.slug===selection.model?{...model,actualModel:result.model||selection.model,verifiedReasoningEfforts:[...new Set([...(model.verifiedReasoningEfforts||[]),selection.reasoningEffort])]}:model);
-    state.actualSelection={...selection,requestedModel:selection.model,model:result.model||selection.model,verified:true};await saveCatalog(state);
-    return{...result,model:result.model||selection.model,requestedModel:selection.model,displayName:selection.displayName,reasoningEffort:selection.reasoningEffort};
+    state.verifiedModels.add(selection.model);state.catalog=state.catalog.map(model=>model.slug===selection.model?{...model,actualModel:result.model||selection.model,verifiedReasoningEfforts:[...new Set([...(model.verifiedReasoningEfforts||[]),reasoningEffort])]}:model);
+    state.actualSelection={...selection,reasoningEffort,requestedModel:selection.model,model:result.model||selection.model,verified:true};await saveCatalog(state);
+    return{...result,model:result.model||selection.model,requestedModel:selection.model,displayName:selection.displayName,reasoningEffort};
   }
   return{
     // 只读加密存储和缓存，不续期、不发模型请求；过期令牌与目录单独标记。
@@ -86,8 +89,12 @@ export function createChatGPTProvider({secretStore,hostId,config:input,fetch,log
     // 每个调用最多提交一次 Responses 请求，失败后交由用户决定下一步。
     async complete(messages,options={}){return infer(responseInput(messages,config),options);},
     // 原生工具调用专供服务器网关，不能读取凭据，也不能指定任意推理端点。
-    async completeProtocol({messages,tools,toolChoice,parallelToolCalls,mode='fast'}={}) {
+    async completeProtocol({messages,tools,toolChoice,parallelToolCalls,mode='fast',responseFormat,reasoningEffort}={}) {
       if(!['fast','thinking'].includes(mode)||!Array.isArray(messages)||!messages.length||Buffer.byteLength(JSON.stringify({messages,tools}))>config.maxInputBytes)throw new ChatGPTError('invalid_input','模型请求为空、过大或模式无效。');
+      if (reasoningEffort !== undefined && !validReasoningEffort(reasoningEffort)) throw new ChatGPTError('invalid_input','模型推理级别无效。');
+      if (responseFormat !== undefined && (responseFormat !== 'json_object' || tools !== undefined || toolChoice !== undefined || parallelToolCalls !== undefined)) {
+        throw new ChatGPTError('invalid_input','只支持纯文字回复使用 JSON 对象格式。');
+      }
       const input=messages.map(item=>{
         if(item?.type==='function_call'){
           if(typeof item.call_id!=='string'||!item.call_id||typeof item.name!=='string'||!/^[a-zA-Z0-9_-]{1,64}$/.test(item.name)||typeof item.arguments!=='string')throw new ChatGPTError('invalid_input','历史工具调用格式无效。');
@@ -102,7 +109,7 @@ export function createChatGPTProvider({secretStore,hostId,config:input,fetch,log
       if(tools!==undefined&&(!Array.isArray(tools)||tools.length>128||tools.some(tool=>tool?.type!=='function'||typeof tool.name!=='string'||!/^[a-zA-Z0-9_-]{1,64}$/.test(tool.name)||!tool.parameters||typeof tool.parameters!=='object'||Array.isArray(tool.parameters))))throw new ChatGPTError('invalid_input','只支持有效的客户端函数工具。');
       if(toolChoice!==undefined&&!['auto','none','required'].includes(toolChoice)&&!(toolChoice&&toolChoice.type==='function'&&tools?.some(tool=>tool.name===toolChoice.name)))throw new ChatGPTError('invalid_input','工具选择无效。');
       if(parallelToolCalls!==undefined&&typeof parallelToolCalls!=='boolean')throw new ChatGPTError('invalid_input','并行工具选项无效。');
-      return infer(input,{mode,tools,toolChoice,parallelToolCalls,allowToolCalls:true});
+      return infer(input,{mode,tools,toolChoice,parallelToolCalls,allowToolCalls:true},{responseFormat,reasoningEffort});
     }
   };
 }
