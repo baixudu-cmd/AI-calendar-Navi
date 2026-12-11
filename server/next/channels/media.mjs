@@ -6,10 +6,12 @@ import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parse } from 'dotenv';
 import { createCloudMediaClient } from './media-cloud.mjs';
-import { createMediaCodec, MAX_AUDIO_DURATION_MS, MAX_IMAGE_OUTPUT_BYTES } from './media-codec.mjs';
+import { createMediaCodec, MAX_AUDIO_DURATION_MS } from './media-codec.mjs';
+import { prepareCloudImage, MAX_IMAGE_UPLOAD_BYTES } from './image-upload.mjs';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
+const IMAGE_FORMAT_REPLY = '可以发一张小一点的 JPG 或 PNG 截图，或者把日程文字发给我。';
 const MEDIA_TIMEOUT_MS = 15_000;
 const READ_FAILED = '这张图里的字没读清。换张清楚点的截图，或把时间和事项发成文字。';
 const PATH_FAILED = '我没能打开这张图。可以重发图片，或直接发文字。';
@@ -105,7 +107,7 @@ async function imageEnvironment(filename) {
   } finally { await handle.close(); }
 }
 
-// 媒体配置独立于日程模型，旧 OCR 需要明确启用。
+// 媒体配置独立于日程模型。旧 OCR 需要明确启用，历史 ffmpegFile 只保留配置兼容。
 export function validateMediaSettings(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key =>
     !['envFile', 'mediaDirectories', 'vision', 'speech', 'ffmpegFile', 'silkModule', 'localOcrFallback'].includes(key))) throw Error('媒体读取配置无效');
@@ -124,12 +126,12 @@ export function validateMediaSettings(value) {
 
 // 将图片和语音提取为受限文字，微信图片一律标记为待预览。
 export async function createTrustedMediaResolver({ legacyDirectory, envFile, mediaDirectories, maxImageBytes = MAX_IMAGE_BYTES,
-  vision, speech, ffmpegFile, silkModule, localOcrFallback = false, imageModule, fetch: fetchImpl, codec: testCodec }) {
+  vision, speech, ffmpegFile, silkModule, localOcrFallback = false, imageModule, fetch: fetchImpl }) {
   validateMediaSettings({ envFile, mediaDirectories, vision, speech, ffmpegFile, silkModule, localOcrFallback });
   if (!Number.isSafeInteger(maxImageBytes) || maxImageBytes < 1 || maxImageBytes > MAX_IMAGE_BYTES) throw Error('图片容量配置无效');
   const roots = await Promise.all(mediaDirectories.map(async directory => (await realPath(directory, true)).path));
   const readVision = createCloudMediaClient(vision, 'vision', fetchImpl), readSpeech = createCloudMediaClient(speech, 'speech', fetchImpl);
-  const codec = testCodec || createMediaCodec(ffmpegFile, silkModule);
+  const codec = createMediaCodec(silkModule);
   let parser;
   if (localOcrFallback) {
     if (!path.isAbsolute(legacyDirectory || '')) throw Error('旧图片识别配置无效');
@@ -149,27 +151,26 @@ export async function createTrustedMediaResolver({ legacyDirectory, envFile, med
       const timeout = AbortSignal.timeout(MEDIA_TIMEOUT_MS);
       const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
       signal.throwIfAborted();
-      const limit = kind === 'voice' ? MAX_AUDIO_BYTES : maxImageBytes;
+      const limit = kind === 'voice' ? MAX_AUDIO_BYTES : parser ? maxImageBytes : Math.min(maxImageBytes, MAX_IMAGE_UPLOAD_BYTES);
       let buffer;
       try {
         buffer = input.loadMedia ? await input.loadMedia({ signal, maxBytes: limit }) : await readMediaFile(input.mediaPath, roots, limit);
         if (!Buffer.isBuffer(buffer) || !buffer.length || buffer.length > limit) throw Error('媒体文件超出范围');
-      } catch { return { ok: false, reply: kind === 'voice' ? VOICE_FAILED : PATH_FAILED }; }
+      } catch { return { ok: false, reply: kind === 'voice' ? VOICE_FAILED : parser ? PATH_FAILED : IMAGE_FORMAT_REPLY }; }
       if (kind === 'voice') {
         const audio = await codec.voice(buffer, signal);
         const text = await readSpeech(audio, signal);
         return [...text].length <= 2000 ? { ok: true, text, inputMode: 'voice_text', captureRequested: false } : { ok: false, reply: TOO_LONG };
       }
-      const extension = imageExtension(buffer);
       let ocr;
       if (readVision) {
         try {
-          const jpeg = await codec.image(buffer, signal);
-          if (!Buffer.isBuffer(jpeg) || jpeg.length > MAX_IMAGE_OUTPUT_BYTES || imageExtension(jpeg) !== '.jpg') throw Error('图片缩放未完成');
-          ocr = await readVision(jpeg, signal);
+          const image = prepareCloudImage(buffer);
+          if (image) ocr = await readVision(image, signal);
+          else if (!parser) return { ok: false, reply: IMAGE_FORMAT_REPLY };
         } catch (error) { if (!parser || signal.aborted) throw error; }
       }
-      if (!ocr && parser) ocr = await readLocalOcr(parser, buffer, extension, input.mediaType);
+      if (!ocr && parser) ocr = await readLocalOcr(parser, buffer, imageExtension(buffer), input.mediaType);
       if (typeof ocr !== 'string' || !ocr.trim()) return { ok: false, reply: READ_FAILED };
       const rawCaption = typeof input.text === 'string' ? input.text.trim() : '';
       const caption = /^(?:\[\s*(?:图片|图像|照片|image|photo)\s*\]|图片|图像|照片|image|photo)$/i.test(rawCaption) ? '' : rawCaption;

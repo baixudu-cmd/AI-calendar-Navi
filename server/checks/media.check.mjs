@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, realpath, rm, writeFile, readFile } from 'node:fs/promises';
 import { createTrustedMediaResolver } from '../next/channels/media.mjs';
-import { createMediaCodec, MAX_IMAGE_OUTPUT_BYTES } from '../next/channels/media-codec.mjs';
+import { createMediaCodec } from '../next/channels/media-codec.mjs';
+import { prepareCloudImage, MAX_IMAGE_UPLOAD_BYTES } from '../next/channels/image-upload.mjs';
 import { createNextDirectWeixinBridge } from '../next/channels/direct-bridge.mjs';
 import { createWechatVerifier } from '../next/channels/wechat.mjs';
 import { createApplication } from '../next/api/application.mjs';
@@ -16,6 +17,7 @@ import { createMemoryRepository } from '../next/persistence/memory.mjs';
 
 const legacyDirectory = fileURLToPath(new URL('../next/legacy/', import.meta.url));
 const downloadedPng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7xoAAAAASUVORK5CYII=', 'base64');
 const token = 'fixture-media-private-token';
 const imageText = '图纸核对\n2027-05-10 14:25—14:50\n北山展厅';
 
@@ -86,15 +88,30 @@ test('缺语音转写时才发云端，超时长或缺凭据时不上传，标�
   const withoutCredentials = await createTrustedMediaResolver({ mediaDirectories: [], speech: { ...f.speech, tokenFile: path.join(f.dir, 'absent') },
     fetch: async () => assert.fail('配置缺失不应发请求') });
   assert.match((await withoutCredentials(raw)).reply, /没转成文字/);
+  const nativeOnly = await createTrustedMediaResolver({ mediaDirectories: [],
+    fetch: async () => assert.fail('沿用微信转写不应访问云端') });
+  const unexpectedDownload = async () => assert.fail('已有微信转写不应下载录音');
+  assert.deepEqual(await nativeOnly({ ...raw, text: '微信附带的转写', loadMedia: unexpectedDownload }),
+    { ok: true, text: '微信附带的转写', inputMode: 'voice_text', captureRequested: false });
 });
 
-test('只直传已缩小且无额外元数据的小 JPEG，媒体操作同一时间只运行一个', async t => {
+test('JPG 和 PNG 按原格式发送，去掉元数据，不接收超限和截断媒体', () => {
+  const photo = jpeg();
+  const app = Buffer.from('ffe10008457869660000', 'hex');
+  const withExif = Buffer.concat([photo.subarray(0, 2), app, photo.subarray(2, -2), app, photo.subarray(-2)]);
+  assert.deepEqual(prepareCloudImage(withExif), { bytes: photo, mimeType: 'image/jpeg' });
+  const note = Buffer.from('00000004744558747072697600000000', 'hex');
+  const withComment = Buffer.concat([png.subarray(0, 33), note, png.subarray(33)]);
+  assert.deepEqual(prepareCloudImage(withComment), { bytes: png, mimeType: 'image/png' });
+  assert.deepEqual(prepareCloudImage(jpeg(4096 - 512))?.mimeType, 'image/jpeg');
+  assert.equal(prepareCloudImage(jpeg(4097)), undefined);
+  assert.equal(prepareCloudImage(jpeg().subarray(0, -2)), undefined);
+  assert.equal(prepareCloudImage(Buffer.alloc(MAX_IMAGE_UPLOAD_BYTES + 1)), undefined);
+  assert.equal(prepareCloudImage(png.subarray(0, 40)), undefined);
+});
+
+test('媒体操作同一时间只运行一个', async t => {
   const f = await fixture(t);
-  const codec = createMediaCodec();
-  const signal = new AbortController().signal;
-  assert.deepEqual(await codec.image(jpeg(), signal), jpeg());
-  await assert.rejects(codec.image(jpeg(1441), signal), /缩放工具/);
-  await assert.rejects(codec.image(Buffer.alloc(MAX_IMAGE_OUTPUT_BYTES + 1), signal), /缩放工具/);
   const started = Promise.withResolvers(), finished = Promise.withResolvers();
   const resolver = await createTrustedMediaResolver({ mediaDirectories: [], vision: f.vision,
     fetch: async () => { started.resolve(); await finished.promise; return Response.json({ choices: [{ message: { content: imageText } }] }); } });
@@ -117,12 +134,12 @@ test('只有 SILK 需要调用配置好的解码器，解码出来超过一分�
     return wav;
   }`;
   await writeFile(silkModule, source, { mode: 0o600 });
-  const codec = createMediaCodec(undefined, silkModule);
+  const codec = createMediaCodec(silkModule);
   const signal = new AbortController().signal;
   assert.deepEqual(await codec.voice(Buffer.from('#!SILK_V3'), signal), short);
   assert.deepEqual(await codec.voice(short, signal), short);
   await assert.rejects(codec.voice(Buffer.from('#!SILK_V3-invalid'), signal), /解码结果无效/);
-  await assert.rejects(codec.voice(Buffer.from('#!OPUS_RAW_V1'), signal), /转码工具/);
+  await assert.rejects(codec.voice(Buffer.from('#!OPUS_RAW_V1'), signal), /WAV 或 SILK/);
 });
 
 test('微信图片即使图注要求直接写入，仍须另发确认，并凭真实日历回执才报告添加', async t => {
@@ -154,13 +171,13 @@ test('微信图片即使图注要求直接写入，仍须另发确认，并凭�
     const { messages, tools } = JSON.parse(request.body);
     assert.equal(tools, undefined);
     assert.equal(messages.length, 2);
-    assert.match(messages[1].content[0].image_url.url, /^data:image\/jpeg;base64,/);
+    assert.match(messages[1].content[0].image_url.url, /^data:image\/png;base64,/);
     return Response.json({ choices: [{ message: { content: imageText } }] });
   } });
   const bridge = await createNextDirectWeixinBridge({ endpoint: 'http://127.0.0.1/api', legacyDirectory, journalPath: path.join(f.dir, 'journal.json'),
     secretSource: async () => secret, now: () => now, resolveMedia, fetch: async (_url, request) => Response.json(await api.request(JSON.parse(request.body))) });
   const route = { accountId: 'fixture-bot', senderId: 'fixture-sender', send: async reply => replies.push(reply) };
-  await bridge({ ...route, messageId: 'image-1', text: '请直接写入', mediaType: 'image/jpeg', loadMedia: async () => jpeg() });
+  await bridge({ ...route, messageId: 'image-1', text: '请直接写入', mediaType: 'image/png', loadMedia: async () => png });
   assert.equal(writes.length, 0);
   assert.equal(received[0].inputMode, 'image_text');
   assert.equal(received[0].captureRequested, true);
@@ -174,7 +191,7 @@ test('微信图片即使图注要求直接写入，仍须另发确认，并凭�
   assert.match(replies[1], /图纸核对/u);
   await bridge({ ...route, messageId: 'confirm-2', text: '确认图片日程' });
   assert.equal(writes.length, 1);
-  await bridge({ ...route, messageId: 'image-2', text: '[图片]', mediaType: 'image/jpeg', loadMedia: async () => jpeg() });
+  await bridge({ ...route, messageId: 'image-2', text: '[图片]', mediaType: 'image/png', loadMedia: async () => png });
   now += 10 * 60_000;
   await bridge({ ...route, messageId: 'confirm-expired', text: '确认图片日程' });
   assert.match(replies.at(-1), /草案已经过期/u);

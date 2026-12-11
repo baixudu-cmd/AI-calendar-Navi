@@ -1,4 +1,4 @@
-// 只把已缩放的图片和有界录音交给管理员指定的云端接口。
+// 只把经过大小和格式核对的图片、录音交给管理员指定的云端接口。
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import path from 'node:path';
@@ -53,19 +53,19 @@ export function createCloudMediaClient(config, kind, fetchImpl = globalThis.fetc
   const target = mediaEndpoint(config.url, vision ? '/chat/completions' : '/audio/transcriptions');
   if (!path.isAbsolute(config.tokenFile || '') || /[\x00-\x1f\x7f]/.test(config.tokenFile) ||
     typeof config.model !== 'string' || !/^[A-Za-z0-9._:/-]{1,120}$/.test(config.model)) throw Error('云端媒体配置无效');
-  return async (buffer, signal) => {
+  return async (media, signal) => {
     const headers = { authorization: 'Bearer ' + await mediaToken(config.tokenFile) };
     let body;
     if (vision) {
       headers['content-type'] = 'application/json';
       body = JSON.stringify({ model: config.model, stream: false, messages: [
         { role: 'system', content: IMAGE_PROMPT },
-        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + buffer.toString('base64'), detail: 'high' } }] },
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: `data:${media.mimeType};base64,${media.bytes.toString('base64')}`, detail: 'high' } }] },
       ] });
     } else {
       body = new FormData();
       body.set('model', config.model);
-      body.set('file', new Blob([buffer], { type: 'audio/wav' }), 'voice.wav');
+      body.set('file', new Blob([media], { type: 'audio/wav' }), 'voice.wav');
     }
     const result = await readMediaResponse(await fetchImpl(target, { method: 'POST', headers, body, signal, redirect: 'error' }));
     const source = vision ? result?.choices?.[0]?.message?.content : result?.text;

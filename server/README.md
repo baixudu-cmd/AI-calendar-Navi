@@ -53,7 +53,7 @@ node next/deployment/owner-host.mjs --config "$NAVI_CONFIG" --host-config "$NAVI
 
 通知工作者默认在个人日历当地时间凌晨 3 点整理日程经验，错过时会在当天补跑。可以用 `memoryDream.localHour` 改小时，或用 `memoryDream.enabled: false` 关闭。
 
-微信媒体配置放在桥接器的私有 `media` 设置中。用 `vision.url`、`vision.model`、`vision.tokenFile` 接入支持图片的 Chat Completions 服务，用 `speech` 下的同名字段接入支持 `/audio/transcriptions` 的语音服务。凭据文件只授予服务账户读取权限。配置 `ffmpegFile` 可缩放其他常见格式，已经足够小的 JPEG 和符合限制的 PCM WAV 可直接转发。`silkModule` 用来指定兼容的微信语音解码模块。只有明确开启 `localOcrFallback` 才调用本机 OCR。
+微信桥接器可用现有 ChatGPT 网关识图，私有 `media.vision` 填 `url`、`model` 和 `tokenFile`。符合大小和尺寸限制的 JPG、PNG 直接发给模型。微信附带的语音转写交给日程模型，缺少转写时可选配 `media.speech` 和支持 `/audio/transcriptions` 的语音服务。`silkModule` 可指定兼容的微信语音解码模块。只有明确开启 `localOcrFallback` 才调用本机 OCR。
 
 微信连发默认等 2.5 秒，再合并同一会话内连续收到的纯文字。语音、图片、命令和确认分别处理。可以在运行配置的 `queue.wechatDebounceMs` 填 `0` 关闭。分开运行 API 和聊天工作进程时，这两处用相同配置。更新后重启 Navi 服务和加载微信入口的 OpenClaw 进程，让两边都读取新版代码。
 

@@ -61,7 +61,6 @@ node openclaw-weixin/receive.mjs "$RECEIVER_CONFIG"
 ```json
 {
   "mediaDirectories": ["/var/lib/openclaw/media/inbound"],
-  "ffmpegFile": "/usr/bin/ffmpeg",
   "vision": {
     "url": "http://127.0.0.1:38001/v1/chat/completions",
     "tokenFile": "/etc/navi/private/vision.token",
@@ -78,4 +77,4 @@ node openclaw-weixin/receive.mjs "$RECEIVER_CONFIG"
 
 按实际模型网关地址填写 `vision.url`。语音转写可以用自有的 OpenAI 兼容服务。微信已经提供语音转写时直接沿用。标准 PCM WAV 无需本地转换，只有附件是 SILK 时才加载可选的 SDK 解码器。专用接收器从微信 CDN 下载媒体时可以用空的 `mediaDirectories`，主通道填微信插件的实际附件目录。
 
-已经缩到 1440 像素以内、体积小于 600 KiB 且无需清理附加元数据的 JPEG 可直接发送给识图服务。其他图片需要安装 FFmpeg，服务会限制图片大小并缩放后送识别。仅在需要旧 OCR 作为后备时配置 `localOcrFallback: true` 和旧的 `envFile`。图片只生成本会话的一场日程草案，十分钟内回复“确认图片日程”才写入原日历。
+Navi 把 600 KiB 以内、最长边不超过 4096 像素且总像素不超过 1300 万的 JPG、PNG 发给 GPT。服务器保留原像素，去掉相机信息和图片备注。图片只生成本会话的一场日程草案，十分钟内回复“确认图片日程”才写入原日历。旧 OCR 可通过 `localOcrFallback: true` 和 `envFile` 单独启用。
