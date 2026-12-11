@@ -1,6 +1,20 @@
+import {validClarificationMode,type ClarificationMode} from "../contract/clarification-mode.js";
+import {normalizeTimeBounds} from '../scheduler/time-bounds.js';
+import {normalizeExcludedWindowFields,type ExcludedWindow} from '../scheduler/excluded-windows.js';
+import {normalizeMemoryAction,type MemoryAction} from '../confirmed-memory/contracts.js';
+import {normalizeEventTargetSelection} from '../contract/event-target.js';
+import {validScopeRemainder} from '../dialogue/scope-remainder.js';
 // 工具调用校验器：在执行前校验 toolName 和 arguments，危险删除默认失败关闭。
 
+import {getPreparedToolMetadata,setPreparedToolMetadata} from "../state/prepared-tool.js";
+import {normalizeDialogueQuery,normalizeConversationReply,type ConversationReplyArguments,COMPOSABLE_ACTIONS} from "../dialogue/contracts.js";
+import {normalizeTodoConstraints,type TodoConstraints} from "../contract/todo-constraints.js";
+import {normalizeTodoNotes} from "../contract/todo-notes.js";
+import {toolCallToCalendarAction} from "./adapter.js";
+import {normalizeBusinessResolution,normalizeTimeAdjustment,type ContextEventReference,type TimeAdjustment} from "../state/business-resolution.js";
+import {resolveClarifyDraft,unqualifiedDraftFields,type ClarifyEventDraft} from "../contract/clarify-draft.js";
 import type {
+  CreateClarification,
   EventDraft,
   EventQueryReference,
   RecurrenceRuleDraft,
@@ -11,7 +25,12 @@ import type {
   TodoPatch,
   TodoTarget,
 } from "../contract/index.js";
+import { normalizeCreateClarification } from "../contract/index.js";
+import { hasValidEventParameterShape } from "../contract/event-parameters.js";
+import {normalizeRangeAction,type RangePlanningAction,type RangeConfirmAction} from "../contract/range-plan.js";
 import { TOOL_NAMES, type CalendarToolName } from "./schemas.js";
+import { hasStartTimeEvidence } from "./time-evidence.js";
+import { businessQuestionForMissing, isBusinessSettingsTopic, normalizeBusinessMissing } from "../business-scope/index.js";
 
 export type ToolTargetReference =
   | { kind: "last_event" }
@@ -20,15 +39,24 @@ export type ToolTargetReference =
   | EventQueryReference;
 export type ToolDeleteEventsQuery = { date: string } | { range: { startDate: string; endDate: string } };
 export type ToolScheduleItem = {
+  preferredStartTime?:string;
+  preferredEndTime?:string|null;
+  excludedWindows?: ExcludedWindow[];
+  excludedWindowsEstimated?: boolean;
   title?: string;
   target?: ToolTodoTarget;
   sourceIds?: string[];
   durationMinutes?: number;
+  durationEstimated?: boolean;
   location?: string;
   reminderMinutes?: number | number[];
   notes?: string;
 };
 export type ToolScheduleItemChange = {
+  preferredStartTime?:string;
+  preferredEndTime?:string|null;
+  excludedWindows?: ExcludedWindow[];
+  excludedWindowsEstimated?: boolean;
   itemNumber?: number;
   date?: string;
   startTime?: string;
@@ -41,10 +69,18 @@ export type ToolTodoTarget = TodoTarget;
 export type ToolTodoPatch = TodoPatch;
 
 export type CalendarToolCall =
+  | {toolName:'assistant.manage_memory';arguments:Omit<Extract<MemoryAction,{type:'manage_memory'}>,'type'>}
+  | {toolName:'assistant.confirm_memory';arguments:Omit<Extract<MemoryAction,{type:'confirm_memory'}>,'type'>}
+  | {toolName:"assistant.review_agenda";arguments:import("../contract/index.js").EventQuery}
+  | {toolName:"assistant.reply";arguments:ConversationReplyArguments}
+  | {toolName:"assistant.compose_turn";arguments:{actions:import("../contract/index.js").CalendarAction[]}}
+  | {toolName:"calendar.plan_range";arguments:Omit<RangePlanningAction,"type">}
+  | {toolName:"calendar.confirm_plan";arguments:Omit<RangeConfirmAction,"type">}
   | { toolName: "calendar.create_event"; arguments: EventDraft }
   | { toolName: "calendar.create_recurring_event"; arguments: EventDraft & { recurrence: RecurrenceRuleDraft } }
   | { toolName: "calendar.create_reminder"; arguments: EventDraft & { reminderAtStart: true } }
   | { toolName: "calendar.create_events"; arguments: { events: EventDraft[] } }
+  | { toolName: "calendar.create_and_clarify"; arguments: { events: EventDraft[]; clarification: CreateClarification } }
   | {
       toolName: "calendar.create_and_propose_schedule";
       arguments: {
@@ -52,12 +88,14 @@ export type CalendarToolCall =
         date?: string;
         items: ToolScheduleItem[];
         preferredStartTime?: string;
+      preferredEndTime?: string|null;
         preferredWindow?: SchedulePreferredWindow;
         optionCount?: number;
       };
     }
-  | { toolName: "calendar.list_events"; arguments: { date?: string; range?: { startDate: string; endDate: string } } }
-  | { toolName: "calendar.update_event"; arguments: { target: ToolTargetReference; patch: Partial<EventDraft> } }
+  | { toolName: "calendar.list_events"; arguments: { date?: string; range?: { startDate: string; endDate: string }; forDecision?: boolean } }
+  | { toolName: "calendar.analyze_schedule"; arguments: { date?: string; range?: { startDate: string; endDate: string } } }
+  | { toolName: "calendar.update_event"; arguments: { target: ToolTargetReference | ContextEventReference; patch: Partial<EventDraft>; adjustment?:TimeAdjustment } }
   | {
       toolName: "calendar.update_and_create_events";
       arguments: { updates: Array<{ target: ToolTargetReference; patch: Partial<EventDraft> }>; events: EventDraft[] };
@@ -69,26 +107,41 @@ export type CalendarToolCall =
         items: ToolScheduleItem[];
         autoCreate?: boolean;
         preferredStartTime?: string;
+      preferredEndTime?: string|null;
         preferredWindow?: SchedulePreferredWindow;
         optionCount?: number;
         contextRef?: ScheduleContextRef;
       };
     }
   | { toolName: "calendar.confirm_schedule"; arguments: { confirmed: boolean; optionNumber?: number; itemChanges?: ToolScheduleItemChange[] } }
-  | { toolName: "assistant.remember_todo"; arguments: { title: string; autoSchedule?: boolean; date?: string; preferredWindow?: SchedulePreferredWindow } }
+  | {
+      toolName: "assistant.remember_todo";
+      arguments: {
+        notes?: string;
+        title: string;
+        durationMinutes?:number;durationEstimated?:boolean;priority?:1|2|3;deadline?:string;splitAllowed?:boolean;minBlockMinutes?:number;
+        autoSchedule?: boolean;
+        date?: string;
+        preferredWindow?: SchedulePreferredWindow;
+        startTime?: string;
+        recurrence?: RecurrenceRuleDraft;
+        reminderAtStart?: boolean;
+      };
+    }
   | { toolName: "assistant.manage_todos"; arguments: { operation: "list"; limit?: number } }
   | { toolName: "assistant.manage_todos"; arguments: { operation: "list_shelved"; limit?: number } }
   | { toolName: "assistant.manage_todos"; arguments: { operation: "complete" | "delete" | "shelve" | "restore"; target: ToolTodoTarget } }
   | { toolName: "assistant.manage_todos"; arguments: { operation: "update"; target: ToolTodoTarget; patch: ToolTodoPatch } }
-  | { toolName: "calendar.delete_event"; arguments: { target: ToolTargetReference } }
+  | { toolName: "calendar.delete_event"; arguments: { target: ToolTargetReference; confirmed?:boolean } }
   | { toolName: "calendar.delete_events"; arguments: { query: ToolDeleteEventsQuery } }
   | { toolName: "calendar.confirm_delete"; arguments: { confirmed: boolean; itemNumbers?: number[] } }
   | { toolName: "calendar.confirm_create"; arguments: { confirmed: boolean } }
   | { toolName: "calendar.daily_briefing"; arguments: { briefingType: "morning" | "evening"; date?: string } }
+  | { toolName: "assistant.scope_decline"; arguments: Record<string, never> }
   | { toolName: "assistant.settings_summary"; arguments: { topic?: SettingsSummaryTopic } }
   | { toolName: "assistant.status_overview"; arguments: Record<string, never> }
   | { toolName: "assistant.dismiss_context"; arguments: Record<string, never> }
-  | { toolName: "assistant.clarify"; arguments: { question: string; missing: string[]; createDraft?: Partial<EventDraft> } };
+  | { toolName: "assistant.clarify"; arguments: { question: string; missing: string[]; responseMode?:ClarificationMode; createDraft?: ClarifyEventDraft; resolution?:import("../state/business-resolution.js").BusinessResolution } };
 
 export type ToolValidationFailureReason =
   | "malformed_tool_call"
@@ -120,12 +173,17 @@ export function validateToolCall(value: unknown, options: ToolValidationOptions 
   if (!isRecord(value) || typeof value.toolName !== "string" || !isRecord(value.arguments)) {
     return fail("malformed_tool_call", "工具调用需要包含 toolName 和 arguments。");
   }
+  if(!validScopeRemainder(value.scopeRemainder))return fail('invalid_arguments','未处理业务标记只允许external_communication枚举，不能填写自由回复。');
 
   if (!TOOL_NAME_SET.has(value.toolName)) {
     return fail("unknown_tool", `不支持的工具：${value.toolName}`);
   }
 
   switch (value.toolName as CalendarToolName) {
+    case 'assistant.manage_memory':case 'assistant.confirm_memory':{const type=value.toolName==='assistant.manage_memory'?'manage_memory':'confirm_memory',action=normalizeMemoryAction(type,value.arguments);if(!action)return fail('invalid_arguments','记忆参数不合法：propose必须把kind和具体字段放arguments.memory内；alias还需entityKind:organization/person/project、alias、canonical；time_window需scope、window、mode。list只带operation，revoke带operation和entryId。尚未保存。');const {type:ignored,...args}=action;return {ok:true,call:{toolName:value.toolName,arguments:args} as CalendarToolCall};}
+    case "assistant.review_agenda":{const query=normalizeDialogueQuery(value.arguments);return query?{ok:true,call:{toolName:"assistant.review_agenda",arguments:query}}:fail("invalid_arguments","请指定31天以内的安排范围。");}
+    case "assistant.reply":{if(Object.keys(value.arguments).some(key=>!["kind","query"].includes(key)))return fail("invalid_arguments","对话只接受回应类型和本轮只读日期焦点。");const action=normalizeConversationReply(value.arguments);if(!action)return fail("invalid_arguments","讨论日期需要合法且不超过31天；简短回应不能附带查询。");const {type:ignored,...args}=action;return {ok:true,call:{toolName:"assistant.reply",arguments:args}};}
+    case "assistant.compose_turn":return validateComposedTurn(value.arguments,options);
     case "calendar.create_event":
       return validateCreateEvent(value.arguments, options);
     case "calendar.create_recurring_event":
@@ -136,12 +194,33 @@ export function validateToolCall(value: unknown, options: ToolValidationOptions 
       return validateCreateEvents(value.arguments, options);
     case "calendar.create_and_propose_schedule":
       return validateCreateAndProposeSchedule(value.arguments, options);
+    case "calendar.create_and_clarify":
+      if (Object.keys(value).some((key) => key !== "toolName" && key !== "arguments" && key !== 'scopeRemainder')) return fail("malformed_tool_call", "工具调用只能包含 toolName、arguments和枚举未处理项。");
+      return validateCreateAndClarify(value.arguments, options);
+    case "calendar.analyze_schedule": {
+      if (value.arguments.date !== undefined && value.arguments.range !== undefined) return fail("invalid_arguments", "分析日期和范围只能选择一种。");
+      if (Object.keys(value.arguments).some(key => !["date", "range"].includes(key))) return fail("invalid_arguments", "分析只接受日期范围，不能携带写入动作。");
+      const query = validateListEvents(value.arguments);
+      if (!query.ok || query.call.toolName !== "calendar.list_events") return query;
+      const range = query.call.arguments.range;
+      if (range && (range.endDate < range.startDate || Date.parse(range.endDate) - Date.parse(range.startDate) > 30 * 86400000)) return fail("invalid_arguments", "分析范围需要按日期顺序，且一次不超过31天。");
+      return { ok: true, call: { toolName: "calendar.analyze_schedule", arguments: query.call.arguments } };
+    }
     case "calendar.list_events":
       return validateListEvents(value.arguments);
     case "calendar.update_event":
       return validateUpdateEvent(value.arguments);
     case "calendar.update_and_create_events":
       return validateUpdateAndCreateEvents(value.arguments, options);
+    case "calendar.plan_range":
+    case "calendar.confirm_plan": {
+      const raw=value.arguments,changes=[...(Array.isArray(raw.tasks)?raw.tasks:[]),...(Array.isArray(raw.taskChanges)?raw.taskChanges:[])];
+      if(options.sourceText!==undefined&&changes.some((c:any)=>c?.startTime!==undefined&&c.startTime!==null&&!hasStartTimeEvidence(c,options.sourceText!)))return fail('guard_rejected','指定规划时刻需要本轮原文证据；只说确认不能悄悄改时。');
+      const result=normalizeRangeAction(value.toolName==="calendar.plan_range"?"plan_range":"confirm_plan",value.arguments);
+      if(!result.ok)return fail("invalid_arguments",result.message);
+      const {type,...args}=result.action;
+      return type==="plan_range"?{ok:true,call:{toolName:"calendar.plan_range",arguments:args as Omit<RangePlanningAction,"type">}}:{ok:true,call:{toolName:"calendar.confirm_plan",arguments:args as Omit<RangeConfirmAction,"type">}};
+    }
     case "calendar.propose_schedule":
       return validateProposeSchedule(value.arguments);
     case "calendar.confirm_schedule":
@@ -160,6 +239,9 @@ export function validateToolCall(value: unknown, options: ToolValidationOptions 
       return validateConfirmCreate(value.arguments);
     case "calendar.daily_briefing":
       return validateDailyBriefing(value.arguments);
+    case "assistant.scope_decline":
+      if (Object.keys(value.arguments).length || Object.keys(value).some(key => key !== "toolName" && key !== "arguments" && key !== 'scopeRemainder')) return fail("invalid_arguments", "范围拒绝不接受自定义正文。");
+      return scopeDeclineCall();
     case "assistant.settings_summary":
       return validateSettingsSummary(value.arguments);
     case "assistant.status_overview":
@@ -167,7 +249,7 @@ export function validateToolCall(value: unknown, options: ToolValidationOptions 
     case "assistant.dismiss_context":
       return { ok: true, call: { toolName: "assistant.dismiss_context", arguments: {} } };
     case "assistant.clarify":
-      return validateClarify(value.arguments);
+      return validateClarify(value.arguments,options);
   }
 
   return fail("unknown_tool", `不支持的工具：${value.toolName}`);
@@ -312,12 +394,34 @@ function validateCreateAndProposeSchedule(value: Record<string, unknown>, option
         ...(scheduleArguments.date ? { date: scheduleArguments.date } : {}),
         items: scheduleArguments.items,
         ...(scheduleArguments.preferredStartTime ? { preferredStartTime: scheduleArguments.preferredStartTime } : {}),
+        ...(scheduleArguments.preferredEndTime!==undefined?{preferredEndTime:scheduleArguments.preferredEndTime}:{}),
         ...(scheduleArguments.preferredWindow ? { preferredWindow: scheduleArguments.preferredWindow } : {}),
         ...(scheduleArguments.optionCount ? { optionCount: scheduleArguments.optionCount } : {}),
       },
     },
   };
 }
+
+// 新组合工具复用原创建时间证据门禁，不把未定草稿交给创建流程。
+function validateCreateAndClarify(value: Record<string, unknown>, options: ToolValidationOptions): ToolValidationResult {
+  if (Object.keys(value).some((key) => !["events", "clarification"].includes(key))) return fail("invalid_arguments", "创建追问只接受 events 和 clarification。");
+  if (!Array.isArray(value.events) || value.events.length < 1 || value.events.length > 5) return fail("invalid_arguments", "创建追问需要 1 到 5 个明确日程。");
+  const events: EventDraft[] = [];
+  for (const event of value.events) {
+    if (!isRecord(event) || !hasValidEventParameterShape(event)) return fail("invalid_arguments", "events 包含未支持或格式不合法的字段。");
+    const draftResult = validateEventDraft(event, options);
+    if (!draftResult.ok) return draftResult;
+    events.push(draftResult.event);
+  }
+  const clarification = normalizeCreateClarification(value.clarification);
+  if (!clarification) return fail("invalid_arguments", "追问只允许缺 date 或 startTime，草稿须保留标题和已知字段，不得填写所缺日期或时间。");
+  const draft = (value.clarification as Record<string, unknown>).createDraft as Record<string, unknown>;
+  if (draft.startTime !== undefined && options.sourceText !== undefined && !hasStartTimeEvidence(draft, options.sourceText)) {
+    return fail("guard_rejected", "草稿中已知的开始时间也需要原文时间证据。");
+  }
+  return { ok: true, call: { toolName: "calendar.create_and_clarify", arguments: { events, clarification } } };
+}
+
 
 function validateEventDraft(
   value: Record<string, unknown>,
@@ -326,7 +430,7 @@ function validateEventDraft(
 ): EventDraftValidationResult {
   const missing = ["title", "date", "startTime"].filter((key) => !isNonEmptyString(value[key]));
   if (missing.length > 0) return fail("missing_arguments", `缺少参数：${missing.join(", ")}`);
-  const invalid = invalidEventDateTime(value, ["date", "startTime", "endTime"]);
+  const invalid = invalidEventDateTime(value, ["date", "endDate", "startTime", "endTime"]);
   if (invalid) return fail("invalid_arguments", `参数格式不合法：${invalid}`);
   if (
     options.sourceText !== undefined &&
@@ -343,6 +447,8 @@ function validateEventDraft(
 }
 
 function validateListEvents(value: Record<string, unknown>): ToolValidationResult {
+  if(value.forDecision!==undefined&&typeof value.forDecision!=="boolean")return fail("invalid_arguments","forDecision 只能为布尔值。");
+  if(value.forDecision===true){const query=normalizeDialogueQuery(value);return query?{ok:true,call:{toolName:"calendar.list_events",arguments:{...query,forDecision:true}}}:fail("invalid_arguments","本轮日历核对只能读取明确日期或最多31天的范围。");}
   if (isNonEmptyString(value.date)) {
     if (!isValidDate(value.date)) return fail("invalid_arguments", "date 不是合法日期。");
     return { ok: true, call: { toolName: "calendar.list_events", arguments: { date: value.date } } };
@@ -369,15 +475,18 @@ function validateListEvents(value: Record<string, unknown>): ToolValidationResul
 }
 
 function validateUpdateEvent(value: Record<string, unknown>): ToolValidationResult {
+  if(isRecord(value.patch)&&Object.entries(value.patch).some(([key,field])=>["location","notes"].includes(key)&&(typeof field!=="string"||field.length>2000)))return fail("invalid_arguments","地点或备注格式无效，尚未修改。");
+  const contextTarget=isRecord(value.target)&&value.target.kind==='context_event'&&Object.keys(value.target).every(key=>['kind','ref'].includes(key))&&typeof value.target.ref==='string'&&/^event-ref:[a-f0-9]{24}$/.test(value.target.ref)?{kind:'context_event' as const,ref:value.target.ref}:undefined;
+  if(value.adjustment!==undefined){const adjustment=normalizeTimeAdjustment(value.adjustment);const target=contextTarget||(isRecord(value.target)?normalizeTarget(value.target):null);const patch=isRecord(value.patch)?normalizeEventDraft(value.patch):{};if(!adjustment||!target||value.patch!==undefined&&!isRecord(value.patch)||Object.keys(patch).some(key=>['date','startTime','endDate','endTime'].includes(key)))return fail('invalid_arguments','相对时间调整条件无效，尚未修改。');return {ok:true,call:{toolName:'calendar.update_event',arguments:{target,patch,adjustment}}};}
   if (!isRecord(value.target) || !isRecord(value.patch)) {
     return fail("missing_arguments", "修改日程需要 target 和 patch。");
   }
 
-  const target = normalizeTarget(value.target);
+  const target = contextTarget||normalizeTarget(value.target);
   if (!target) return fail("guard_rejected", "修改日程需要本地引用，或结构化的日期、时间段、标题查询。");
   if (Object.keys(value.patch).length === 0) return fail("missing_arguments", "修改日程需要 patch。");
 
-  const invalid = invalidEventDateTime(value.patch, ["date", "startTime", "endTime"]);
+  const invalid = invalidEventDateTime(value.patch, ["date", "endDate", "startTime", "endTime"]);
   if (invalid) return fail("invalid_arguments", `参数格式不合法：${invalid}`);
 
   const patch = normalizeEventDraft(value.patch);
@@ -398,7 +507,8 @@ function validateUpdateAndCreateEvents(value: Record<string, unknown>, options: 
     const normalized = validateUpdateEvent(update);
     if (!normalized.ok) return normalized;
     if (normalized.call.toolName !== "calendar.update_event") return fail("invalid_arguments", "updates 只能包含修改动作。");
-    updates.push(normalized.call.arguments);
+    if(normalized.call.arguments.target.kind==='context_event'||normalized.call.arguments.adjustment)return fail('guard_rejected','当前候选和相对调整请使用单独修改工具。');
+    updates.push({target:normalized.call.arguments.target,patch:normalized.call.arguments.patch});
   }
 
   const events: EventDraft[] = [];
@@ -413,6 +523,7 @@ function validateUpdateAndCreateEvents(value: Record<string, unknown>, options: 
 }
 
 function validateProposeSchedule(value: Record<string, unknown>): ToolValidationResult {
+  const bounds=normalizeTimeBounds(value,true);if(!bounds)return fail("invalid_arguments","可安排时间需要有效的开始下界和结束上界。");
   if (value.date !== undefined && (!isNonEmptyString(value.date) || !isValidDate(value.date))) return fail("invalid_arguments", "排程推荐需要合法 date。");
   if (value.preferredStartTime !== undefined && (!isNonEmptyString(value.preferredStartTime) || !isValidTime(value.preferredStartTime))) {
     return fail("invalid_arguments", "排程偏好时间需要合法 preferredStartTime。");
@@ -433,17 +544,23 @@ function validateProposeSchedule(value: Record<string, unknown>): ToolValidation
   const items: ToolScheduleItem[] = [];
   for (const item of Array.isArray(value.items) ? value.items : []) {
     if (!isRecord(item)) return fail("invalid_arguments", "排程事项必须是对象。");
+    if(item.durationEstimated!==undefined&&typeof item.durationEstimated!=='boolean')return fail('invalid_arguments','排程用时估计标记必须是布尔值。');
+    const itemBounds=normalizeTimeBounds(item,true);if(!itemBounds)return fail("invalid_arguments","事项可安排时间窗口无效。");
+    const excluded=normalizeExcludedWindowFields(item);if(!excluded)return fail('invalid_arguments','排程禁排时段或暂拟标记无效。');
     const target = isRecord(item.target) ? normalizeTodoTarget(item.target) : null;
     if (item.target !== undefined && !target) return fail("invalid_arguments", "排程事项 target 需要 seedId、itemNumber、title 或 group。");
     if (!isNonEmptyString(item.title) && !target) return fail("invalid_arguments", "排程事项需要 title 或 target。");
     items.push({
+      ...excluded,
+      ...itemBounds,
       ...(isNonEmptyString(item.title) ? { title: item.title } : {}),
       ...(target ? { target } : {}),
       ...(Array.isArray(item.sourceIds) ? { sourceIds: item.sourceIds.filter(isNonEmptyString) } : {}),
       ...(Number.isInteger(item.durationMinutes) && Number(item.durationMinutes) > 0 ? { durationMinutes: Number(item.durationMinutes) } : {}),
+      ...(typeof item.durationEstimated==='boolean'?{durationEstimated:item.durationEstimated}:{}),
       ...(isNonEmptyString(item.location) ? { location: item.location } : {}),
       ...(normalizeReminderMinutes(item.reminderMinutes) !== undefined ? { reminderMinutes: normalizeReminderMinutes(item.reminderMinutes) } : {}),
-      ...(isNonEmptyString(item.notes) ? { notes: item.notes } : {}),
+      ...(typeof item.notes === "string" ? { notes: item.notes } : {}),
     });
   }
 
@@ -455,7 +572,7 @@ function validateProposeSchedule(value: Record<string, unknown>): ToolValidation
         ...(isNonEmptyString(value.date) ? { date: value.date } : {}),
         items,
         ...(typeof value.autoCreate === "boolean" ? { autoCreate: value.autoCreate } : {}),
-        ...(isNonEmptyString(value.preferredStartTime) ? { preferredStartTime: value.preferredStartTime } : {}),
+        ...bounds,
         ...(isSchedulePreferredWindow(value.preferredWindow) ? { preferredWindow: value.preferredWindow } : {}),
         ...(Number.isInteger(value.optionCount) ? { optionCount: Number(value.optionCount) } : {}),
         ...(isScheduleContextRef(value.contextRef) ? { contextRef: value.contextRef } : {}),
@@ -473,22 +590,34 @@ function isScheduleContextRef(value: unknown): value is ScheduleContextRef {
 }
 
 function validateRememberTodo(value: Record<string, unknown>): ToolValidationResult {
+  const notes=normalizeTodoNotes(value);if(!notes)return fail("invalid_arguments","待办备注需要不超过2000字的文本。");
+  const constraints=normalizeTodoConstraints(value);if(!constraints)return fail("invalid_arguments","待办时长、截止日或优先顺序无效。");
   if (!isNonEmptyString(value.title)) return fail("missing_arguments", "待推进事项需要 title。");
   if (value.date !== undefined && (!isNonEmptyString(value.date) || !isValidDate(value.date))) {
     return fail("invalid_arguments", "待推进事项的 date 不合法。");
   }
+  if (value.startTime !== undefined && (!isNonEmptyString(value.startTime) || !isValidTime(value.startTime))) {
+    return fail("invalid_arguments", "待推进事项的 startTime 不合法。");
+  }
   if (value.preferredWindow !== undefined && !isSchedulePreferredWindow(value.preferredWindow)) {
     return fail("invalid_arguments", "待推进事项的 preferredWindow 不合法。");
   }
+  const recurrence = isRecord(value.recurrence) ? normalizeRecurrenceRule(value.recurrence) : null;
+  if (value.recurrence !== undefined && !recurrence) return fail("invalid_arguments", "待推进事项的 recurrence 不合法。");
   return {
     ok: true,
     call: {
       toolName: "assistant.remember_todo",
       arguments: {
+        ...notes,
+        ...constraints,
         title: value.title.trim(),
-        autoSchedule: typeof value.autoSchedule === "boolean" ? value.autoSchedule : true,
+        autoSchedule: typeof value.autoSchedule === "boolean" ? value.autoSchedule : false,
         ...(isNonEmptyString(value.date) ? { date: value.date } : {}),
         ...(isSchedulePreferredWindow(value.preferredWindow) ? { preferredWindow: value.preferredWindow } : {}),
+        ...(isNonEmptyString(value.startTime) && isValidTime(value.startTime) ? { startTime: value.startTime } : {}),
+        ...(recurrence ? { recurrence } : {}),
+        ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
       },
     },
   };
@@ -523,15 +652,17 @@ function validateConfirmSchedule(value: Record<string, unknown>): ToolValidation
 }
 
 function validateDeleteEvent(value: Record<string, unknown>): ToolValidationResult {
+  if(Object.keys(value).some(key=>!["target","confirmed"].includes(key))||value.confirmed!==undefined&&typeof value.confirmed!=="boolean")return fail("invalid_arguments","单项删除只接受target及布尔confirmed，不能夹带批量执行条件。");
   if (!isRecord(value.target)) return fail("missing_arguments", "删除日程需要 target。");
 
   const target = normalizeTarget(value.target);
   if (!target) return fail("guard_rejected", "删除日程需要本地引用，或结构化的日期、时间段、标题查询，不能全删或按自由文本删除。");
 
-  return { ok: true, call: { toolName: "calendar.delete_event", arguments: { target } } };
+  return { ok: true, call: { toolName: "calendar.delete_event", arguments: { target,...(typeof value.confirmed==="boolean"?{confirmed:value.confirmed}:{}) } } };
 }
 
 function validateDeleteEvents(value: Record<string, unknown>): ToolValidationResult {
+  if(Object.keys(value).some(key=>key!=="query"))return fail("invalid_arguments","批量删除必须先建立清单等待确认，不能直接执行。");
   if (!isRecord(value.query)) return fail("missing_arguments", "批量删除需要 query。");
   const query = normalizeDateQuery(value.query);
   if (!query) return fail("missing_arguments", "批量删除需要明确 date 或 range，不能按自由文本删除。");
@@ -597,36 +728,36 @@ function validateDailyBriefing(value: Record<string, unknown>): ToolValidationRe
 }
 
 function validateSettingsSummary(value: Record<string, unknown>): ToolValidationResult {
-  if (value.topic !== undefined && !isSettingsSummaryTopic(value.topic)) {
-    return fail("invalid_arguments", "设置总结 topic 只能是 all、reminder、calendar、model、memory 或 runtime。");
-  }
+  if (!isBusinessSettingsTopic(value.topic)) return scopeDeclineCall();
 
   return {
     ok: true,
     call: {
       toolName: "assistant.settings_summary",
       arguments: {
-        ...(isSettingsSummaryTopic(value.topic) && value.topic !== "all" ? { topic: value.topic } : {}),
+        topic: value.topic,
       },
     },
   };
 }
 
-function validateClarify(value: Record<string, unknown>): ToolValidationResult {
-  if (!isNonEmptyString(value.question)) return fail("missing_arguments", "追问需要 question。");
-  if (!Array.isArray(value.missing)) return fail("missing_arguments", "追问需要 missing。");
+function validateClarify(value: Record<string, unknown>,options:ToolValidationOptions={}): ToolValidationResult {
+  if(value.responseMode!==undefined&&!validClarificationMode(value.responseMode))return fail("invalid_arguments","草案回复方式无效，尚未执行。");
+  if(value.resolution!==undefined){const resolution=normalizeBusinessResolution(value.resolution);if(!resolution||value.createDraft!==undefined)return fail("invalid_arguments","日程选择条件无效，尚未修改。");return {ok:true,call:{toolName:"assistant.clarify",arguments:{question:"请核对日程选择。",missing:[resolution.kind==="target"?"target":"timeAdjustment"],resolution}}};}
+  const missing = normalizeBusinessMissing(value.missing);
+  if (!missing) return scopeDeclineCall();
 
-  const missing = value.missing.filter((item): item is string => isNonEmptyString(item));
-  if (missing.length === 0) return fail("missing_arguments", "missing 至少包含一个字段。");
-
-  const createDraft = isRecord(value.createDraft) ? normalizeEventDraft(value.createDraft) : {};
+  let createDraft: ClarifyEventDraft = {};
+  try { if(isRecord(value.createDraft)) createDraft=resolveClarifyDraft({}, {...normalizeEventDraft(value.createDraft),...unqualifiedDraftFields(value.createDraft,missing),...(value.createDraft.durationMinutes!==undefined?{durationMinutes:value.createDraft.durationMinutes}:{})}); } catch { return fail("invalid_arguments","待补草案的用时或起止时间无效，尚未执行。"); }
+  if(createDraft.unqualifiedStartTime&&options.sourceText!==undefined&&!hasStartTimeEvidence({startTime:createDraft.unqualifiedStartTime,startTimeEvidence:createDraft.startTimeEvidence},options.sourceText,{allowAmbiguousPeriod:true}))return fail('guard_rejected','未定时段的钟点需要本事项原文证据，尚未执行。');
   return {
     ok: true,
     call: {
       toolName: "assistant.clarify",
       arguments: {
-        question: value.question,
+        question: businessQuestionForMissing(missing),
         missing,
+        ...(validClarificationMode(value.responseMode)?{responseMode:value.responseMode}:{}),
         ...(Object.keys(createDraft).length > 0 ? { createDraft } : {}),
       },
     },
@@ -647,7 +778,8 @@ function normalizeTarget(value: Record<string, unknown>): ToolTargetReference | 
 }
 
 function normalizeEventQueryTarget(value: Record<string, unknown>): EventQueryReference | null {
-  const target: EventQueryReference = { kind: "event_query" };
+  const selection=normalizeEventTargetSelection(value);if(!selection)return null;
+  const target: EventQueryReference = { kind: "event_query",...selection };
   if (isNonEmptyString(value.date)) {
     if (!isValidDate(value.date)) return null;
     target.date = value.date;
@@ -667,7 +799,7 @@ function normalizeEventQueryTarget(value: Record<string, unknown>): EventQueryRe
   if (isNonEmptyString(value.title)) target.title = value.title.trim();
 
   const hasDateScope = Boolean(target.date || target.range);
-  const hasTargetSignal = Boolean(target.title || target.startTime || target.timeWindow);
+  const hasTargetSignal = Boolean(target.title || target.startTime || target.timeWindow || target.location || target.timeOrder);
   if (!hasTargetSignal) return null;
   if (!hasDateScope && !target.title) return null;
   return target;
@@ -695,10 +827,14 @@ function normalizeItemNumbersField(value: unknown): { itemNumbers?: number[] } {
 }
 
 function normalizeTodoPatch(value: Record<string, unknown>): ToolTodoPatch | null {
+  const notes=normalizeTodoNotes(value);if(!notes)return null;
+  const constraints=normalizeTodoConstraints(value,true);if(!constraints)return null;
   if (value.targetDate !== undefined && (!isNonEmptyString(value.targetDate) || !isValidDate(value.targetDate))) {
     return null;
   }
   const patch: ToolTodoPatch = {
+    ...notes,
+    ...constraints,
     ...(isNonEmptyString(value.title) ? { title: value.title.trim() } : {}),
     ...(isNonEmptyString(value.targetDate) ? { targetDate: value.targetDate } : {}),
     ...(isNonEmptyString(value.reminderAt) ? { reminderAt: value.reminderAt.trim() } : {}),
@@ -707,8 +843,9 @@ function normalizeTodoPatch(value: Record<string, unknown>): ToolTodoPatch | nul
   return Object.keys(patch).length > 0 ? patch : null;
 }
 
-function isSettingsSummaryTopic(value: unknown): value is SettingsSummaryTopic {
-  return value === "all" || value === "reminder" || value === "calendar" || value === "model" || value === "memory" || value === "runtime";
+// 统一生成无自定义文字的拒绝工具，旧管理主题也不进入重试。
+function scopeDeclineCall(): ToolValidationResult {
+  return { ok: true, call: { toolName: "assistant.scope_decline", arguments: {} } };
 }
 
 function normalizeDateQuery(value: Record<string, unknown>): ToolDeleteEventsQuery | null {
@@ -732,8 +869,9 @@ function normalizeEventDraft(value: Record<string, unknown>): Partial<EventDraft
   if (isNonEmptyString(value.date)) draft.date = value.date;
   if (isNonEmptyString(value.startTime)) draft.startTime = value.startTime;
   if (isNonEmptyString(value.endTime)) draft.endTime = value.endTime;
-  if (isNonEmptyString(value.location)) draft.location = value.location;
-  if (isNonEmptyString(value.notes)) draft.notes = value.notes;
+  if (isNonEmptyString(value.endDate)) draft.endDate = value.endDate;
+  if (typeof value.location === "string" && value.location.length<=2000) draft.location = value.location;
+  if (typeof value.notes === "string" && value.notes.length<=2000) draft.notes = value.notes;
   const reminderMinutes = normalizeReminderMinutes(value.reminderMinutes);
   if (reminderMinutes !== undefined) draft.reminderMinutes = reminderMinutes;
   if (value.reminderAtStart === true) draft.reminderAtStart = true;
@@ -741,119 +879,11 @@ function normalizeEventDraft(value: Record<string, unknown>): Partial<EventDraft
   return draft;
 }
 
-function hasStartTimeEvidence(value: Record<string, unknown>, sourceText: string): boolean {
-  if (!isNonEmptyString(value.startTimeEvidence)) return false;
-  if (!isNonEmptyString(value.startTime)) return false;
-  const normalizedSource = normalizeEvidenceText(sourceText);
-  const normalizedEvidence = normalizeEvidenceText(value.startTimeEvidence);
-  const evidenceInSource =
-    (normalizedEvidence.length > 0 && normalizedSource.includes(normalizedEvidence)) ||
-    canonicalTimeEvidenceVariants(value.startTimeEvidence).some((variant) => normalizedSource.includes(normalizeEvidenceText(variant)));
-  if (!evidenceInSource) return false;
-
-  const startTimeVariants = canonicalStartTimeEvidenceVariants(value.startTime);
-  return startTimeVariants.some((variant) => {
-    const normalizedVariant = normalizeEvidenceText(variant);
-    return normalizedEvidence.includes(normalizedVariant) || normalizedSource.includes(normalizedVariant);
-  });
-}
 
 function hasSourceIds(value: Record<string, unknown>): boolean {
   return Array.isArray(value.sourceIds) && value.sourceIds.some(isNonEmptyString);
 }
 
-function normalizeEvidenceText(value: string): string {
-  return Array.from(value.normalize("NFKC"))
-    .filter((char) => char.trim().length > 0)
-    .join("");
-}
-
-function canonicalTimeEvidenceVariants(value: string): string[] {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(value.normalize("NFKC").trim());
-  if (!match || match[2] !== "00") return [];
-  const hour = Number(match[1]);
-  if (!Number.isInteger(hour) || hour < 0 || hour > 23) return [];
-
-  const variants = [`${hour}:00`, `${String(hour).padStart(2, "0")}:00`, `${hour}点`, `${String(hour).padStart(2, "0")}点`];
-  if (hour >= 5 && hour < 12) variants.push(`上午${hour}点`, `早上${hour}点`);
-  if (hour >= 12 && hour < 18) {
-    const twelveHour = hour === 12 ? 12 : hour - 12;
-    variants.push(`下午${twelveHour}点`, `下午${String(twelveHour).padStart(2, "0")}点`);
-  }
-  if (hour >= 18 && hour <= 23) {
-    const twelveHour = hour - 12;
-    variants.push(`晚上${twelveHour}点`, `晚${twelveHour}点`, `晚上${String(twelveHour).padStart(2, "0")}点`);
-  }
-  return variants;
-}
-
-function canonicalStartTimeEvidenceVariants(value: string): string[] {
-  const [hourText, minuteText] = value.normalize("NFKC").trim().split(":");
-  if (hourText === undefined || minuteText === undefined) return [];
-  const hour = Number(hourText);
-  const minute = Number(minuteText);
-  if (!Number.isInteger(hour) || !Number.isInteger(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) return [];
-
-  const minutePadded = String(minute).padStart(2, "0");
-  const hourPadded = String(hour).padStart(2, "0");
-  const variants = [
-    `${hour}:${minutePadded}`,
-    `${hourPadded}:${minutePadded}`,
-    `${hour}点${minutePadded}`,
-    `${hourPadded}点${minutePadded}`,
-  ];
-  if (minute === 0) variants.push(`${hour}点`, `${hourPadded}点`);
-  if (minute === 30) variants.push(`${hour}点半`, `${hourPadded}点半`);
-  for (const chineseHour of chineseHourVariants(hour)) {
-    variants.push(`${chineseHour}点${minutePadded}`);
-    if (minute === 0) variants.push(`${chineseHour}点`);
-    if (minute === 30) variants.push(`${chineseHour}点半`);
-  }
-
-  const addPeriodVariants = (period: string, displayHour: number) => {
-    const displayHourPadded = String(displayHour).padStart(2, "0");
-    variants.push(`${period}${displayHour}:${minutePadded}`, `${period}${displayHourPadded}:${minutePadded}`);
-    variants.push(`${period}${displayHour}点${minutePadded}`, `${period}${displayHourPadded}点${minutePadded}`);
-    if (minute === 0) variants.push(`${period}${displayHour}点`, `${period}${displayHourPadded}点`);
-    if (minute === 30) variants.push(`${period}${displayHour}点半`, `${period}${displayHourPadded}点半`);
-    for (const chineseHour of chineseHourVariants(displayHour)) {
-      variants.push(`${period}${chineseHour}点${minutePadded}`);
-      if (minute === 0) variants.push(`${period}${chineseHour}点`);
-      if (minute === 30) variants.push(`${period}${chineseHour}点半`);
-    }
-  };
-
-  if (hour >= 5 && hour < 12) {
-    addPeriodVariants("上午", hour);
-    addPeriodVariants("早上", hour);
-  }
-  if (hour >= 12 && hour < 18) addPeriodVariants("下午", hour === 12 ? 12 : hour - 12);
-  if (hour >= 18 && hour <= 23) {
-    const displayHour = hour - 12;
-    addPeriodVariants("晚上", displayHour);
-    addPeriodVariants("晚", displayHour);
-  }
-  return [...new Set(variants)];
-}
-
-function chineseHourVariants(value: number): string[] {
-  const map: Record<number, string[]> = {
-    0: ["零"],
-    1: ["一"],
-    2: ["二", "两"],
-    3: ["三"],
-    4: ["四"],
-    5: ["五"],
-    6: ["六"],
-    7: ["七"],
-    8: ["八"],
-    9: ["九"],
-    10: ["十"],
-    11: ["十一"],
-    12: ["十二"],
-  };
-  return map[value] || [];
-}
 
 function normalizeScheduleItemChanges(value: unknown): { ok: true; data: ToolScheduleItemChange[] } | ToolValidationFailure {
   if (value === undefined) return { ok: true, data: [] };
@@ -861,17 +891,21 @@ function normalizeScheduleItemChanges(value: unknown): { ok: true; data: ToolSch
   const changes: ToolScheduleItemChange[] = [];
   for (const item of value) {
     if (!isRecord(item)) return fail("invalid_arguments", "itemChanges 每一项都必须是对象。");
+    const bounds=normalizeTimeBounds(item,true);if(!bounds)return fail("invalid_arguments","事项可安排时间窗口无效。");
+    const excluded=normalizeExcludedWindowFields(item);if(!excluded)return fail('invalid_arguments','排程禁排时段或暂拟标记无效。');
     const invalid = invalidEventDateTime(item, ["date", "startTime"]);
     if (invalid) return fail("invalid_arguments", `参数格式不合法：${invalid}`);
     const reminderMinutes = normalizeReminderMinutes(item.reminderMinutes);
     const change: ToolScheduleItemChange = {
+      ...excluded,
+      ...bounds,
       ...(Number.isInteger(item.itemNumber) && Number(item.itemNumber) > 0 ? { itemNumber: Number(item.itemNumber) } : {}),
       ...(isNonEmptyString(item.date) ? { date: item.date } : {}),
       ...(isNonEmptyString(item.startTime) ? { startTime: item.startTime } : {}),
       ...(isNonEmptyString(item.title) ? { title: item.title } : {}),
       ...(isNonEmptyString(item.location) ? { location: item.location } : {}),
       ...(reminderMinutes !== undefined ? { reminderMinutes } : {}),
-      ...(isNonEmptyString(item.notes) ? { notes: item.notes } : {}),
+      ...(typeof item.notes === "string" ? { notes: item.notes } : {}),
     };
     if (Object.keys(change).length === 0) return fail("invalid_arguments", "itemChanges 没有可执行的修改内容。");
     changes.push(change);
@@ -918,10 +952,13 @@ function isRecurrenceWeekday(value: unknown): value is RecurrenceWeekday {
 function hasExecutablePatch(value: Partial<EventDraft>): boolean {
   return (
     isNonEmptyString(value.title) ||
+    isNonEmptyString(value.date) ||
+    isNonEmptyString(value.endDate) ||
     isNonEmptyString(value.startTime) ||
     isNonEmptyString(value.endTime) ||
-    isNonEmptyString(value.location) ||
-    isNonEmptyString(value.notes) ||
+    typeof value.location === "string" ||
+    typeof value.notes === "string" ||
+    value.reminderAtStart === true ||
     typeof value.reminderMinutes === "number" ||
     (Array.isArray(value.reminderMinutes) && value.reminderMinutes.some((item) => typeof item === "number"))
   );
@@ -965,3 +1002,8 @@ function isNonEmptyString(value: unknown): value is string {
 function fail(reason: ToolValidationFailureReason, message: string): ToolValidationFailure {
   return { ok: false, reason, message };
 }
+
+// 组合动作逐个经过同一工具校验；拒绝递归、隐式确认和扩大直接创建容量。
+function validateComposedTurn(value:Record<string,unknown>,options:ToolValidationOptions):ToolValidationResult{if(Object.keys(value).some(k=>k!=='steps')||!Array.isArray(value.steps)||!value.steps.length||value.steps.length>4)return fail('invalid_arguments','同一轮最多处理四项明确业务要求。');const actions:import('../contract/index.js').CalendarAction[]=[];let clarifying=false;for(const step of value.steps){if(!isRecord(step)||!['calendar.create_event','calendar.create_recurring_event','calendar.create_reminder','calendar.create_events','assistant.remember_todo','calendar.list_events','assistant.review_agenda','assistant.clarify'].includes(String(step.toolName)))return fail('guard_rejected','确认、删除和修改需使用各自的受控流程。');if(step.toolName==='assistant.clarify')clarifying=true;else if(clarifying)return fail('guard_rejected','待补事项需要连续放在本轮末尾，追问之后不能再执行其他操作。');const meta=getPreparedToolMetadata(step);const result=validateToolCall(step,meta?{...options,sourceText:meta.sourceText}:options);if(!result.ok)return result;const action=toolCallToCalendarAction(result.call);if(meta)setPreparedToolMetadata(action,meta);if(!COMPOSABLE_ACTIONS.has(action.type))return fail('guard_rejected','组合要求含不可执行步骤。');actions.push(action);}const checked=normalizeDialogueActionForTools(actions);return checked?{ok:true,call:{toolName:'assistant.compose_turn',arguments:{actions:checked}}}:fail('guard_rejected','组合要求重复或超过创建数量，尚未执行。');}
+// 聚合校验不改变已验证动作；避免同一事项被两步重复提交。
+function normalizeDialogueActionForTools(actions:import('../contract/index.js').CalendarAction[]){let count=0;const seen=new Set<string>();for(const action of actions){const events=action.type==='create_events'?action.events:action.type==='create_event'||action.type==='create_recurring_event'?[action.event]:[];count+=events.length;if(count>5)return null;for(const event of events){const key=JSON.stringify([event.title,event.date,event.startTime]);if(seen.has(key))return null;seen.add(key);}}return actions;}

@@ -40,7 +40,7 @@ describe("advanced shadow route smoke", () => {
     });
   });
 
-  it("rejects duplicate message ids before a second model or calendar action", async () => {
+  it("replays duplicate message ids without a second model or calendar action", async () => {
     const result = await runAdvancedShadowSmoke({
       scenarios: [
         {
@@ -50,7 +50,7 @@ describe("advanced shadow route smoke", () => {
           decisions: [{ action: "list_events", date: "2026-05-20" }],
           steps: [
             { text: "查一下今天日程", messageId: "same-message", expectedAction: "list_events" },
-            { text: "查一下今天日程", messageId: "same-message", expectedAction: "rejected", expectOk: false },
+            { text: "查一下今天日程", messageId: "same-message", expectedAction: "replayed" },
           ],
           expectedFinalEvents: [],
         },
@@ -61,7 +61,10 @@ describe("advanced shadow route smoke", () => {
 
     expect(result.ok).toBe(true);
     expect(result.summary).toEqual({ total: 1, passed: 1, failed: 0 });
-    expect(result.steps.map((step) => step.actionType)).toEqual(["list_events", "rejected"]);
+    expect(result.steps.map((step) => step.actionType)).toEqual(["list_events", "replayed"]);
+    expect(result.steps.map(step=>step.decisionCalls)).toEqual([1,1]);
+    expect(result.steps.map(step=>step.calendarCalls)).toEqual([1,1]);
+    expect(result.steps[1].message).toBe(result.steps[0].message);
   });
 
   it("fails wrong secret without consuming the scripted decision", async () => {

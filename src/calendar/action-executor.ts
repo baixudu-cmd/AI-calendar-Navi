@@ -7,7 +7,7 @@ import {
   updateEvent,
   type DeterministicCalendarAdapter,
 } from "../calendar-api/index.js";
-import type { CalendarAction } from "../contract/index.js";
+import type { CalendarAction, EventDraft } from "../contract/index.js";
 import type { FeishuCalendarEvent, FeishuResult } from "./feishu/types.js";
 
 export type CalendarAdapter = DeterministicCalendarAdapter;
@@ -18,9 +18,23 @@ export type CalendarExecutionSkippedResult = {
   message: string;
 };
 
+export type CalendarBatchCreateItem = {
+  itemNumber: number;
+  event: EventDraft;
+};
+
+export type CalendarBatchCreateFailureResult = Extract<FeishuResult<FeishuCalendarEvent>, { ok: false }> & {
+  postWriteWarning?: string;
+  partialData: FeishuCalendarEvent[];
+  // 返回失败的请求；网络错误时不能据此断言远端没有写入。
+  failedItem: CalendarBatchCreateItem;
+  unexecutedItems: CalendarBatchCreateItem[];
+};
+
 export type CalendarExecutionResult =
   | FeishuResult<FeishuCalendarEvent>
   | FeishuResult<FeishuCalendarEvent[]>
+  | CalendarBatchCreateFailureResult
   | CalendarGuardFailure
   | CalendarExecutionSkippedResult;
 
@@ -30,21 +44,40 @@ export async function executeCalendarAction(
   adapter: CalendarAdapter,
 ): Promise<CalendarExecutionResult> {
   switch (action.type) {
+    case "manage_memory":case "confirm_memory":case "review_agenda":case "conversation_reply":case "compose_turn":return {ok:false,code:"skipped",message:"对话编排由服务端业务入口处理。"};
     case "create_event":
       return createEvent(adapter, action.event);
     case "create_recurring_event":
       return createEvent(adapter, action.event);
     case "create_events": {
       const created: FeishuCalendarEvent[] = [];
-      for (const event of action.events) {
+      const warnings = new Set<string>();
+      for (const [index, event] of action.events.entries()) {
         const result = await createEvent(adapter, event);
-        if (!result.ok) return result;
+        if (!result.ok) {
+          // 已成功写入的事实必须交给上层处理；失败后不回滚、不重试、不继续写入。
+          return {
+            ...result,
+            ...(warnings.size ? { postWriteWarning: [...warnings].join("\n") } : {}),
+            partialData: created,
+            failedItem: { itemNumber: index + 1, event },
+            unexecutedItems: action.events.slice(index + 1).map((remaining, offset) => ({
+              itemNumber: index + offset + 2,
+              event: remaining,
+            })),
+          };
+        }
         created.push(result.data);
+        if (result.postWriteWarning) warnings.add(result.postWriteWarning);
       }
-      return { ok: true, data: created };
+      return { ok: true, data: created, ...(warnings.size ? { postWriteWarning: [...warnings].join("\n") } : {}) };
     }
     case "create_and_propose_schedule":
       return { ok: false, code: "skipped", message: "create_and_propose_schedule 由 API Bridge 拆成创建和排程推荐。" };
+    case "create_and_clarify":
+      return { ok: false, code: "skipped", message: "创建和追问由日程入口分步处理，不直接执行组合动作。" };
+    case "analyze_schedule":
+      return { ok: false, code: "skipped", message: "只读分析由业务入口读取真实日历后执行。" };
     case "list_events":
       return listEvents(adapter, { date: action.date, range: action.range });
     case "update_event":
@@ -58,6 +91,8 @@ export async function executeCalendarAction(
       return updateEvent(adapter, { eventId: action.target.eventId, patch: action.patch });
     case "update_and_create_events":
       return { ok: false, code: "skipped", message: "update_and_create_events 由 API Bridge 按顺序拆成修改和创建。" };
+    case "plan_range":
+    case "confirm_plan":return {ok:false,code:"skipped",message:"多日规划由确认流程处理，不能直接写入。"};
     case "propose_schedule":
       return { ok: false, code: "skipped", message: "propose_schedule 由 API Bridge 生成排程推荐。" };
     case "confirm_schedule":
@@ -78,6 +113,8 @@ export async function executeCalendarAction(
       return { ok: false, code: "skipped", message: "confirm_create 由 API Bridge 执行创建确认。" };
     case "daily_briefing":
       return { ok: false, code: "skipped", message: "daily_briefing 留到后续阶段处理。" };
+    case "scope_decline":
+      return { ok: false, code: "skipped", message: "范围拒绝不执行日历工具。" };
     case "settings_summary":
       return { ok: false, code: "skipped", message: "settings_summary 由 API Bridge 生成只读设置说明。" };
     case "status_overview":

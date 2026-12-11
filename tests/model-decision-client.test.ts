@@ -33,7 +33,9 @@ describe("model decision client", () => {
     expect(systemPrompt).toContain("calendar.daily_briefing");
     expect(systemPrompt).toContain("assistant.dismiss_context");
     expect(systemPrompt).toContain("assistant.clarify");
-    expect(systemPrompt).toContain("符合 calendar_tool_call schema");
+    expect(systemPrompt).toContain("calendar_tool_call JSON");
+    expect(systemPrompt).toContain('工具调用外形必须是 {"toolName":"...","arguments":{...}}');
+    for(const name of ['assistant.review_agenda','assistant.reply','assistant.compose_turn'])expect(systemPrompt).toContain(name);
     expect(systemPrompt).not.toContain("只输出 JSON");
     expect(systemPrompt).toContain('"toolName":"calendar.create_event"');
     expect(systemPrompt).toContain('"toolName":"calendar.create_recurring_event"');
@@ -68,14 +70,30 @@ describe("model decision client", () => {
     expect(systemPrompt).toContain("选第二个");
     expect(systemPrompt).toContain("pending_conflict.action");
     expect(systemPrompt).toContain('"toolName":"assistant.dismiss_context"');
-    expect(systemPrompt).toContain("OK");
-    expect(systemPrompt).toContain("先不删");
+    expect(systemPrompt).toContain("不能把普通确认默认理解为旧删除");
+    expect(systemPrompt).toContain("confirmationCandidates");
+    expect(systemPrompt).toContain("confirmationRef");
     expect(systemPrompt).toContain("日报条目删除示例");
     expect(systemPrompt).toContain('"target":{"kind":"briefing_item","itemNumber":1}');
     expect(systemPrompt).toContain('"toolName":"calendar.update_and_create_events"');
     expect(systemPrompt).toContain("先修改已有日程，再创建新日程");
     expect(userPrompt).toContain('"currentDate":"2026-05-09"');
     expect(userPrompt).toContain('"timezone":"Asia/Shanghai"');
+  });
+
+  it("requires mixed create-and-schedule calls to retain coarse time windows", () => {
+    const messages = buildModelDecisionMessages({
+      text: "周四下午 fanyu，周四晚上 6 点 sally",
+      state: createShortTermStateStore().snapshot(),
+      now: "2026-07-13T12:03:41+08:00",
+      timezone: "Asia/Shanghai",
+    });
+    const systemPrompt = messages[0]?.content || "";
+
+    expect(systemPrompt).toContain("待推荐事项说了粗时段时，必须填写 preferredWindow");
+    expect(systemPrompt).toContain("周四下午 fanyu，周四晚上 6 点 sally");
+    expect(systemPrompt).toContain("周六上午见客户，周六下午整理材料");
+    expect(systemPrompt).toContain("明天 10 点路演，晚上复盘");
   });
 
   it("builds currentDate from the configured timezone instead of UTC slicing", () => {

@@ -1,0 +1,19 @@
+{
+  "name": "navi-server-next",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node start.mjs",
+    "test": "node --test checks/*.check.mjs *.check.mjs chatgpt/*.check.mjs workspace-v2/*.check.mjs openclaw-weixin/*.check.mjs next/deployment/*.check.mjs"
+  },
+  "dependencies": {
+    "@openai/agents": "0.21.0",
+    "dotenv": "16.4.7",
+    "pg": "8.23.1",
+    "proper-lockfile": "4.1.2"
+  }
+}

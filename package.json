@@ -31,13 +31,16 @@
     "agent:model-smoke": "tsx src/agent-api/model-smoke-cli.ts",
     "agent:shadow-smoke": "tsx src/agent-api/controlled-shadow-cli.ts",
     "agent:shadow-server": "tsx src/agent-api/shadow-http-cli.ts",
-    "openclaw:shadow-caller-smoke": "tsx src/openclaw/shadow-caller-cli.ts"
+    "openclaw:shadow-caller-smoke": "tsx src/openclaw/shadow-caller-cli.ts",
+    "build:runtime": "tsc -p tsconfig.runtime.json"
   },
   "dependencies": {
-    "dotenv": "^16.4.7"
+    "dotenv": "^16.4.7",
+    "proper-lockfile": "^4.1.2"
   },
   "devDependencies": {
     "@types/node": "^22.10.7",
+    "@types/proper-lockfile": "^4.1.4",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
     "vitest": "^2.1.8"

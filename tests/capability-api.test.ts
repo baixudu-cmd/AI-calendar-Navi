@@ -170,6 +170,6 @@ describe("capability api registry", () => {
 
     expect(memory.ok).toBe(true);
     expect(reminderStatus).toMatchObject({ ok: true, total: 0 });
-    expect(briefing).toMatchObject({ ok: true, sent: false });
+    expect(briefing).toMatchObject({ ok: true, sent: true, message: "早报｜2026年5月14日 星期四\n今天没有日程。" });
   });
 });

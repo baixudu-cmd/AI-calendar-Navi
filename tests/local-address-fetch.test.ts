@@ -1,8 +1,15 @@
 // 本地出口绑定 fetch 测试：验证 Feishu 这类外部请求可以指定 Mac mini 的出口源地址。
 
 import { createServer } from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLocalAddressFetch } from "../src/net/local-address-fetch.js";
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  return { ...original, spawn: vi.fn(original.spawn) };
+});
 
 const servers: Array<{ close: () => void }> = [];
 
@@ -11,6 +18,30 @@ afterEach(() => {
 });
 
 describe("local address fetch", () => {
+  it.each([204, 205, 304])("returns a null body for HTTP %s", async (status) => {
+    const child = mockCurl();
+    const request = createLocalAddressFetch("127.0.0.1")("https://example.test/");
+    await Promise.resolve();
+    child.stdout.emit("data", Buffer.from(`\n__NAVI_CURL_STATUS__:${status}`));
+
+    expect(() => child.emit("close", 0)).not.toThrow();
+    const response = await request;
+    expect(response.status).toBe(status);
+    expect(response.body).toBeNull();
+    expect(await response.text()).toBe("");
+  });
+
+  it("rejects invalid response status instead of throwing out of the curl callback", async () => {
+    const child = mockCurl();
+    const request = createLocalAddressFetch("127.0.0.1")("https://example.test/");
+    const rejected = expect(request).rejects.toThrow();
+    await Promise.resolve();
+    child.stdout.emit("data", Buffer.from("\n__NAVI_CURL_STATUS__:0"));
+
+    expect(() => child.emit("close", 0)).not.toThrow();
+    await rejected;
+  });
+
   it("posts through the requested local address and returns a fetch-like response", async () => {
     const seen: Array<{ remoteAddress?: string; body: string }> = [];
     const server = createServer((request, response) => {
@@ -46,3 +77,14 @@ describe("local address fetch", () => {
   });
 
 });
+
+// 模拟 curl 子进程，异常响应测试不发出网络请求。
+function mockCurl() {
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    stdin: { write: vi.fn(), end: vi.fn() },
+  });
+  vi.mocked(spawn).mockReturnValueOnce(child as unknown as ReturnType<typeof spawn>);
+  return child;
+}

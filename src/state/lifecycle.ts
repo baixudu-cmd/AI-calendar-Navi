@@ -10,7 +10,10 @@ export type PendingLifecycleNextAction = CalendarAction | PendingLifecycleAction
 export function expirePendingInteractionState(state: ShortTermStateStore, nextAction: PendingLifecycleNextAction) {
   const snapshot = state.snapshot();
   const nextActionType = typeof nextAction === "string" ? nextAction : nextAction.type;
-  if (nextActionType === "status_overview") return;
+  // 组合外壳尚未执行业务；每个真实子步骤会再次进入本函数，分别处理自己的清理。
+  if (["compose_turn","manage_memory","confirm_memory"].includes(nextActionType)) return;
+  const isReadOnly = ["scope_decline","status_overview","list_events", "review_agenda", "conversation_reply", "analyze_schedule", "daily_briefing", "settings_summary"].includes(nextActionType) || typeof nextAction !== "string" && nextAction.type === "manage_todos" && ["list", "list_shelved"].includes(nextAction.operation);
+  if (isReadOnly) return;
   const hasMixedConflictAndSchedule = Boolean(snapshot.pending_conflict && snapshot.pending_schedule);
   const isScheduleContinuation = isScheduleContinuationAction(nextAction);
 
@@ -19,7 +22,7 @@ export function expirePendingInteractionState(state: ShortTermStateStore, nextAc
   if (snapshot.pending_conflict && nextActionType !== "confirm_create" && !(hasMixedConflictAndSchedule && isScheduleContinuation)) {
     state.clearPendingConflict();
   }
-  if (snapshot.pending_schedule && !isScheduleContinuation && !(hasMixedConflictAndSchedule && nextActionType === "confirm_create")) {
+  if (snapshot.pending_schedule && !isReadOnly && !isScheduleContinuation && !(hasMixedConflictAndSchedule && nextActionType === "confirm_create")) {
     state.clearPendingSchedule();
   }
 }

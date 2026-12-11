@@ -1,8 +1,10 @@
 # Navi Calendar
 
+Start with the [WeChat server](server/README.md) for current chat, calendar and reminder processing. The [standalone TypeScript application](src/) has its own build and tests.
+
 English | [简体中文](README.md)
 
-[![Tests](https://img.shields.io/badge/tests-passing-brightgreen)](#testing)
+[![Tests](https://img.shields.io/badge/tests-run%20locally-blue)](#testing)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue)](https://www.typescriptlang.org/)
 [![Runtime](https://img.shields.io/badge/runtime-Node.js%2020%2B-339933)](https://nodejs.org/)
 [![OpenClaw](https://img.shields.io/badge/OpenClaw-supported-111827)](docs/openclaw/install-and-debug.md)
@@ -25,6 +27,8 @@ The project keeps a simple boundary: the model understands the request, while de
 See [docs/product-manual.md](docs/product-manual.md) for the full product guide.
 
 ## Quick Start
+
+For the standalone application, use these commands. For WeChat, see [server/](server/README.md).
 
 ```bash
 git clone https://github.com/baixudu-cmd/AI-calendar-Navi.git
@@ -104,42 +108,18 @@ npm test
 npm run typecheck
 ```
 
-Before publishing:
-
-```bash
-npm run public:export
-npm run public:audit
-```
-
-The clean public tree is generated at:
-
-```text
-dist/public/navi-calendar
-```
+The WeChat service has its own package. Run `npm --prefix server ci` and `npm --prefix server test` from the repository root.
 
 ## Publishing
 
-Use a new empty GitHub repository and publish the clean export:
-
-```bash
-npm run public:export
-npm run public:audit
-cd dist/public/navi-calendar
-git init
-git add .
-git commit -m "Initial public release"
-git branch -M main
-git remote add origin git@github.com:<your-account>/<repo>.git
-git push -u origin main
-```
-
-Do not publish the live development repository history directly. See [PUBLICATION.md](PUBLICATION.md).
+The private release tool used to create `dist/public/navi-calendar` is separate from this checkout. See [PUBLICATION.md](PUBLICATION.md) for release boundaries.
 
 ## Public Boundary
 
 Safe to publish:
 
 - `src/`
+- `server/`
 - `tests/`
 - README / ARCHITECTURE / PUBLICATION
 - `.env.example`

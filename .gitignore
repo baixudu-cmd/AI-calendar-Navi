@@ -21,3 +21,6 @@ logs/
 
 .worktrees
 .worktrees/
+
+/synthetic/
+/runtime-js/

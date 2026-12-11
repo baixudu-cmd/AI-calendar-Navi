@@ -1,7 +1,5 @@
 // P5 主动消息 runner：只读日历事实并生成可发送文本，不判断自然语言、不写日历。
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import { buildSeedLiteStatePatch } from "../agent-api/todo-inbox.js";
 import type { DeterministicCalendarAdapter } from "../calendar-api/index.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
@@ -11,12 +9,14 @@ import { buildStatusOverview } from "../status-overview/index.js";
 import type { ShortTermState } from "../state/index.js";
 import { advanceWatchlistPullback } from "../watchlist-pullback/index.js";
 import type { ProactiveDelivery, ProactiveDeliveryMode } from "./proactive-delivery.js";
+export { createFileProactiveMessageStore } from "./proactive-store.js";
 
 export type ProactiveMode = "morning" | "evening" | "reminder";
 
 export type ProactiveMessageStore = {
   hasSent(key: string): Promise<boolean>;
   markSent(key: string): Promise<void>;
+  withRunLock?<T>(run: () => Promise<T>): Promise<T>;
 };
 
 export type ProactiveBriefingInput = {
@@ -60,6 +60,7 @@ export type ProactiveBriefingResult =
 // 运行一次主动消息生成；commit=true 时才写入去重状态。
 export async function runProactiveBriefing(input: ProactiveBriefingInput): Promise<ProactiveBriefingResult> {
   if (input.mode === "reminder") return runReminder(input);
+  if (input.commit && input.store.withRunLock) return input.store.withRunLock(() => runDailyBriefing(input));
   return runDailyBriefing(input);
 }
 
@@ -72,22 +73,6 @@ export function createMemoryProactiveMessageStore(initialKeys: string[] = []): P
     },
     async markSent(key) {
       sent.add(key);
-    },
-  };
-}
-
-// 创建文件去重 store，供 Mac mini 定时器复用。
-export function createFileProactiveMessageStore(filePath: string): ProactiveMessageStore {
-  return {
-    async hasSent(key) {
-      const keys = await readSentKeys(filePath);
-      return keys.has(key);
-    },
-    async markSent(key) {
-      const keys = await readSentKeys(filePath);
-      keys.add(key);
-      await mkdir(dirname(filePath), { recursive: true });
-      await writeFile(filePath, JSON.stringify({ sentKeys: [...keys].sort() }, null, 2), "utf8");
     },
   };
 }
@@ -122,20 +107,20 @@ async function runDailyBriefing(input: ProactiveBriefingInput): Promise<Proactiv
   const seedItems = await advanceWatchlistPullback({ seedStore: input.seedStore, seedItems: listedSeedItems, today: input.today });
   const watchlistSection = formatWatchlistSection(input.pendingState, seedItems, input.today);
   if (events.length === 0 && seedItems.length === 0 && !watchlistSection) {
-    if (input.mode === "evening") {
-      const message = `晚报｜${formatCalendarDateLabel(targetDate)}\n明天没有安排日程。`;
-      const delivery = await deliverProactiveMessage(input, { key, message, mode: input.mode });
-      if (!delivery.ok) return { ok: false, mode: input.mode, sent: false, deliveryMode: delivery.mode, message: `没有发送成功：${delivery.message}` };
+    const message = input.mode === "morning"
+      ? `早报｜${formatCalendarDateLabel(targetDate)}\n今天没有日程。`
+      : `晚报｜${formatCalendarDateLabel(targetDate)}\n明天没有安排日程。`;
+    const delivery = await deliverProactiveMessage(input, { key, message, mode: input.mode });
+    if (!delivery.ok) return { ok: false, mode: input.mode, sent: false, deliveryMode: delivery.mode, message: `没有发送成功：${delivery.message}` };
 
-      if (input.commit) await input.store.markSent(key);
-      return { ok: true, mode: input.mode, sent: true, key, message, deliveryMode: delivery.mode };
-    }
-
-    return { ok: true, mode: input.mode, sent: false, skippedReason: "no_events", message: "没有需要主动发送的日程。" };
+    if (input.commit) await input.store.markSent(key);
+    return { ok: true, mode: input.mode, sent: true, key, message, deliveryMode: delivery.mode };
   }
 
   const title = `${input.mode === "morning" ? "早报" : "晚报"}｜${formatCalendarDateLabel(targetDate)}`;
-  const eventLines = events.map((event, index) => formatCalendarEventLine(event, index + 1, { fallbackDate: targetDate }));
+  const eventLines = events.length
+    ? events.map((event, index) => formatCalendarEventLine(event, index + 1, { fallbackDate: targetDate }))
+    : [input.mode === "morning" ? "今天没有日程。" : "明天没有安排日程。"];
   const message = [title, ...eventLines, watchlistSection].filter(Boolean).join("\n");
   const delivery = await deliverProactiveMessage(input, { key, message, mode: input.mode });
   if (!delivery.ok) return { ok: false, mode: input.mode, sent: false, deliveryMode: delivery.mode, message: `没有发送成功：${delivery.message}` };
@@ -167,18 +152,6 @@ async function deliverProactiveMessage(
 ) {
   if (!input.delivery) return { ok: true as const, mode: undefined, message: "delivery not configured" };
   return input.delivery.deliver(message);
-}
-
-async function readSentKeys(filePath: string): Promise<Set<string>> {
-  try {
-    const parsed = JSON.parse(await readFile(filePath, "utf8")) as { sentKeys?: unknown };
-    if (!Array.isArray(parsed.sentKeys)) return new Set();
-    return new Set(parsed.sentKeys.filter((key): key is string => typeof key === "string" && key.trim().length > 0));
-  } catch (error) {
-    const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-    if (code === "ENOENT") return new Set();
-    throw error;
-  }
 }
 
 function parseCalendarStart(startText: string | undefined): number {

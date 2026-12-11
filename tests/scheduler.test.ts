@@ -1,11 +1,102 @@
 // 排程模块测试：验证推荐位生成、确认，以及来自做梦候选的安全转换。
 
 import { describe, expect, it } from "vitest";
-import { formatScheduleProposalReply, proposeSchedule, selectScheduleItemsFromMemoryDream, selectSchedulePreferencesFromMemoryDream } from "../src/scheduler/index.js";
+import { confirmSchedule, formatScheduleProposalReply, proposeSchedule, selectScheduleItemsFromMemoryDream, selectSchedulePreferencesFromMemoryDream } from "../src/scheduler/index.js";
 import type { CalendarAdapter } from "../src/calendar/action-executor.js";
 import type { MemoryDreamEntry } from "../src/memory-dream/index.js";
 
+describe("scheduler confirmation source preservation", () => {
+  it("keeps source ids on a single confirmed event draft", () => {
+    const sourceIds = ["seed_first", "seed_related"];
+    const result = confirmSchedule({
+      confirmed: true,
+      pendingSchedule: {
+        date: "2026-09-11",
+        options: [{
+          optionNumber: 1,
+          items: [{ itemNumber: 1, title: "整理材料", date: "2026-09-11", startTime: "09:00", endTime: "10:00", durationMinutes: 60, sourceIds }],
+        }],
+      },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      action: { type: "create_event", event: { sourceIds: ["seed_first", "seed_related"] } },
+    });
+    if (!result.ok || !("action" in result) || result.action.type !== "create_event") throw new Error("没有生成单条创建草稿");
+    expect(result.action.event.sourceIds).not.toBe(sourceIds);
+  });
+
+  it("keeps each batch item's sources separate after schedule changes", () => {
+    const result = confirmSchedule({
+      confirmed: true,
+      itemChanges: [{ itemNumber: 2, date: "2026-09-12", startTime: "15:00", title: "修改后的事项" }],
+      pendingSchedule: {
+        date: "2026-09-11",
+        options: [{
+          optionNumber: 1,
+          items: [
+            { itemNumber: 1, title: "第一条", date: "2026-09-11", startTime: "09:00", endTime: "10:00", durationMinutes: 60, sourceIds: ["seed_first"] },
+            { itemNumber: 2, title: "第二条", date: "2026-09-11", startTime: "10:00", endTime: "11:00", durationMinutes: 60, sourceIds: ["seed_second"] },
+          ],
+        }],
+      },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      action: {
+        type: "create_events",
+        events: [
+          { title: "第一条", sourceIds: ["seed_first"] },
+          { title: "修改后的事项", date: "2026-09-12", startTime: "15:00", endTime: "16:00", sourceIds: ["seed_second"] },
+        ],
+      },
+    });
+  });
+
+  it.each([undefined, []])("omits sourceIds when the candidate has no sources: %j", (sourceIds) => {
+    const result = confirmSchedule({
+      confirmed: true,
+      pendingSchedule: {
+        date: "2026-09-11",
+        options: [{
+          optionNumber: 1,
+          items: [{ itemNumber: 1, title: "无来源事项", date: "2026-09-11", startTime: "09:00", endTime: "10:00", durationMinutes: 60, sourceIds }],
+        }],
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok || !("action" in result) || result.action.type !== "create_event") throw new Error("没有生成单条创建草稿");
+    expect(result.action.event).not.toHaveProperty("sourceIds");
+  });
+});
+
 describe("scheduler memory dream bridge", () => {
+  it.each([
+    [{ start: "2026-09-11", end: "2026-09-12" }, undefined],
+    [{ start: "2026-09-10", end: "2026-09-13" }, undefined],
+    [{ start: "2026-09-10", end: "2026-09-11" }, "09:00"],
+    [{ start: "2026-09-10 23:00", end: "2026-09-11 10:00" }, "10:00"],
+  ] as const)("accounts for all-day and overnight occupancy: %j", async (busy, expectedStart) => {
+    const result = await proposeSchedule({
+      calendar: {
+        ...emptyCalendar(),
+        async listEvents() { return { ok: true, data: [{ id: "busy", title: "已有日程", ...busy }] }; },
+      },
+      date: "2026-09-11",
+      items: [{ title: "待安排事项" }],
+      optionCount: 1,
+    });
+
+    if (!expectedStart) {
+      expect(result).toMatchObject({ ok: false });
+    } else {
+      expect(result).toMatchObject({ ok: true, pendingSchedule: { options: [{ items: [{ startTime: expectedStart }] }] } });
+    }
+  });
+
   it("turns active dream schedule candidates into proposal items", () => {
     const entries: MemoryDreamEntry[] = [
       dreamEntry("mem_1", "schedule_candidate", "排程候选：整理投委会材料", "candidate", 0.72),
@@ -53,7 +144,7 @@ describe("scheduler memory dream bridge", () => {
     expect(selectScheduleItemsFromMemoryDream(entries)).toHaveLength(5);
   });
 
-  it("extracts schedule preferences from personal habit memories", () => {
+  it("does not promote observed times into confirmed personal preferences", () => {
     const entries: MemoryDreamEntry[] = [
       dreamEntry("mem_1", "preference_candidate", "排程偏好：优先安排在 11:00", "stable", 0.8),
       dreamEntry("mem_2", "preference_candidate", "偏好候选：排程优先 15:30", "candidate", 0.7),
@@ -63,7 +154,7 @@ describe("scheduler memory dream bridge", () => {
     ];
 
     expect(selectSchedulePreferencesFromMemoryDream(entries)).toEqual({
-      preferredStartTimes: ["11:00", "15:30"],
+      preferredStartTimes: [],
     });
   });
 
@@ -71,6 +162,7 @@ describe("scheduler memory dream bridge", () => {
     const entries: MemoryDreamEntry[] = [
       dreamEntry("mem_1", "preference_candidate", "排程偏好：优先安排在 11:00", "stable", 0.8, {
         preferredStartTime: "14:00",
+        reasonCodes:["user_confirmed_preference"],
         preferredStartTimes: ["15:00"],
         preferredWindows: ["afternoon"],
       }),
@@ -81,8 +173,8 @@ describe("scheduler memory dream bridge", () => {
     ];
 
     expect(selectSchedulePreferencesFromMemoryDream(entries)).toEqual({
-      preferredStartTimes: ["14:00", "15:00", "16:00", "11:00"],
-      preferredWindows: ["afternoon", "later"],
+      preferredStartTimes: ["14:00", "15:00", "11:00"],
+      preferredWindows: ["afternoon"],
     });
   });
 
@@ -90,6 +182,7 @@ describe("scheduler memory dream bridge", () => {
     const entries: MemoryDreamEntry[] = [
       dreamEntry("mem_1", "preference_candidate", "排程偏好：重要事项多提醒", "stable", 0.8, {
         preferredReminderMinutes: [10, 120, 40, 120, 5],
+        reasonCodes:["user_confirmed_preference"],
       }),
     ];
 
@@ -206,7 +299,7 @@ describe("scheduler memory dream bridge", () => {
       expect(formatScheduleProposalReply(result.pendingSchedule)).toContain("原因：来自待推进目标日期和提醒时间，且这段时间没有冲突");
       expect(formatScheduleProposalReply(result.pendingSchedule)).toContain("共 1 个候选");
       expect(formatScheduleProposalReply(result.pendingSchedule)).toContain("确认前不会写入日历");
-      expect(formatScheduleProposalReply(result.pendingSchedule)).toContain("\n1. 2026-05-14 11:00 整理材料");
+      expect(formatScheduleProposalReply(result.pendingSchedule)).toContain("\n1. 2026-05-14 11:00–12:00 整理材料");
       expect(formatScheduleProposalReply(result.pendingSchedule)).toContain("回复“选 1”确认。");
       expect(formatScheduleProposalReply(result.pendingSchedule)).not.toContain("第一个改到 11 点");
     }

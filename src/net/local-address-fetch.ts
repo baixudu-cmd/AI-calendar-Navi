@@ -52,17 +52,23 @@ async function requestWithCurl(url: URL, init: RequestInit, localAddress: string
     child.stderr.on("data", (chunk) => stderr.push(Buffer.from(chunk)));
     child.on("error", reject);
     child.on("close", (code) => {
-      const output = Buffer.concat(stdout).toString("utf8");
-      const marker = "\n__NAVI_CURL_STATUS__:";
-      const markerIndex = output.lastIndexOf(marker);
-      if (code !== 0 || markerIndex < 0) {
-        reject(new Error(Buffer.concat(stderr).toString("utf8").trim() || `curl exited with ${code}`));
-        return;
-      }
+      try {
+        const output = Buffer.concat(stdout).toString("utf8");
+        const marker = "\n__NAVI_CURL_STATUS__:";
+        const markerIndex = output.lastIndexOf(marker);
+        if (code !== 0 || markerIndex < 0) {
+          reject(new Error(Buffer.concat(stderr).toString("utf8").trim() || `curl exited with ${code}`));
+          return;
+        }
 
-      const responseBody = output.slice(0, markerIndex);
-      const status = Number(output.slice(markerIndex + marker.length).trim()) || 0;
-      resolve(new Response(responseBody, { status }));
+        const responseBody = output.slice(0, markerIndex);
+        const status = Number(output.slice(markerIndex + marker.length).trim()) || 0;
+        const body = status === 204 || status === 205 || status === 304 ? null : responseBody;
+        resolve(new Response(body, { status }));
+      } catch (error) {
+        // 子进程回调中的构造异常必须传回请求方，不能逃逸为进程级异常。
+        reject(error);
+      }
     });
     if (init.signal) {
       init.signal.addEventListener("abort", () => {

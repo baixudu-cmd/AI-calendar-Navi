@@ -1,19 +1,27 @@
+import {normalizeTimeBounds,withinTimeBounds} from './time-bounds.js';
+import {normalizeExcludedWindowFields,overlapsExcludedWindows,type ExcludedWindow} from './excluded-windows.js';
 // 排程推荐模块：只生成短期候选时间，不自动写日历。
 
 import type { CalendarAdapter } from "../calendar/action-executor.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
+import { calendarDayInterval, calendarEventInterval, calendarIntervalsOverlap, DEFAULT_EVENT_DURATION_MINUTES as DEFAULT_DURATION_MINUTES } from "../calendar/time-interval.js";
 import type { SchedulePreferredWindow } from "../contract/index.js";
 import type { EventDraft } from "../contract/index.js";
 import type { MemoryDreamEntry, MemoryDreamEntryMetadata } from "../memory-dream/index.js";
 import type { PendingScheduleItemState, PendingScheduleState } from "../state/index.js";
 
 export type ScheduleProposalItemInput = {
+  preferredEndTime?:string|null;
+  excludedWindows?: ExcludedWindow[];
+  excludedWindowsEstimated?: boolean;
   title: string;
   sourceIds?: string[];
   reasonCodes?: string[];
   confidence?: number;
+  preferredStartTime?:string;
   date?: string;
   durationMinutes?: number;
+  durationEstimated?: boolean;
   location?: string;
   reminderMinutes?: number | number[];
   notes?: string;
@@ -35,6 +43,10 @@ export type ScheduleConfirmationInput = {
 };
 
 export type ScheduleConfirmationItemChange = {
+  preferredStartTime?:string;
+  preferredEndTime?:string|null;
+  excludedWindows?: ExcludedWindow[];
+  excludedWindowsEstimated?: boolean;
   itemNumber?: number;
   date?: string;
   startTime?: string;
@@ -62,25 +74,28 @@ export type SchedulePreferences = {
 const WORKDAY_START_MINUTE = 9 * 60;
 const WORKDAY_END_MINUTE = 18 * 60;
 const SLOT_STEP_MINUTES = 30;
-const DEFAULT_DURATION_MINUTES = 60;
 const DEFAULT_OPTION_COUNT = 3;
 
 // 基于当天已有日程生成可选择的推荐位；不执行任何写入。
 export async function proposeSchedule(input: ScheduleProposalInput): Promise<{ ok: true; pendingSchedule: PendingScheduleState } | { ok: false; message: string }> {
   if (!isValidDate(input.date)) return { ok: false, message: "排程需要明确日期。" };
   const items = input.items.map((item) => normalizeProposalItem(item, input.preferences)).filter((item): item is RequiredScheduleProposalItem => Boolean(item));
+  if (items.length !== input.items.length) return {ok:false,message:"排程事项或禁排时段无效，尚未生成候选。"};
   if (items.length === 0) return { ok: false, message: "排程需要至少一个事项。" };
   if (items.length > 5) return { ok: false, message: "一次最多安排 5 个事项。" };
 
   const listed = await input.calendar.listEvents({ date: input.date });
   if (!listed.ok) return { ok: false, message: listed.message };
 
-  const busy = listed.data.map(readBusyBlock).filter((block): block is TimeBlock => Boolean(block));
+  const busy = listed.data.map((event) => readBusyBlock(event, input.date)).filter((block): block is TimeBlock => Boolean(block));
   const options: PendingScheduleState["options"] = [];
   const seen = new Set<string>();
   const optionCount = input.optionCount || DEFAULT_OPTION_COUNT;
 
-  for (const offset of buildStartOffsets(input.preferences)) {
+  // 具体事项的明确时间先于全局默认或习惯，只决定本项，不修改其他事项的偏好。
+  const firstTime = items[0].preferredStartTime;
+  const ownOffsets = isValidTime(firstTime) ? [Math.max(0, (timeToMinutes(firstTime) - WORKDAY_START_MINUTE) / SLOT_STEP_MINUTES)] : [];
+  for (const offset of [...new Set([...ownOffsets, ...buildStartOffsets(input.preferences)])]) {
     if (options.length >= optionCount) break;
     const optionItems = buildOptionItems({
       date: input.date,
@@ -132,13 +147,17 @@ export function formatScheduleProposalReply(pendingSchedule: PendingScheduleStat
   const options = pendingSchedule.options.map((option) => {
     if (option.items.length === 1) {
       const item = option.items[0];
-      return `${option.optionNumber}. ${item.date} ${item.startTime} ${item.title}\n   原因：${formatScheduleReason(item.reasonCodes)}${formatScheduleConfidenceLine([item])}`;
+      return `${option.optionNumber}. ${formatScheduleInterval(item)} ${item.title}\n   原因：${formatScheduleReason(item.reasonCodes)}${formatScheduleConfidenceLine([item])}`;
     }
-    const lines = option.items.map((item) => `   - 事项 ${item.itemNumber}：${item.date} ${item.startTime} ${item.title}`);
+    const lines = option.items.map((item) => `   - 事项 ${item.itemNumber}：${formatScheduleInterval(item)} ${item.title}`);
     return `${option.optionNumber}. 推荐方案\n   原因：${formatScheduleReason(option.items.flatMap((item) => item.reasonCodes || []))}${formatScheduleConfidenceLine(option.items)}\n${lines.join("\n")}`;
   });
-  return `我找到这些可选时间（共 ${pendingSchedule.options.length} 个候选，确认前不会写入日历）：\n${options.join("\n")}\n${formatScheduleSelectionHint(pendingSchedule.options.length)}`;
+  const exclusions=(pendingSchedule.options[0]?.items||[]).filter(item=>item.excludedWindows?.length).map(item=>`“${item.title}”${item.excludedWindowsEstimated?"本方案暂拟避开":"避开"}${item.excludedWindows!.map(window=>window.startTime+"–"+window.endTime).join("、")}。`);
+  return `我找到这些可选时间（共 ${pendingSchedule.options.length} 个候选，确认前不会写入日历）：\n${options.join("\n")}\n${exclusions.length?exclusions.join("\n")+"\n":""}${formatScheduleSelectionHint(pendingSchedule.options.length)}`;
 }
+
+// 候选只显示已知起止；跨日时写明结束日期，不为缺失结束时间猜用时。
+function formatScheduleInterval(item:PendingScheduleItemState):string{const start=item.date+" "+item.startTime;if(!item.endTime)return start;return start+"–"+(item.endDate&&item.endDate!==item.date?item.endDate+" ":"")+item.endTime;}
 
 function formatScheduleConfidenceLine(items: PendingScheduleItemState[]): string {
   const confidences = items.map((item) => item.confidence).filter((item): item is number => typeof item === "number");
@@ -197,6 +216,7 @@ export function selectScheduleItemsFromMemoryDream(
         confidence: item.entry.confidence,
         ...(metadata.reasonCodes && metadata.reasonCodes.length > 0 ? { reasonCodes: metadata.reasonCodes } : {}),
         ...(metadata.targetDate ? { date: metadata.targetDate } : {}),
+        ...(metadata.preferredStartTime?{preferredStartTime:metadata.preferredStartTime}:{}),
         ...(metadata.durationMinutes ? { durationMinutes: metadata.durationMinutes } : {}),
         ...(metadata.preferredReminderMinutes && metadata.preferredReminderMinutes.length > 0
           ? { reminderMinutes: metadata.preferredReminderMinutes.length === 1 ? metadata.preferredReminderMinutes[0] : metadata.preferredReminderMinutes }
@@ -208,7 +228,7 @@ export function selectScheduleItemsFromMemoryDream(
 // 从个人习惯记忆中提取排程偏好；只影响推荐顺序，不创建日程。
 export function selectSchedulePreferencesFromMemoryDream(entries: MemoryDreamEntry[]): SchedulePreferences {
   const activeEntries = entries
-    .filter((entry) => entry.status === "candidate" || entry.status === "stable");
+    .filter((entry) => (entry.status === "candidate" || entry.status === "stable")&&entry.kind==="preference_candidate"&&entry.metadata?.reasonCodes?.includes("user_confirmed_preference"));
   const structuredStartTimes = activeEntries
     .flatMap((entry) => {
       const metadata = readScheduleMetadata(entry.metadata);
@@ -245,6 +265,7 @@ type TimeBlock = {
 
 function normalizeProposalItem(value: ScheduleProposalItemInput, preferences?: SchedulePreferences): RequiredScheduleProposalItem | null {
   if (!value.title?.trim()) return null;
+  const excluded=normalizeExcludedWindowFields(value);if(!excluded||!normalizeTimeBounds(value,true))return null;
   const durationMinutes = normalizeDuration(value.durationMinutes);
   const confidence = normalizeConfidence(value.confidence);
   const preferredReminderMinutes = normalizeReminderPreference(preferences?.preferredReminderMinutes || []);
@@ -257,6 +278,7 @@ function normalizeProposalItem(value: ScheduleProposalItemInput, preferences?: S
         : undefined;
   return {
     ...value,
+    ...excluded,
     title: value.title.trim(),
     ...(value.reasonCodes && value.reasonCodes.length > 0 ? { reasonCodes: uniqueStrings(value.reasonCodes) } : {}),
     ...(confidence !== undefined ? { confidence } : {}),
@@ -289,7 +311,8 @@ function readScheduleMetadata(value: MemoryDreamEntryMetadata | undefined): Memo
   const preferredReminderMinutes = normalizeReminderPreference(value.preferredReminderMinutes || []);
   return {
     ...(isValidDate(value.targetDate) ? { targetDate: value.targetDate } : {}),
-    ...(preferredStartTimes[0] ? { preferredStartTime: preferredStartTimes[0], preferredStartTimes: [...new Set(preferredStartTimes)] } : {}),
+    ...(isValidTime(value.preferredStartTime) ? { preferredStartTime: value.preferredStartTime } : preferredStartTimes[0] ? { preferredStartTime: preferredStartTimes[0] } : {}),
+    ...(preferredStartTimes.length ? { preferredStartTimes: [...new Set(preferredStartTimes)] } : {}),
     ...(preferredWindows.length > 0 ? { preferredWindows: [...new Set(preferredWindows)] } : {}),
     ...(preferredReminderMinutes.length > 0 ? { preferredReminderMinutes } : {}),
     ...(Array.isArray(value.reasonCodes) ? { reasonCodes: uniqueStrings(value.reasonCodes.filter((item): item is string => typeof item === "string")) } : {}),
@@ -351,16 +374,21 @@ function buildOptionItems(input: {
 
   for (const [index, item] of input.items.entries()) {
     const slot = findAvailableSlot({
-      busy: [...input.busy, ...scheduled],
+      busy: [...input.busy, ...scheduled, ...(item.excludedWindows||[]).map(window=>({startMinute:timeToMinutes(window.startTime),endMinute:timeToMinutes(window.endTime)}))],
       durationMinutes: item.durationMinutes,
-      startOffset: searchOffset,
+      startOffset: Math.max(searchOffset,isValidTime(item.preferredStartTime)?(timeToMinutes(item.preferredStartTime)-WORKDAY_START_MINUTE)/SLOT_STEP_MINUTES:searchOffset),
     });
-    if (!slot) return null;
+    if (!slot||!withinTimeBounds(minutesToTime(slot.startMinute),minutesToTime(slot.endMinute),item)) return null;
 
     scheduled.push(slot);
-    searchOffset = Math.floor((slot.endMinute - WORKDAY_START_MINUTE) / SLOT_STEP_MINUTES);
+    // 普通候选继续使用半小时网格；只有明确非半小时开始带来的分钟刻度才向后延续。
+    const endOffset = (slot.endMinute - WORKDAY_START_MINUTE) / SLOT_STEP_MINUTES;
+    searchOffset = (slot.startMinute - WORKDAY_START_MINUTE) % SLOT_STEP_MINUTES === 0 ? Math.floor(endOffset) : endOffset;
     optionItems.push({
       itemNumber: index + 1,
+      ...normalizeExcludedWindowFields(item),
+      ...(item.preferredStartTime?{preferredStartTime:item.preferredStartTime}:{}),
+      ...(item.preferredEndTime?{preferredEndTime:item.preferredEndTime}:{}),
       title: item.title,
       ...(item.sourceIds && item.sourceIds.length > 0 ? { sourceIds: item.sourceIds } : {}),
       ...(item.reasonCodes && item.reasonCodes.length > 0 ? { reasonCodes: item.reasonCodes } : {}),
@@ -371,7 +399,7 @@ function buildOptionItems(input: {
       durationMinutes: item.durationMinutes,
       ...(item.location ? { location: item.location } : {}),
       ...(item.reminderMinutes !== undefined ? { reminderMinutes: item.reminderMinutes } : {}),
-      ...(item.notes ? { notes: item.notes } : {}),
+      ...(item.notes !== undefined ? { notes: item.notes } : {}),
     });
   }
 
@@ -420,6 +448,10 @@ function applyScheduleChange(
   item: PendingScheduleItemState,
   change: ScheduleConfirmationItemChange | undefined,
 ): { ok: true; event: EventDraft } | { ok: false; message: string } {
+  const stored=normalizeExcludedWindowFields(item),revised=normalizeExcludedWindowFields(change||{});
+  if(!stored||!revised)return {ok:false,message:'排程禁排时段或暂拟标记无效，尚未写入。'};
+  const windows=revised.excludedWindows??stored.excludedWindows;
+  const bounds=normalizeTimeBounds({...item,...change},true);if(!bounds)return {ok:false,message:"事项可安排时间窗口无效，尚未写入。"};
   const date = change?.date || item.date;
   const startTime = change?.startTime || item.startTime;
   if (!isValidDate(date)) return { ok: false, message: "排程日期不合法。" };
@@ -427,6 +459,8 @@ function applyScheduleChange(
 
   const endTime = change?.startTime ? addMinutesToTime(startTime, item.durationMinutes) : item.endTime;
   if (!endTime) return { ok: false, message: "排程结束时间不合法。" };
+  if(!withinTimeBounds(startTime,endTime,bounds,!!item.endDate&&item.endDate!==item.date&&!change?.startTime))return {ok:false,message:"指定时段超出事项可安排时间窗口，请先调整方案，尚未写入。"};
+  if(overlapsExcludedWindows(startTime,endTime,windows,!!item.endDate&&item.endDate!==item.date&&!change?.startTime))return {ok:false,message:"指定时段越过事项的禁排区间，请先调整方案，尚未写入。"};
 
   return {
     ok: true,
@@ -435,22 +469,27 @@ function applyScheduleChange(
       date,
       startTime,
       endTime,
+      ...(item.endDate && !change?.startTime ? { endDate: shiftEndDate(item.date, item.endDate, date) } : {}),
+      ...(item.sourceIds?.length ? { sourceIds: [...item.sourceIds] } : {}),
       ...(change?.location || item.location ? { location: change?.location || item.location } : {}),
       ...(change?.reminderMinutes !== undefined || item.reminderMinutes !== undefined
         ? { reminderMinutes: change?.reminderMinutes !== undefined ? change.reminderMinutes : item.reminderMinutes }
         : {}),
-      ...(change?.notes || item.notes ? { notes: change?.notes || item.notes } : {}),
+      ...(change?.notes !== undefined || item.notes !== undefined ? { notes: change?.notes !== undefined ? change.notes : item.notes } : {}),
     },
   };
 }
 
-function readBusyBlock(event: FeishuCalendarEvent): TimeBlock | null {
-  const startMinute = readEventMinute(event.start);
-  if (startMinute === null) return null;
-  const endMinute = event.end ? readEventMinute(event.end) : null;
+// 将全天或跨日事件裁剪到排程当天，再转换成当天的分钟位置。
+function readBusyBlock(event: FeishuCalendarEvent, date: string): TimeBlock | null {
+  // 空闲记录不占推荐时段；未知忙闲仍按占用处理。
+  if (event.busy === false) return null;
+  const day = calendarDayInterval(date);
+  const eventInterval = calendarEventInterval(event, date);
+  if (!day || !eventInterval || !calendarIntervalsOverlap(day, eventInterval)) return null;
   return {
-    startMinute,
-    endMinute: endMinute && endMinute > startMinute ? endMinute : startMinute + DEFAULT_DURATION_MINUTES,
+    startMinute: Math.max(day.startMinute, eventInterval.startMinute) - day.startMinute,
+    endMinute: Math.min(day.endMinute, eventInterval.endMinute) - day.startMinute,
   };
 }
 
@@ -477,7 +516,7 @@ function normalizeConfidence(value: number | undefined): number | undefined {
 }
 
 function overlaps(left: TimeBlock, right: TimeBlock): boolean {
-  return left.startMinute < right.endMinute && right.startMinute < left.endMinute;
+  return calendarIntervalsOverlap(left, right);
 }
 
 function minutesToTime(minutes: number): string {
@@ -511,4 +550,10 @@ function isWorkdayTime(value: string): boolean {
   if (!isValidTime(value)) return false;
   const minute = timeToMinutes(value);
   return minute >= WORKDAY_START_MINUTE && minute < WORKDAY_END_MINUTE && (minute - WORKDAY_START_MINUTE) % SLOT_STEP_MINUTES === 0;
+}
+
+// 改推荐日期时保留原结束日相对开始日的天数，不丢掉跨日信息。
+function shiftEndDate(originalDate: string, originalEndDate: string, date: string): string {
+  const offset = Date.parse(`${originalEndDate}T00:00:00Z`) - Date.parse(`${originalDate}T00:00:00Z`);
+  return new Date(Date.parse(`${date}T00:00:00Z`) + offset).toISOString().slice(0, 10);
 }

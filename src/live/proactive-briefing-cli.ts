@@ -19,6 +19,7 @@ import {
   type ProactiveDelivery,
 } from "./proactive-delivery.js";
 import { loadAppSettings } from "../settings/index.js";
+import { createFileInteractionState } from "../state/file-store.js";
 
 const config = loadConfig();
 const appSettings = loadAppSettings();
@@ -38,6 +39,8 @@ if (!delivery.ok) {
 }
 
 const calendar = await resolveCalendar();
+// 只读恢复对话进度，发送早晚报不能覆盖正在进行的微信会话。
+const interaction = await createFileInteractionState(process.env.NAVI_SHORT_TERM_STATE_FILE || appSettings.stateFiles.interaction);
 const result = await runProactiveBriefing({
   mode,
   today,
@@ -46,6 +49,7 @@ const result = await runProactiveBriefing({
   store,
   commit,
   delivery: delivery.data,
+  pendingState: interaction.state.snapshot(),
   seedStore: createFileSeedLiteStore(process.env.PROACTIVE_SEED_FILE || appSettings.stateFiles.seedLite),
   reminderLeadMinutes: readNumber(process.env.PROACTIVE_REMINDER_LEAD_MINUTES) || appSettings.reminders.proactiveLeadMinutes,
 });
@@ -75,6 +79,10 @@ function resolveDelivery(): { ok: true; data: ProactiveDelivery } | { ok: false;
   if (process.env.PROACTIVE_DELIVERY_MODE !== "wechat") return { ok: true, data: createDryRunProactiveDelivery() };
   if (process.env.LIVE_PROACTIVE_ENABLE_WECHAT_SEND !== "1") {
     return { ok: false, message: "缺少 LIVE_PROACTIVE_ENABLE_WECHAT_SEND=1，不能真实发送微信。" };
+  }
+  // 真实发送必须使用真实日历事实，不能把默认演示日程发送给用户。
+  if (process.env.LIVE_PROACTIVE_ENABLE_REAL_READ !== "1") {
+    return { ok: false, message: "未启用真实日历读取，不能发送微信早晚报。" };
   }
   if (!process.env.PROACTIVE_WECHAT_TARGET || !process.env.PROACTIVE_WECHAT_ACCOUNT_ID) {
     return { ok: false, message: "缺少 PROACTIVE_WECHAT_TARGET 或 PROACTIVE_WECHAT_ACCOUNT_ID，不能真实发送微信。" };

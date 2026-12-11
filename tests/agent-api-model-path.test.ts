@@ -41,8 +41,10 @@ describe("Calendar Agent API model path", () => {
       calendar: createFakeCalendar(),
     });
 
-    expect(result).toMatchObject({ ok: true, actionType: "create_event", requestId: "req_model" });
-    expect(result.reply).toContain("已新增日程");
+    expect(result).toMatchObject({ ok: true, actionType: "create_event", requestId: "req_model", calendarChanged: true, createdEvents: [{title:"见张总",date:"2026-05-09",startTime:"15:00"}] });
+    expect(result.reply).toContain("记下了");
+    expect(result.reply).toContain("见张总");
+    expect(result.reply).toContain("15:00");
   });
 
   it("lets model transport create multiple events through toolName arguments", async () => {
@@ -78,7 +80,10 @@ describe("Calendar Agent API model path", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "create_events", requestId: "req_model_batch_create" });
-    expect(result.reply).toContain("已新增 2 个日程");
+    expect(result.reply).toContain("记下了");
+    expect(result.reply).toContain("09:00 投委会");
+    expect(result.reply).toContain("14:00 客户电话");
+    expect(result.calendarChanged).toBe(true);
     expect(created).toEqual([
       { id: "evt_model_1", title: "投委会", start: "2026-05-12 09:00" },
       { id: "evt_model_2", title: "客户电话", start: "2026-05-12 14:00" },
@@ -120,7 +125,8 @@ describe("Calendar Agent API model path", () => {
     });
 
     expect(result).toMatchObject({ ok: false, actionType: "rejected" });
-    expect(result.reply).toContain("工具 Schema 未通过");
+    expect(result.reply).toContain("没有写入日历");
+    expect(result.reply).not.toContain("Schema");
     expect(createCalled).toBe(false);
   });
 
@@ -182,6 +188,7 @@ describe("Calendar Agent API model path", () => {
           toolName: "assistant.clarify",
           arguments: {
             question: "这个日程叫什么？",
+            continuationId: "ctx:req_model_create_draft",
             missing: ["title"],
             createDraft: { startTime: "10:00" },
           },
@@ -290,7 +297,8 @@ describe("Calendar Agent API model path", () => {
     });
 
     expect(result).toMatchObject({ ok: false, actionType: "rejected" });
-    expect(result.reply).toContain("工具 Schema 未通过");
+    expect(result.reply).toContain("没有写入日历");
+    expect(result.reply).not.toContain("Schema");
     expect(listCalled).toBe(false);
   });
 
@@ -373,7 +381,8 @@ describe("Calendar Agent API model path", () => {
     });
 
     expect(result).toMatchObject({ ok: false, actionType: "rejected", requestId: "req_model_delete_event_id_rejected" });
-    expect(result.reply).toContain("工具 Schema 未通过");
+    expect(result.reply).toContain("没有写入日历");
+    expect(result.reply).not.toContain("Schema");
     expect(deleteCalled).toBe(false);
   });
 
@@ -404,7 +413,8 @@ describe("Calendar Agent API model path", () => {
     });
 
     expect(result).toMatchObject({ ok: false, actionType: "rejected" });
-    expect(result.reply).toContain("工具 Schema 未通过");
+    expect(result.reply).toContain("没有写入日历");
+    expect(result.reply).not.toContain("Schema");
     expect(deleteCalled).toBe(false);
   });
 
@@ -435,7 +445,8 @@ describe("Calendar Agent API model path", () => {
     });
 
     expect(result).toMatchObject({ ok: false, actionType: "rejected" });
-    expect(result.reply).toContain("工具 Schema 未通过");
+    expect(result.reply).toContain("没有写入日历");
+    expect(result.reply).not.toContain("Schema");
     expect(deleteCalled).toBe(false);
   });
 });

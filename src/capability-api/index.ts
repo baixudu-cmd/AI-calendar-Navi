@@ -241,7 +241,7 @@ export const CAPABILITY_API_REGISTRY: readonly CapabilityApiEntry[] = [
       { code: "delivery_failed", meaning: "微信发送失败，队列保留失败状态。", userVisible: true },
     ],
     tests: ["tests/wechat-reminder.test.ts", "tests/proactive-runtime-doctor.test.ts"],
-    notes: "默认只保留提前 40 分钟单点提醒；显式关闭提醒时不登记微信提醒；删除日程会取消对应未发送提醒。",
+    notes: "默认只保留提前 45 分钟单点提醒；显式关闭提醒时不登记微信提醒；删除日程会取消对应未发送提醒。",
   },
   {
     apiName: "proactive.daily_briefing",

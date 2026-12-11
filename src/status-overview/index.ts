@@ -1,7 +1,11 @@
 // 状态总览：把当前挂起上下文整理成用户可读回复，不写日历、不写状态。
 
-import type { SeedLiteItem } from "../seed-lite/index.js";
+import { formatSeedLiteReminderTime, isSeedLiteReminder, type SeedLiteItem } from "../seed-lite/index.js";
 import type { PendingDeleteState, PendingScheduleState, ShortTermState } from "../state/index.js";
+import { filterWatchlistGroup } from "../watchlist-pullback/groups.js";
+import { buildConversationContext } from "../state/conversation.js";
+import {formatClarification} from "../reply/clarification.js";
+import { businessQuestionForMissing } from "../business-scope/index.js";
 
 export type StatusOverviewInput = {
   state: ShortTermState;
@@ -23,9 +27,11 @@ export function buildStatusOverview(input: StatusOverviewInput): string {
     ...seedSections,
   ].filter((section): section is string => Boolean(section));
   const shelvedHint = formatShelvedHint(allSeedItems);
+  const partialHint = buildConversationContext(input.state).partial ? "部分较早记录未进入本次上下文，请指定要核对的事项；不能据此认定所有事项已经处理完。" : "";
 
+  if (sections.length === 0 && partialHint) return [EMPTY_STATUS_REPLY, partialHint, shelvedHint].filter(Boolean).join("\n");
   if (sections.length === 0) return shelvedHint ? `现在我这里没有活跃的待处理事项。\n${shelvedHint}` : EMPTY_STATUS_REPLY;
-  return [formatActiveSummary(input.state, seedItems), ...sections, shelvedHint, formatNextStepHint(input.state, seedItems)]
+  return [formatActiveSummary(input.state, seedItems), ...sections, partialHint, shelvedHint]
     .filter(Boolean)
     .join("\n");
 }
@@ -36,42 +42,33 @@ function filterActiveSeedItems(items: SeedLiteItem[]): SeedLiteItem[] {
 
 function formatShelvedHint(items: SeedLiteItem[]): string {
   const count = items.filter((item) => item.status === "shelved").length;
-  return count > 0 ? `搁置区还有 ${count} 件，可以说“看看搁置区”或“搁置区第几个恢复”。` : "";
+  return count > 0 ? `搁置区还有 ${count} 件。` : "";
 }
 
 function formatGentlePullback(items: SeedLiteItem[], today: string | undefined): string {
   if (!isDateText(today)) return "";
   const overdue = items.filter((item) => isSeedItemOverdue(item, today)).slice(0, 3);
   if (overdue.length === 0) return "";
-  return `- 温和拉回：${overdue.map((item) => item.title).join("、")} 已过原定时间。${formatPullbackNextStep(overdue)}`;
-}
-
-function formatPullbackNextStep(items: SeedLiteItem[]): string {
-  const actions: string[] = [];
-  if (items.some((item) => !item.reminderAt && item.targetDate)) actions.push("待安排里的第几个今天下午");
-  if (items.some((item) => item.reminderAt)) actions.push("待提醒里的第几个提前 2 小时");
-  if (items.some((item) => !item.reminderAt && !item.targetDate)) actions.push("待推进里的第几个完成了");
-  if (actions.length === 0) return "可以按下面对应分组继续处理。";
-  return `可以在对应分组里说${formatQuotedList(actions)}。`;
-}
-
-function formatQuotedList(items: string[]): string {
-  if (items.length === 1) return `“${items[0]}”`;
-  const head = items.slice(0, -1).map((item) => `“${item}”`).join("");
-  return `${head}或“${items[items.length - 1]}”`;
+  return `- 原定日期已过：${overdue.map((item) => item.title).join("、")}。`;
 }
 
 function formatPendingClarification(state: ShortTermState): string {
+  const active = buildConversationContext(state).pending;
+  if (active.length) return active.map((item, index) => {
+    const meta = [item.draft.date, item.draft.startTime].filter(Boolean).join(" ");
+    return `- ${item.status === "uncertain" ? "待核对日历" : "待补信息"} ${index + 1}：${item.draft.title || "未命名事项"}${meta ? `（${meta}）` : ""}；${item.status === "uncertain" ? "写入结果还需核对，请先查实际日历。" : item.responseMode ? formatClarification({missing:item.missing,createDraft:item.draft,responseMode:item.responseMode}) : businessQuestionForMissing(item.missing)}`;
+  }).join("\n");
   const pending = state.pending_clarification;
   if (!pending) return "";
   const draft = pending.createDraft;
   const title = draft?.title || "未命名事项";
   const meta = [draft?.date, draft?.startTime].filter(Boolean).join(" ");
-  return `- 待补信息：${title}${meta ? `（${meta}）` : ""}；${pending.question}`;
+  return `- 待补信息：${title}${meta ? `（${meta}）` : ""}；${pending.responseMode ? formatClarification(pending) : businessQuestionForMissing(pending.missing)}`;
 }
 
 function formatConfirmations(state: ShortTermState): string {
   const lines = [
+    formatPendingRangePlan(state),
     formatPendingSchedule(state.pending_schedule),
     formatPendingDelete(state.pending_delete),
     formatPendingConflict(state),
@@ -80,11 +77,20 @@ function formatConfirmations(state: ShortTermState): string {
   return ["- 待确认：", ...lines.map((line) => `  ${line}`)].join("\n");
 }
 
+// 每个候选都是尚未写入的互斥选择，沿用实际展示编号，不改动方案或事项顺序。
 function formatPendingSchedule(pending: PendingScheduleState | undefined): string {
-  const firstOption = pending?.options[0];
-  if (!pending || !firstOption) return "";
-  const items = firstOption.items.map((item) => `${item.title}（${item.date} ${item.startTime}）`).join("、");
-  return `排程推荐：${items}`;
+ if(!pending?.options.length)return '';
+ const choices=pending.options.map(option=>{
+  const items=option.items.map(item=>formatSavedScheduleItem(item));
+  return '  '+option.optionNumber+'. '+items.join('；');
+ });
+ return '排程推荐：'+(pending.options.length>1?pending.options.length+'个互斥候选，任选一个，均未写入日历。':'尚未写入日历。')+'\n'+choices.join('\n');
+}
+// 起止只使用保存值；旧记录缺少结束时刻时明确说明，不从用时推造结束。
+function formatSavedScheduleItem(item:PendingScheduleState['options'][number]['items'][number]):string{
+ const end=item.endTime?'–'+(item.endDate&&item.endDate!==item.date?item.endDate+' ':'')+item.endTime:'';
+ const duration=Number.isInteger(item.durationMinutes)&&item.durationMinutes>0?'，'+item.durationMinutes+'分钟':'';
+ return item.title+'（'+item.date+' '+item.startTime+end+duration+(item.endTime?'':'，结束时间未记录')+'）';
 }
 
 function formatPendingDelete(pending: PendingDeleteState | undefined): string {
@@ -102,9 +108,9 @@ function formatPendingConflict(state: ShortTermState): string {
 }
 
 function formatSeedWatchlist(items: SeedLiteItem[]): string[] {
-  const pendingReminder = items.filter((item) => item.reminderAt).slice(0, 10);
-  const pendingSchedule = items.filter((item) => !item.reminderAt && item.targetDate).slice(0, 10);
-  const pendingTodo = items.filter((item) => !item.reminderAt && !item.targetDate).slice(0, 10);
+  const pendingReminder = filterWatchlistGroup(items, "pending_reminder").slice(0, 10);
+  const pendingSchedule = filterWatchlistGroup(items, "pending_schedule").slice(0, 10);
+  const pendingTodo = filterWatchlistGroup(items, "pending_todo").slice(0, 10);
   return [
     formatSeedGroup("待提醒", pendingReminder, formatReminderSeedItem),
     formatSeedGroup("待安排", pendingSchedule, formatSeedItem),
@@ -119,15 +125,17 @@ function formatSeedGroup(title: string, items: SeedLiteItem[], formatter: (item:
 }
 
 function formatReminderSeedItem(item: SeedLiteItem): string {
-  return `${item.title}（${item.reminderAt}）`;
+  return `${item.title}（${formatSeedLiteReminderTime(item)}）`;
 }
 
 function formatSeedItem(item: SeedLiteItem): string {
-  const meta = [item.targetDate, item.reminderAt ? `提醒：${item.reminderAt}` : ""].filter(Boolean);
+  const reminder = formatSeedLiteReminderTime(item);
+  const meta = [item.targetDate, reminder ? `提醒：${reminder}` : ""].filter(Boolean);
   return meta.length > 0 ? `${item.title}（${meta.join("，")}）` : item.title;
 }
 
 function isSeedItemOverdue(item: SeedLiteItem, today: string): boolean {
+  if (item.recurrence) return false;
   const targetDate = item.targetDate || parseReminderDate(item.reminderAt);
   return Boolean(targetDate && targetDate < today);
 }
@@ -139,7 +147,6 @@ function parseReminderDate(value: string | undefined): string | undefined {
 
 function formatActiveSummary(state: ShortTermState, seedItems: SeedLiteItem[]): string {
   const counts = buildWatchlistCounts(state, seedItems);
-  const total = counts.pendingInfo + counts.pendingConfirm + counts.pendingSchedule + counts.pendingReminder + counts.pendingTodo;
   const parts = [
     formatCount("待补信息", counts.pendingInfo),
     formatCount("待确认", counts.pendingConfirm),
@@ -147,32 +154,21 @@ function formatActiveSummary(state: ShortTermState, seedItems: SeedLiteItem[]): 
     formatCount("待提醒", counts.pendingReminder),
     formatCount("待推进", counts.pendingTodo),
   ].filter((item): item is string => Boolean(item));
-  return `我现在帮你盯着 ${total} 件事：${parts.join("、")}。`;
+  return `目前还有这些待处理事项：${parts.join("、")}。`;
 }
 
 function buildWatchlistCounts(state: ShortTermState, seedItems: SeedLiteItem[]) {
   return {
-    pendingInfo: state.pending_clarification ? 1 : 0,
-    pendingConfirm: [state.pending_schedule, state.pending_delete, state.pending_conflict].filter(Boolean).length,
-    pendingReminder: seedItems.filter((item) => item.reminderAt).length,
-    pendingSchedule: seedItems.filter((item) => !item.reminderAt && item.targetDate).length,
-    pendingTodo: seedItems.filter((item) => !item.reminderAt && !item.targetDate).length,
+    pendingInfo: buildConversationContext(state).pending.length || (state.pending_clarification ? 1 : 0),
+    pendingConfirm: [state.pending_plan, state.pending_schedule, state.pending_delete, state.pending_conflict].filter(Boolean).length,
+    pendingReminder: seedItems.filter(isSeedLiteReminder).length,
+    pendingSchedule: seedItems.filter((item) => !isSeedLiteReminder(item) && item.targetDate).length,
+    pendingTodo: seedItems.filter((item) => !isSeedLiteReminder(item) && !item.targetDate).length,
   };
 }
 
 function formatCount(label: string, count: number): string {
   return count > 0 ? `${label} ${count} 件` : "";
-}
-
-function formatNextStepHint(state: ShortTermState, seedItems: SeedLiteItem[]): string {
-  const hints: string[] = [];
-  if (state.pending_schedule) hints.push("待确认里的排程推荐可以说“确认第 1 个推荐位”，也可以说“换晚点”或“取消排程推荐”。");
-  if (state.pending_delete) hints.push("待确认里的删除确认可以说“确认删除”或“取消删除”。");
-  if (seedItems.some((item) => !item.reminderAt && item.targetDate)) hints.push("待安排可以说“待安排里的第几个今天下午”或“待安排的都给我推荐一下”。");
-  if (seedItems.some((item) => item.reminderAt)) hints.push("待提醒可以说“待提醒里的第几个不用提醒”或“待提醒里的第几个提前 2 小时”。");
-  if (seedItems.some((item) => !item.reminderAt && !item.targetDate)) hints.push("待推进可以说“待推进里的第几个完成了”或“待推进里的第几个先不管”。");
-  if (hints.length === 0) return "";
-  return `下一步：${hints.join("；")}`;
 }
 
 function isDateText(value: string | undefined): value is string {
@@ -185,3 +181,6 @@ function isDateText(value: string | undefined): value is string {
   const date = new Date(Date.UTC(year, month - 1, day));
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
+
+// 多日方案按真实保存状态显示，执行中或未知结果不能再提示直接确认。
+function formatPendingRangePlan(state: ShortTermState): string { const p=state.pending_plan;if(!p)return "";return p.status==="draft"?[`多日方案：${p.startDate}至${p.endDate}，${p.items.length}段待确认、${p.unscheduled.length}项未排入，尚未写入日历。`,...p.items.map((item,index)=>'  '+(index+1)+'. '+item.title+'（'+item.date+' '+item.startTime+'–'+(item.endDate&&item.endDate!==item.date?item.endDate+' ':'')+item.endTime+'，'+item.durationMinutes+'分钟）'),...p.unscheduled.map(item=>'  未排入：'+item.title+'（'+item.reason+'）')].join('\n'):`多日方案执行结果待核对，已有${p.completedCount}段获得确认；请先查日历，勿重复提交。`; }

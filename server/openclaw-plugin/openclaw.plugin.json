@@ -1,0 +1,27 @@
+{
+  "id": "navi-chatgpt-runtime",
+  "name": "Navi server ChatGPT",
+  "providers": [
+    "navi-chatgpt"
+  ],
+  "activation": {
+    "onCapabilities": [
+      "hook"
+    ]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  },
+  "contracts": {
+    "tools": [
+      "navi_calendar_request"
+    ]
+  },
+  "toolMetadata": {
+    "navi_calendar_request": {
+      "optional": true
+    }
+  }
+}

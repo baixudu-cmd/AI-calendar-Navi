@@ -25,18 +25,25 @@ const DEFAULT_REQUIRED_LABELS = [
 ];
 const LEGACY_PROCESS_MARKER = process.env.NAVI_LEGACY_PROCESS_MARKER || "legacy-calendar-agent";
 const LEGACY_PUSH_SCRIPT_MARKER = process.env.NAVI_LEGACY_PUSH_SCRIPT_MARKER || "legacy-push-calendar.mjs";
+const FALLBACK_LOOP_NAME = process.env.NAVI_PROACTIVE_LOOP_NAME || "navi-proactive-loop";
+const FALLBACK_LOOP_SCRIPT = process.env.NAVI_PROACTIVE_LOOP_SCRIPT || "scripts/run-proactive-loop.sh";
 
 // 对运行快照做只读体检；不访问外部服务，也不自动修复。
 export function runProactiveRuntimeDoctor(input: ProactiveRuntimeDoctorInput): ProactiveRuntimeDoctorResult {
   const details: string[] = [];
   const failures: string[] = [];
   const requiredLabels = input.requiredLabels || DEFAULT_REQUIRED_LABELS;
+  const hasAllLaunchAgents = requiredLabels.every((label) => input.launchctlList.includes(label));
+  const hasFallbackLoop = isProactiveFallbackLoopRunning(input.processList || "");
 
-  for (const label of requiredLabels) {
-    if (!input.launchctlList.includes(label)) failures.push(`缺少新版主动 LaunchAgent：${label}。`);
-  }
-  if (requiredLabels.every((label) => input.launchctlList.includes(label))) {
+  if (hasAllLaunchAgents) {
     details.push(`新版主动 LaunchAgent 已加载 ${requiredLabels.length}/${requiredLabels.length}。`);
+  } else if (hasFallbackLoop) {
+    details.push("主动消息 fallback loop 已运行。");
+  } else {
+    for (const label of requiredLabels) {
+      if (!input.launchctlList.includes(label)) failures.push(`缺少新版主动 LaunchAgent：${label}。`);
+    }
   }
 
   const legacyLaunchAgents = findMatches(input.launchctlList, /com\.private-toki\.calendar\.[A-Za-z0-9_.-]+/g);
@@ -90,6 +97,10 @@ function findLegacyCronFailures(openclawCronJobsJson: string | undefined): strin
   } catch {
     return ["OpenClaw cron jobs.json 解析失败。"];
   }
+}
+
+function isProactiveFallbackLoopRunning(processList: string): boolean {
+  return processList.includes(FALLBACK_LOOP_SCRIPT) || processList.includes(FALLBACK_LOOP_NAME);
 }
 
 function checkWeixinContextToken(input: ProactiveRuntimeDoctorInput): { details: string[]; failures: string[] } {

@@ -1,10 +1,26 @@
-// 动作合同层：只接受 Phase 2 允许的 5 个动作，并把缺槽转换为追问。
+import {validClarificationMode,type ClarificationMode} from "./clarification-mode.js";
+import {normalizeTimeBounds} from '../scheduler/time-bounds.js';
+import {normalizeExcludedWindowFields,type ExcludedWindow} from '../scheduler/excluded-windows.js';
+import {normalizeMemoryAction,type MemoryAction} from '../confirmed-memory/contracts.js';
+import {normalizeEventTargetSelection} from './event-target.js';
+// 业务动作合同：校验工具适配后的内部动作，缺少必要信息时转为追问，不执行工具。
+
+import {normalizeBusinessResolution,normalizeTimeAdjustment,type BusinessResolution,type ContextEventReference,type TimeAdjustment} from "../state/business-resolution.js";
+import {resolveClarifyDraft,hasValidClarifyParameterShape,unqualifiedDraftFields,type ClarifyEventDraft} from "./clarify-draft.js";
+export type {ClarifyEventDraft} from "./clarify-draft.js";
+import {normalizeDialogueAction,normalizeDialogueQuery,type DialogueAction} from "../dialogue/contracts.js";
+import {normalizeTodoConstraints,type TodoConstraints} from "./todo-constraints.js";
+import {normalizeTodoNotes} from "./todo-notes.js";
+import {normalizeRangeAction,type RangePlanningAction,type RangeConfirmAction} from "./range-plan.js";
+import { hasValidEventParameterShape } from "./event-parameters.js";
+import { businessQuestionForMissing, isBusinessSettingsTopic, normalizeBusinessMissing } from "../business-scope/index.js";
 
 export type EventDraft = {
   title: string;
   date: string;
   startTime: string;
   endTime?: string;
+  endDate?: string;
   location?: string;
   reminderMinutes?: number | number[];
   reminderAtStart?: boolean;
@@ -18,6 +34,7 @@ export type RecurrenceRuleDraft =
   | { frequency: "daily"; interval?: number; count?: number }
   | { frequency: "weekly"; interval?: number; byWeekday: RecurrenceWeekday[]; count?: number };
 
+export type UpdateEventReference = EventReference | ContextEventReference;
 export type EventReference =
   | { kind: "last_event"; eventId: string }
   | { kind: "briefing_item"; itemNumber: number }
@@ -27,6 +44,8 @@ export type EventReference =
 export type EventQuery = { date: string } | { range: { startDate: string; endDate: string } };
 export type EventQueryReference = {
   kind: "event_query";
+  location?: string;
+  timeOrder?: "earliest" | "latest";
   date?: string;
   range?: { startDate: string; endDate: string };
   startTime?: string;
@@ -34,15 +53,24 @@ export type EventQueryReference = {
   title?: string;
 };
 export type ScheduleItemDraft = {
+  preferredStartTime?:string;
+  preferredEndTime?:string|null;
+  excludedWindows?: ExcludedWindow[];
+  excludedWindowsEstimated?: boolean;
   title?: string;
   target?: TodoTarget;
   sourceIds?: string[];
   durationMinutes?: number;
+  durationEstimated?: boolean;
   location?: string;
   reminderMinutes?: number | number[];
   notes?: string;
 };
 export type ScheduleItemChange = {
+  preferredStartTime?:string;
+  preferredEndTime?:string|null;
+  excludedWindows?: ExcludedWindow[];
+  excludedWindowsEstimated?: boolean;
   itemNumber?: number;
   date?: string;
   startTime?: string;
@@ -59,7 +87,10 @@ export type TodoTarget = {
   group?: TodoTargetGroup;
 };
 export type TodoTargetGroup = "pending_schedule" | "pending_reminder" | "pending_todo" | "all";
-export type TodoPatch = {
+export type TodoPatch = Omit<TodoConstraints,"deadline"> & {
+  notes?: string;
+  deadline?:string|null;
+  preferredWindow?:"morning"|"afternoon"|"evening"|null;
   title?: string;
   targetDate?: string;
   reminderAt?: string;
@@ -68,22 +99,34 @@ export type TodoPatch = {
 export type SchedulePreferredWindow = "morning" | "afternoon" | "evening" | "later";
 export type ScheduleContextRef = "pending_schedule";
 export type SettingsSummaryTopic = "all" | "reminder" | "calendar" | "model" | "memory" | "runtime";
+export type CreateClarification = {
+  question: string;
+  missing: Array<"date" | "startTime">;
+  createDraft: ClarifyEventDraft & { title: string };
+};
 
 export type CalendarAction =
+  | MemoryAction
+  | DialogueAction
+  | RangePlanningAction
+  | RangeConfirmAction
   | { type: "create_event"; event: EventDraft }
   | { type: "create_recurring_event"; event: EventDraft & { recurrence: RecurrenceRuleDraft } }
   | { type: "create_events"; events: EventDraft[] }
+  | { type: "create_and_clarify"; events: EventDraft[]; clarification: CreateClarification }
   | {
       type: "create_and_propose_schedule";
       events: EventDraft[];
       date?: string;
       items: ScheduleItemDraft[];
       preferredStartTime?: string;
+      preferredEndTime?: string|null;
       preferredWindow?: SchedulePreferredWindow;
       optionCount?: number;
     }
-  | { type: "list_events"; date?: string; range?: { startDate: string; endDate: string } }
-  | { type: "update_event"; target: EventReference; patch: Partial<EventDraft> }
+  | { type: "list_events"; date?: string; range?: { startDate: string; endDate: string }; forDecision?: boolean }
+  | { type: "analyze_schedule"; date?: string; range?: { startDate: string; endDate: string } }
+  | { type: "update_event"; target: UpdateEventReference; patch: Partial<EventDraft>; adjustment?:TimeAdjustment }
   | { type: "update_and_create_events"; updates: Array<{ target: EventReference; patch: Partial<EventDraft> }>; events: EventDraft[] }
   | {
       type: "propose_schedule";
@@ -91,31 +134,45 @@ export type CalendarAction =
       items: ScheduleItemDraft[];
       autoCreate?: boolean;
       preferredStartTime?: string;
+      preferredEndTime?: string|null;
       preferredWindow?: SchedulePreferredWindow;
       optionCount?: number;
       contextRef?: ScheduleContextRef;
     }
   | { type: "confirm_schedule"; confirmed: boolean; optionNumber?: number; itemChanges?: ScheduleItemChange[] }
-  | { type: "remember_todo"; title: string; autoSchedule?: boolean; date?: string; preferredWindow?: SchedulePreferredWindow }
+  | {
+      type: "remember_todo";
+      notes?: string;
+      durationMinutes?:number;durationEstimated?:boolean;priority?:1|2|3;deadline?:string;splitAllowed?:boolean;minBlockMinutes?:number;
+      title: string;
+      autoSchedule?: boolean;
+      date?: string;
+      preferredWindow?: SchedulePreferredWindow;
+      startTime?: string;
+      recurrence?: RecurrenceRuleDraft;
+      reminderAtStart?: boolean;
+    }
   | { type: "manage_todos"; operation: "list"; limit?: number }
   | { type: "manage_todos"; operation: "list_shelved"; limit?: number }
   | { type: "manage_todos"; operation: "complete" | "delete" | "shelve" | "restore"; target: TodoTarget }
   | { type: "manage_todos"; operation: "update"; target: TodoTarget; patch: TodoPatch }
-  | { type: "request_delete_event"; target: EventReference }
+  | { type: "request_delete_event"; target: EventReference; confirmed?:boolean }
   | { type: "request_delete_events"; query: EventQuery }
   | { type: "confirm_delete"; confirmed: boolean; itemNumbers?: number[] }
   | { type: "confirm_create"; confirmed: boolean }
   | { type: "daily_briefing"; briefingType: "morning" | "evening"; date?: string }
+  | { type: "scope_decline" }
   | { type: "settings_summary"; topic?: SettingsSummaryTopic }
   | { type: "status_overview" }
   | { type: "dismiss_context" }
-  | { type: "clarify"; question: string; missing: string[]; createDraft?: Partial<EventDraft> };
+  | { type: "clarify"; question: string; missing: string[]; responseMode?:ClarificationMode; createDraft?: ClarifyEventDraft; resolution?:BusinessResolution };
 
 export type ContractResult =
   | { ok: true; action: CalendarAction }
   | { ok: false; reason: "malformed_decision" | "unknown_action"; message: string };
 
 const ALLOWED_ACTIONS = new Set([
+  "scope_decline",
   "create_event",
   "list_events",
   "update_event",
@@ -149,7 +206,7 @@ export function normalizeDecision(value: unknown): ContractResult {
       return {
         ok: false,
         reason: "unknown_action",
-        message: `工具 Schema 未通过：${typeof value.reason === "string" ? value.reason : "unknown"}`,
+        message: "我没能准确整理这些日程，本次没有写入日历。请核对每场会面的时间和地点后重新提交。",
       };
     }
     return {
@@ -160,6 +217,8 @@ export function normalizeDecision(value: unknown): ContractResult {
   }
 
   switch (value.action) {
+    case "scope_decline":
+      return { ok: true, action: { type: "scope_decline" } };
     case "create_event":
       return normalizeCreateEvent(value);
     case "list_events":
@@ -181,6 +240,13 @@ export function normalizeDecision(value: unknown): ContractResult {
 
 function normalizeInternalCalendarAction(value: Record<string, unknown>): ContractResult | null {
   switch (value.type) {
+    case 'manage_memory':case 'confirm_memory':{const action=normalizeMemoryAction(value.type,value);return action?{ok:true,action}:{ok:false,reason:'malformed_decision',message:'记忆参数不合法，尚未保存。'};}
+    case "review_agenda":case "conversation_reply":case "compose_turn":return normalizeDialogueAction(value,normalizeDecision);
+    case "plan_range":
+    case "confirm_plan": {
+      const result = normalizeRangeAction(value.type, value);
+      return result.ok ? result : { ok: false, reason: "malformed_decision", message: result.message };
+    }
     case "create_event":
       return normalizeCreateEvent({ action: "create_event", event: value.event });
     case "create_recurring_event":
@@ -189,8 +255,14 @@ function normalizeInternalCalendarAction(value: Record<string, unknown>): Contra
       return normalizeCreateEvents(value);
     case "create_and_propose_schedule":
       return normalizeInternalCreateAndProposeSchedule(value);
+    case "create_and_clarify":
+      return normalizeInternalCreateAndClarify(value);
+    case "analyze_schedule": {
+      const query = normalizeListEvents({ action: "list_events", date: value.date, range: value.range });
+      return query.ok && query.action.type === "list_events" ? { ok: true, action: { ...query.action, type: "analyze_schedule" } } : query;
+    }
     case "list_events":
-      return normalizeListEvents({ action: "list_events", date: value.date, range: value.range });
+      return normalizeListEvents({ action: "list_events", date: value.date, range: value.range, forDecision:value.forDecision });
     case "update_event":
       return normalizeInternalUpdateEvent(value);
     case "update_and_create_events":
@@ -205,6 +277,8 @@ function normalizeInternalCalendarAction(value: Record<string, unknown>): Contra
       return normalizeInternalManageTodos(value);
     case "daily_briefing":
       return normalizeDailyBriefing({ action: "daily_briefing", briefingType: value.briefingType, date: value.date });
+    case "scope_decline":
+      return { ok: true, action: { type: "scope_decline" } };
     case "settings_summary":
       return normalizeInternalSettingsSummary(value);
     case "status_overview":
@@ -220,19 +294,19 @@ function normalizeInternalCalendarAction(value: Record<string, unknown>): Contra
     case "confirm_create":
       return normalizeInternalCreateConfirmation(value);
     case "clarify":
-      return normalizeClarify({ action: "clarify", question: value.question, missing: value.missing, createDraft: value.createDraft });
+      return normalizeClarify({ action: "clarify", question: value.question, missing: value.missing, createDraft: value.createDraft, responseMode:value.responseMode, resolution:value.resolution });
     default:
       return null;
   }
 }
 
 function normalizeInternalSettingsSummary(value: Record<string, unknown>): ContractResult {
-  if (value.topic !== undefined && !isSettingsSummaryTopic(value.topic)) return clarify(["topic"]);
+  if (!isBusinessSettingsTopic(value.topic)) return { ok: true, action: { type: "scope_decline" } };
   return {
     ok: true,
     action: {
       type: "settings_summary",
-      ...(isSettingsSummaryTopic(value.topic) && value.topic !== "all" ? { topic: value.topic } : {}),
+      topic: value.topic,
     },
   };
 }
@@ -332,6 +406,39 @@ function isRecurrenceWeekday(value: unknown): value is RecurrenceWeekday {
   return value === "MO" || value === "TU" || value === "WE" || value === "TH" || value === "FR" || value === "SA" || value === "SU";
 }
 
+// 保留创建合同校验，追问草稿不进入任何日历写入动作。
+function normalizeInternalCreateAndClarify(value: Record<string, unknown>): ContractResult {
+  if (Object.keys(value).some((key) => !["type", "events", "clarification"].includes(key))) return clarify(["clarification"]);
+  if (!Array.isArray(value.events) || value.events.length < 1 || value.events.length > 5) return clarify(["events"]);
+  const events: EventDraft[] = [];
+  for (const event of value.events) {
+    if (!isRecord(event) || !hasValidEventParameterShape(event)) return clarify(["events"]);
+    const normalized = normalizeCreateEvent({ action: "create_event", event });
+    if (!normalized.ok) return normalized;
+    if (normalized.action.type !== "create_event") return clarify(["events"]);
+    events.push(normalized.action.event);
+  }
+  const clarification = normalizeCreateClarification(value.clarification);
+  if (!clarification) return clarify(["clarification"]);
+  return { ok: true, action: { type: "create_and_clarify", events, clarification } };
+}
+
+// 只接受缺日期或开始时间的创建草稿；所缺字段必须真正留空。
+export function normalizeCreateClarification(value: unknown): CreateClarification | null {
+  if (!isRecord(value) || Object.keys(value).some((key) => !["question", "missing", "createDraft"].includes(key))) return null;
+  if (!isNonEmptyString(value.question) || !Array.isArray(value.missing) || value.missing.length < 1 || value.missing.length > 2) return null;
+  if (!value.missing.every((key): key is "date" | "startTime" => key === "date" || key === "startTime")) return null;
+  if (new Set(value.missing).size !== value.missing.length) return null;
+  const draft = value.createDraft;
+  if (!isRecord(draft) || !hasValidClarifyParameterShape(draft) || !isNonEmptyString(draft.title)) return null;
+  for (const key of ["date", "startTime"] as const) {
+    if (value.missing.includes(key) ? key in draft : !isNonEmptyString(draft[key])) return null;
+  }
+  if (value.missing.includes("startTime") && ("endTime" in draft || "startTimeEvidence" in draft)) return null;
+  if (invalidEventDateTime(draft, ["date", "endDate", "startTime", "endTime"])) return null;
+  try { return { question: businessQuestionForMissing(value.missing), missing: [...value.missing], createDraft: { ...resolveClarifyDraft({}, { ...normalizePatch(draft), ...(draft.durationMinutes !== undefined ? {durationMinutes:draft.durationMinutes}: {}) }), title: draft.title } }; } catch { return null; }
+}
+
 function normalizeInternalCreateAndProposeSchedule(value: Record<string, unknown>): ContractResult {
   if (!Array.isArray(value.events) || value.events.length < 1 || value.events.length > 5) {
     return clarify(["events"]);
@@ -357,6 +464,7 @@ function normalizeInternalCreateAndProposeSchedule(value: Record<string, unknown
       ...(schedule.action.date ? { date: schedule.action.date } : {}),
       items: schedule.action.items,
       ...(schedule.action.preferredStartTime ? { preferredStartTime: schedule.action.preferredStartTime } : {}),
+      ...(schedule.action.preferredEndTime!==undefined?{preferredEndTime:schedule.action.preferredEndTime}:{}),
       ...(schedule.action.preferredWindow ? { preferredWindow: schedule.action.preferredWindow } : {}),
       ...(schedule.action.optionCount ? { optionCount: schedule.action.optionCount } : {}),
     },
@@ -364,12 +472,14 @@ function normalizeInternalCreateAndProposeSchedule(value: Record<string, unknown
 }
 
 function normalizeInternalUpdateEvent(value: Record<string, unknown>): ContractResult {
+  if(isRecord(value.patch)&&Object.entries(value.patch).some(([key,field])=>["location","notes"].includes(key)&&(typeof field!=="string"||field.length>2000)))return clarify(["patch"]);
   if (!isRecord(value.target)) return clarify(["target"]);
-  const target = normalizeInternalTarget(value.target);
+  const target = normalizeContextUpdateTarget(value.target)||normalizeInternalTarget(value.target);
   if (!target) return clarify(["target"]);
+  if(value.adjustment!==undefined)return normalizeAdjustedUpdate(value,target);
   if (!isRecord(value.patch) || Object.keys(value.patch).length === 0) return clarify(["patch"]);
-  const invalid = invalidEventDateTime(value.patch, ["date", "startTime", "endTime"]);
-  if (invalid) return clarify([invalid]);
+  const invalid = invalidEventDateTime(value.patch, ["date", "endDate", "startTime", "endTime"]);
+  if (invalid) return clarify([invalid === "endDate" ? "date" : invalid]);
   const patch = normalizePatch(value.patch);
   if (!hasExecutablePatch(patch)) return clarify(["patch"]);
 
@@ -386,6 +496,7 @@ function normalizeInternalUpdateAndCreateEvents(value: Record<string, unknown>):
     const normalized = normalizeInternalUpdateEvent(update);
     if (!normalized.ok) return normalized;
     if (normalized.action.type !== "update_event") return clarify(["updates"]);
+    if(normalized.action.target.kind==='context_event'||normalized.action.adjustment)return clarify(['updates']);
     updates.push({ target: normalized.action.target, patch: normalized.action.patch });
   }
 
@@ -401,6 +512,7 @@ function normalizeInternalUpdateAndCreateEvents(value: Record<string, unknown>):
 }
 
 function normalizeInternalProposeSchedule(value: Record<string, unknown>): ContractResult {
+  const bounds=normalizeTimeBounds(value,true);if(!bounds)return clarify(["preferredWindow"]);
   if (value.date !== undefined && (!isNonEmptyString(value.date) || !isValidDate(value.date))) return clarify(["date"]);
   if (value.preferredStartTime !== undefined && (!isNonEmptyString(value.preferredStartTime) || !isValidTime(value.preferredStartTime))) {
     return clarify(["preferredStartTime"]);
@@ -414,16 +526,22 @@ function normalizeInternalProposeSchedule(value: Record<string, unknown>): Contr
   const items: ScheduleItemDraft[] = [];
   for (const item of Array.isArray(value.items) ? value.items : []) {
     if (!isRecord(item)) return clarify(["items"]);
+    if(item.durationEstimated!==undefined&&typeof item.durationEstimated!=='boolean')return clarify(['items']);
+    const itemBounds=normalizeTimeBounds(item,true);if(!itemBounds)return clarify(["items"]);
+    const excluded=normalizeExcludedWindowFields(item);if(!excluded)return clarify(['items']);
     const target = isRecord(item.target) ? normalizeTodoTarget(item.target) : null;
     if (item.target !== undefined && !target) return clarify(["items"]);
     if (!isNonEmptyString(item.title) && !target) return clarify(["items"]);
     items.push({
+      ...excluded,
+      ...itemBounds,
       ...(isNonEmptyString(item.title) ? { title: item.title } : {}),
       ...(target ? { target } : {}),
       ...(Array.isArray(item.sourceIds) ? { sourceIds: item.sourceIds.filter(isNonEmptyString) } : {}),
       ...(Number.isInteger(item.durationMinutes) && Number(item.durationMinutes) > 0 ? { durationMinutes: Number(item.durationMinutes) } : {}),
+      ...(typeof item.durationEstimated==='boolean'?{durationEstimated:item.durationEstimated}:{}),
       ...optionalString(item, "location"),
-      ...optionalString(item, "notes"),
+      ...(typeof item.notes === "string" ? { notes: item.notes } : {}),
       ...optionalReminderMinutes(item),
     });
   }
@@ -434,7 +552,7 @@ function normalizeInternalProposeSchedule(value: Record<string, unknown>): Contr
       ...(isNonEmptyString(value.date) ? { date: value.date } : {}),
       items,
       ...(typeof value.autoCreate === "boolean" ? { autoCreate: value.autoCreate } : {}),
-      ...(isNonEmptyString(value.preferredStartTime) ? { preferredStartTime: value.preferredStartTime } : {}),
+      ...bounds,
       ...(isSchedulePreferredWindow(value.preferredWindow) ? { preferredWindow: value.preferredWindow } : {}),
       ...(Number.isInteger(value.optionCount) ? { optionCount: Number(value.optionCount) } : {}),
       ...(isScheduleContextRef(value.contextRef) ? { contextRef: value.contextRef } : {}),
@@ -451,17 +569,27 @@ function isScheduleContextRef(value: unknown): value is ScheduleContextRef {
 }
 
 function normalizeInternalRememberTodo(value: Record<string, unknown>): ContractResult {
+  const notes=normalizeTodoNotes(value);if(!notes)return clarify(["notes"]);
+  const constraints=normalizeTodoConstraints(value);if(!constraints)return clarify(["durationMinutes"]);
   if (!isNonEmptyString(value.title)) return clarify(["title"]);
   if (value.date !== undefined && (!isNonEmptyString(value.date) || !isValidDate(value.date))) return clarify(["date"]);
   if (value.preferredWindow !== undefined && !isSchedulePreferredWindow(value.preferredWindow)) return clarify(["preferredWindow"]);
+  if (value.startTime !== undefined && (!isNonEmptyString(value.startTime) || !isValidTime(value.startTime))) return clarify(["startTime"]);
+  const recurrence = isRecord(value.recurrence) ? normalizeRecurrenceRule(value.recurrence) : null;
+  if (value.recurrence !== undefined && !recurrence) return clarify(["recurrence"]);
   return {
     ok: true,
     action: {
       type: "remember_todo",
+      ...notes,
+      ...constraints,
       title: value.title.trim(),
-      autoSchedule: typeof value.autoSchedule === "boolean" ? value.autoSchedule : true,
+      autoSchedule: typeof value.autoSchedule === "boolean" ? value.autoSchedule : false,
       ...(isNonEmptyString(value.date) ? { date: value.date } : {}),
       ...(isSchedulePreferredWindow(value.preferredWindow) ? { preferredWindow: value.preferredWindow } : {}),
+      ...(isNonEmptyString(value.startTime) && isValidTime(value.startTime) ? { startTime: value.startTime } : {}),
+      ...(recurrence ? { recurrence } : {}),
+      ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
     },
   };
 }
@@ -483,10 +611,11 @@ function normalizeInternalScheduleConfirmation(value: Record<string, unknown>): 
 }
 
 function normalizeInternalDeleteRequest(value: Record<string, unknown>): ContractResult {
+  if(Object.keys(value).some(key=>!["type","target","confirmed"].includes(key))||value.confirmed!==undefined&&typeof value.confirmed!=="boolean")return {ok:false,reason:"malformed_decision",message:"单项删除参数无效，尚未执行。"};
   if (!isRecord(value.target)) return clarify(["target"]);
   const target = normalizeInternalTarget(value.target);
   if (!target) return clarify(["target"]);
-  return { ok: true, action: { type: "request_delete_event", target } };
+  return { ok: true, action: { type: "request_delete_event", target,...(typeof value.confirmed==="boolean"?{confirmed:value.confirmed}:{}) } };
 }
 
 function normalizeInternalDeleteEventsRequest(value: Record<string, unknown>): ContractResult {
@@ -528,7 +657,8 @@ function normalizeInternalTarget(value: Record<string, unknown>): EventReference
 }
 
 function normalizeEventQueryReference(value: Record<string, unknown>): EventQueryReference | null {
-  const query: EventQueryReference = { kind: "event_query" };
+  const selection=normalizeEventTargetSelection(value);if(!selection)return null;
+  const query: EventQueryReference = { kind: "event_query",...selection };
   if (isNonEmptyString(value.date) && isValidDate(value.date)) query.date = value.date;
   if (
     isRecord(value.range) &&
@@ -546,7 +676,7 @@ function normalizeEventQueryReference(value: Record<string, unknown>): EventQuer
   if (isNonEmptyString(value.title)) query.title = value.title.trim();
 
   const hasDateScope = Boolean(query.date || query.range);
-  const hasTargetSignal = Boolean(query.title || query.startTime || query.timeWindow);
+  const hasTargetSignal = Boolean(query.title || query.startTime || query.timeWindow || query.location || query.timeOrder);
   if (!hasTargetSignal) return null;
   if (!hasDateScope && !query.title) return null;
   return query;
@@ -574,7 +704,11 @@ function normalizeItemNumbersField(value: unknown): { itemNumbers?: number[] } {
 }
 
 function normalizeTodoPatch(value: Record<string, unknown>): TodoPatch | null {
+  const notes=normalizeTodoNotes(value);if(!notes)return null;
+  const constraints=normalizeTodoConstraints(value,true);if(!constraints)return null;
   const patch: TodoPatch = {
+    ...notes,
+    ...constraints,
     ...(isNonEmptyString(value.title) ? { title: value.title.trim() } : {}),
     ...(isNonEmptyString(value.targetDate) && isValidDate(value.targetDate) ? { targetDate: value.targetDate } : {}),
     ...(isNonEmptyString(value.reminderAt) ? { reminderAt: value.reminderAt.trim() } : {}),
@@ -608,15 +742,19 @@ function normalizeScheduleItemChanges(value: unknown): ScheduleItemChange[] {
   const changes: ScheduleItemChange[] = [];
   for (const item of value) {
     if (!isRecord(item)) continue;
+    const bounds=normalizeTimeBounds(item,true);if(!bounds)return [];
+    const excluded=normalizeExcludedWindowFields(item);if(!excluded)return [];
     const invalid = invalidEventDateTime(item, ["date", "startTime"]);
     if (invalid) return [];
     const change: ScheduleItemChange = {
+      ...excluded,
+      ...bounds,
       ...(Number.isInteger(item.itemNumber) && Number(item.itemNumber) > 0 ? { itemNumber: Number(item.itemNumber) } : {}),
       ...optionalString(item, "date"),
       ...optionalString(item, "startTime"),
       ...optionalString(item, "title"),
       ...optionalString(item, "location"),
-      ...optionalString(item, "notes"),
+      ...(typeof item.notes === "string" ? { notes: item.notes } : {}),
       ...optionalReminderMinutes(item),
     };
     if (Object.keys(change).length > 0) changes.push(change);
@@ -632,7 +770,7 @@ function normalizeCreateEvent(value: Record<string, unknown>): ContractResult {
 
   const missing = ["title", "date", "startTime"].filter((key) => !isNonEmptyString(event[key]));
   if (missing.length > 0) return clarify(missing, normalizePatch(event));
-  const invalid = invalidEventDateTime(event, ["date", "startTime", "endTime"]);
+  const invalid = invalidEventDateTime(event, ["date", "endDate", "startTime", "endTime"]);
   if (invalid) return clarify([invalid]);
 
   return {
@@ -644,6 +782,7 @@ function normalizeCreateEvent(value: Record<string, unknown>): ContractResult {
         date: event.date as string,
         startTime: event.startTime as string,
         ...optionalString(event, "endTime"),
+        ...optionalString(event, "endDate"),
         ...optionalString(event, "location"),
         ...optionalString(event, "notes"),
         ...optionalReminderMinutes(event),
@@ -655,6 +794,8 @@ function normalizeCreateEvent(value: Record<string, unknown>): ContractResult {
 }
 
 function normalizeListEvents(value: Record<string, unknown>): ContractResult {
+  if(value.forDecision!==undefined&&typeof value.forDecision!=="boolean")return {ok:false,reason:"malformed_decision",message:"本轮日历核对条件无效，尚未执行。"};
+  if(value.forDecision===true){const query=normalizeDialogueQuery(value);return query?{ok:true,action:{type:"list_events",...query,forDecision:true}}:{ok:false,reason:"malformed_decision",message:"本轮日历核对只能读取明确日期或最多31天的范围。"};}
   if (isNonEmptyString(value.date)) {
     if (!isValidDate(value.date)) return clarify(["date"]);
     return { ok: true, action: { type: "list_events", date: value.date } };
@@ -680,10 +821,11 @@ function normalizeListEvents(value: Record<string, unknown>): ContractResult {
 
 function normalizeUpdateEvent(value: Record<string, unknown>): ContractResult {
   if (!isRecord(value.target)) return clarify(["target"]);
-  const target = normalizeTarget(value.target);
+  const target = normalizeContextUpdateTarget(value.target)||normalizeTarget(value.target);
   if (!target) return clarify(["target"]);
+  if(value.adjustment!==undefined)return normalizeAdjustedUpdate(value,target);
   if (!isRecord(value.patch) || Object.keys(value.patch).length === 0) return clarify(["patch"]);
-  const invalid = invalidEventDateTime(value.patch, ["date", "startTime", "endTime"]);
+  const invalid = invalidEventDateTime(value.patch, ["date", "endDate", "startTime", "endTime"]);
   if (invalid) return clarify([invalid]);
   const patch = normalizePatch(value.patch);
   if (!hasExecutablePatch(patch)) return clarify(["patch"]);
@@ -715,17 +857,19 @@ function normalizeDailyBriefing(value: Record<string, unknown>): ContractResult 
 }
 
 function normalizeClarify(value: Record<string, unknown>): ContractResult {
-  if (!isNonEmptyString(value.question)) return clarify(["question"]);
-  const missing = Array.isArray(value.missing)
-    ? value.missing.filter((item): item is string => typeof item === "string" && item.length > 0)
-    : ["unknown"];
-  const createDraft = isRecord(value.createDraft) ? normalizePatch(value.createDraft) : {};
+  if(value.responseMode!==undefined&&!validClarificationMode(value.responseMode))return {ok:false,reason:"malformed_decision",message:"草案回复方式无效，尚未执行。"};
+  if(value.resolution!==undefined){const resolution=normalizeBusinessResolution(value.resolution);if(!resolution||value.createDraft!==undefined)return {ok:false,reason:"malformed_decision",message:"日程选择条件无效，尚未修改。"};return {ok:true,action:{type:"clarify",question:"请核对日程选择。",missing:[resolution.kind==="target"?"target":"timeAdjustment"],resolution}};}
+  const missing = normalizeBusinessMissing(value.missing);
+  if (!missing) return { ok: true, action: { type: "scope_decline" } };
+  let createDraft: ClarifyEventDraft = {};
+  try { if(isRecord(value.createDraft)) createDraft=resolveClarifyDraft({}, {...normalizePatch(value.createDraft),...unqualifiedDraftFields(value.createDraft,missing),...(value.createDraft.durationMinutes!==undefined?{durationMinutes:value.createDraft.durationMinutes}:{})}); } catch { return {ok:false,reason:"malformed_decision",message:"待补草案的用时或起止时间无效，尚未执行。"}; }
   return {
     ok: true,
     action: {
       type: "clarify",
-      question: value.question,
+      question: businessQuestionForMissing(missing),
       missing,
+      ...(validClarificationMode(value.responseMode)?{responseMode:value.responseMode}:{}),
       ...(Object.keys(createDraft).length > 0 ? { createDraft } : {}),
     },
   };
@@ -755,8 +899,9 @@ function normalizePatch(value: Record<string, unknown>): Partial<EventDraft> {
     ...optionalString(value, "date"),
     ...optionalString(value, "startTime"),
     ...optionalString(value, "endTime"),
-    ...optionalString(value, "location"),
-    ...optionalString(value, "notes"),
+    ...optionalString(value, "endDate"),
+    ...(typeof value.location==="string"&&value.location.length<=2000?{location:value.location}:{}),
+    ...(typeof value.notes==="string"&&value.notes.length<=2000?{notes:value.notes}:{}),
     ...optionalReminderMinutes(value),
     ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
     ...(Array.isArray(value.sourceIds) ? { sourceIds: value.sourceIds.filter(isNonEmptyString) } : {}),
@@ -767,10 +912,13 @@ function normalizePatch(value: Record<string, unknown>): Partial<EventDraft> {
 function hasExecutablePatch(value: Partial<EventDraft>): boolean {
   return (
     isNonEmptyString(value.title) ||
+    isNonEmptyString(value.date) ||
+    isNonEmptyString(value.endDate) ||
     isNonEmptyString(value.startTime) ||
     isNonEmptyString(value.endTime) ||
-    isNonEmptyString(value.location) ||
-    isNonEmptyString(value.notes) ||
+    typeof value.location === "string" ||
+    typeof value.notes === "string" ||
+    value.reminderAtStart === true ||
     typeof value.reminderMinutes === "number" ||
     (Array.isArray(value.reminderMinutes) && value.reminderMinutes.some((item) => typeof item === "number"))
   );
@@ -820,10 +968,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isSettingsSummaryTopic(value: unknown): value is SettingsSummaryTopic {
-  return value === "all" || value === "reminder" || value === "calendar" || value === "model" || value === "memory" || value === "runtime";
-}
-
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -863,3 +1007,8 @@ function optionalReminderMinutes(value: Record<string, unknown>): Record<string,
   }
   return {};
 }
+
+// 当前候选仅对修改开放，删除仍沿用原目标合同。
+function normalizeContextUpdateTarget(value:Record<string,unknown>):ContextEventReference|undefined{return value.kind==='context_event'&&Object.keys(value).every(key=>['kind','ref'].includes(key))&&typeof value.ref==='string'&&/^event-ref:[a-f0-9]{24}$/.test(value.ref)?{kind:'context_event',ref:value.ref}:undefined;}
+// 相对修改与绝对日期时间不能混在一轮，实际起止由修改流程回读。
+function normalizeAdjustedUpdate(value:Record<string,unknown>,target:UpdateEventReference):ContractResult{const adjustment=normalizeTimeAdjustment(value.adjustment);const patch=isRecord(value.patch)?normalizePatch(value.patch):{};if(!adjustment||value.patch!==undefined&&!isRecord(value.patch)||Object.keys(patch).some(key=>['date','startTime','endDate','endTime'].includes(key)))return {ok:false,reason:'malformed_decision',message:'相对时间调整条件无效，尚未修改。'};return {ok:true,action:{type:'update_event',target,patch,adjustment}};}

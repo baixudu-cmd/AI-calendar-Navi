@@ -2,16 +2,16 @@
 
 简体中文 | [English](README.en.md)
 
-[2026 年 12 月 10 日微信服务端更新](ops/wechat-server/2026-12-10/README.md)包含多事项续办、按会议时长查询和隔离测试。当前版本正在验收。
+在微信里使用 Navi，请从 [微信服务端](server/README.md) 开始。当前的对话处理、日历读写和提醒都在 [server/next](server/next/)。[src/](src/) 保留单独运行的 TypeScript 应用，使用自己的构建和测试。
 
-[![Tests](https://img.shields.io/badge/tests-passing-brightgreen)](#测试)
+[![Tests](https://img.shields.io/badge/tests-run%20locally-blue)](#测试)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue)](https://www.typescriptlang.org/)
 [![Runtime](https://img.shields.io/badge/runtime-Node.js%2020%2B-339933)](https://nodejs.org/)
 [![OpenClaw](https://img.shields.io/badge/OpenClaw-supported-111827)](docs/openclaw/install-and-debug.md)
 
 Navi Calendar 是一个可自托管的 AI 日程助手。它可以通过自然语言接收日程创建、查询、修改、删除、提醒和排程请求，并通过受控工具执行到日历系统。
 
-项目目标很明确：让日程处理更顺畅，同时把所有副作用放在可验证的工具边界里。模型负责理解，工具负责执行；确认前不写入日历。
+Navi 会先核对日历再回复。删除日程、处理冲突和采纳排期建议都需要你确认。
 
 ## 功能
 
@@ -28,6 +28,8 @@ Navi Calendar 是一个可自托管的 AI 日程助手。它可以通过自然�
 完整产品说明见 [docs/product-manual.md](docs/product-manual.md)。
 
 ## Quick Start
+
+以下命令运行独立应用。微信服务端有[单独的启动步骤](server/README.md)。
 
 ```bash
 git clone https://github.com/baixudu-cmd/AI-calendar-Navi.git
@@ -107,42 +109,18 @@ npm test
 npm run typecheck
 ```
 
-公开发布前运行：
-
-```bash
-npm run public:export
-npm run public:audit
-```
-
-公开导出目录：
-
-```text
-dist/public/navi-calendar
-```
+微信服务端单独安装和测试。在项目根目录运行 `npm --prefix server ci` 和 `npm --prefix server test`。
 
 ## 发布到 GitHub
 
-建议使用一个新的空仓库，只发布干净导出目录：
-
-```bash
-npm run public:export
-npm run public:audit
-cd dist/public/navi-calendar
-git init
-git add .
-git commit -m "Initial public release"
-git branch -M main
-git remote add origin git@github.com:<your-account>/<repo>.git
-git push -u origin main
-```
-
-不要直接公开 live 开发仓库和完整历史。公开边界见 [PUBLICATION.md](PUBLICATION.md)。
+维护者在私有工作区使用 `npm run public:export` 导出公开文件。直接克隆这个仓库就能安装和测试。发布范围见 [PUBLICATION.md](PUBLICATION.md)。
 
 ## Public Boundary
 
 可以公开：
 
 - `src/`
+- `server/`
 - `tests/`
 - README / ARCHITECTURE / PUBLICATION
 - `.env.example`

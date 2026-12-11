@@ -39,7 +39,7 @@ describe("Feishu calendar mapper", () => {
     ).toEqual({ timestamp: "1778313600", timezone: "Asia/Shanghai" });
   });
 
-  it("defaults created events to a 40-minute Feishu reminder", () => {
+  it("defaults created events to a 45-minute Feishu reminder", () => {
     expect(
       mapCreateEventPayload({
         title: "见张总",
@@ -47,7 +47,7 @@ describe("Feishu calendar mapper", () => {
         startTime: "15:00",
       }),
     ).toMatchObject({
-      reminders: [{ minutes: 40 }],
+      reminders: [{ minutes: 45 }],
     });
   });
 

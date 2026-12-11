@@ -34,6 +34,32 @@ describe("Seed Lite store", () => {
     await expect(store.update(["seed_1"], { clearReminder: true })).resolves.toEqual([{ seedId: "seed_1", title: "整理 DCF" }]);
   });
 
+  it("keeps recurring reminder metadata and clears it with the reminder", async () => {
+    const store = createMemorySeedLiteStore([{ seedId: "seed_1", title: "吃药" }]);
+
+    await expect(
+      store.update(["seed_1"], {
+        targetDate: "2026-06-11",
+        startTime: "08:00",
+        recurrence: { frequency: "daily", interval: 1 },
+        reminderAtStart: true,
+      }),
+    ).resolves.toEqual([
+      {
+        seedId: "seed_1",
+        title: "吃药",
+        targetDate: "2026-06-11",
+        startTime: "08:00",
+        recurrence: { frequency: "daily", interval: 1 },
+        reminderAtStart: true,
+      },
+    ]);
+
+    await expect(store.update(["seed_1"], { clearReminder: true })).resolves.toEqual([
+      { seedId: "seed_1", title: "吃药", targetDate: "2026-06-11" },
+    ]);
+  });
+
   it("shelves and restores items without deleting them", async () => {
     const store = createMemorySeedLiteStore([{ seedId: "seed_1", title: "整理材料", targetDate: "2026-05-13" }]);
 

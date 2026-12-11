@@ -1,9 +1,10 @@
 // 每日记忆整理：只处理日程助手自身记录，生成本地只读长期记忆。
 
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import type { SeedLiteStore } from "../seed-lite/index.js";
+import { lock } from "proper-lockfile";
+import type { SeedLiteItem, SeedLiteStore } from "../seed-lite/index.js";
 
 export type MemoryDreamEntryKind =
   | "pending_note"
@@ -89,6 +90,8 @@ export type MemoryDreamStore = {
   load(): Promise<MemoryDreamSnapshot>;
   save(snapshot: MemoryDreamSnapshot): Promise<void>;
   addObservation(observation: MemoryDreamObservation): Promise<StoredMemoryDreamObservation>;
+  // 可选原子读改写；旧自定义 store 仍可使用 load/save。
+  update?(transform: (snapshot: MemoryDreamSnapshot) => MemoryDreamSnapshot): Promise<MemoryDreamSnapshot>;
 };
 
 export type MemoryDreamConsolidationInput = {
@@ -116,6 +119,10 @@ export function createMemoryMemoryDreamStore(initialSnapshot?: Partial<MemoryDre
     async save(nextSnapshot) {
       snapshot = normalizeSnapshot(nextSnapshot);
     },
+    async update(transform) {
+      snapshot = normalizeSnapshot(transform(cloneSnapshot(snapshot)));
+      return cloneSnapshot(snapshot);
+    },
     async addObservation(observation) {
       const stored = normalizeObservation(observation);
       snapshot = normalizeSnapshot({
@@ -136,6 +143,13 @@ export function createFileMemoryDreamStore(filePath: string): MemoryDreamStore {
     async save(snapshot) {
       await withFileLock(filePath, async () => {
         await writeSnapshot(filePath, snapshot);
+      });
+    },
+    async update(transform) {
+      return withFileLock(filePath, async () => {
+        const next = normalizeSnapshot(transform(await readSnapshot(filePath)));
+        await writeSnapshot(filePath, next);
+        return next;
       });
     },
     async addObservation(observation) {
@@ -159,9 +173,27 @@ export async function consolidateMemoryDream(
 ): Promise<MemoryDreamConsolidationResult> {
   const now = input.now || new Date().toISOString();
   const since = input.since || hoursBefore(now, 24);
-  const snapshot = await input.store.load();
-  const recentObservations = snapshot.observations.filter((observation) => isWithinWindow(observation.observedAt, since, now));
+  // 先读取 Seed，避免持有记忆锁等待其他 store；随后在锁内读取最新记忆并整理。
   const seedItems = input.seedStore ? await input.seedStore.list() : [];
+  const transform = (snapshot: MemoryDreamSnapshot) => buildConsolidatedSnapshot(snapshot, seedItems, now, since);
+  let next: MemoryDreamSnapshot;
+  if (input.store.update) {
+    next = await input.store.update(transform);
+  } else {
+    next = transform(await input.store.load());
+    await input.store.save(next);
+  }
+  return { ok: true, now, since, observationCount: next.dreamRuns.at(-1)!.observationCount, entries: next.entries };
+}
+
+// 基于锁内的最新快照生成条目和运行记录，不执行额外文件或外部调用。
+function buildConsolidatedSnapshot(
+  snapshot: MemoryDreamSnapshot,
+  seedItems: SeedLiteItem[],
+  now: string,
+  since: string,
+): MemoryDreamSnapshot {
+  const recentObservations = snapshot.observations.filter((observation) => isWithinWindow(observation.observedAt, since, now));
 
   const candidates = [
     ...buildInteractionEntries(recentObservations, now),
@@ -177,7 +209,8 @@ export async function consolidateMemoryDream(
       lastSeenAt: now,
       updatedAt: now,
     })),
-    ...seedItems.map((item) => createEntry({
+    // 搁置事项继续保留记忆，但本轮不再生成新的排程候选。
+    ...seedItems.filter((item) => item.status !== "shelved").map((item) => createEntry({
       kind: "schedule_candidate",
       summary: `排程候选：${item.title}`,
       sourceIds: [item.seedId],
@@ -200,13 +233,11 @@ export async function consolidateMemoryDream(
     entryCount: entries.length,
   };
 
-  await input.store.save({
+  return {
     observations: snapshot.observations,
     entries,
     dreamRuns: [...snapshot.dreamRuns, run].slice(-30),
-  });
-
-  return { ok: true, now, since, observationCount: recentObservations.length, entries };
+  };
 }
 
 // 生成 CLI 汇报，保持定时日志短而可读。
@@ -340,10 +371,11 @@ function buildSchedulePreferenceEntries(observations: StoredMemoryDreamObservati
     return [
       createEntry({
         kind: "preference_candidate",
-        summary: `排程偏好：优先安排在 ${startTime}`,
+        summary: `历史观察：多次安排在 ${startTime}，尚未确认偏好`,
+        metadata:{reasonCodes:["historical_observation"]},
         sourceIds: items.map((item) => item.id),
         confidence: 0.7,
-        status: "stable",
+        status: "candidate",
         reinforcementCount: items.length,
         firstSeenAt: items.map((item) => item.observedAt).sort()[0] || now,
         lastSeenAt: items.map((item) => item.observedAt).sort().at(-1) || now,
@@ -367,7 +399,7 @@ function mergeEntries(existing: MemoryDreamEntry[], candidates: MemoryDreamEntry
       sourceIds: uniqueStrings([...current.sourceIds, ...candidate.sourceIds]),
       metadata: mergeEntryMetadata(current.metadata, candidate.metadata),
       confidence: Math.max(current.confidence, candidate.confidence),
-      status: mergeEntryStatus(current.status, candidate.status, reinforcementCount),
+      status: candidate.metadata?.reasonCodes?.includes("historical_observation")&&current.status!=="rejected"?"candidate":mergeEntryStatus(current.status, candidate.status, reinforcementCount),
       reinforcementCount,
       firstSeenAt: minDateText(current.firstSeenAt, candidate.firstSeenAt),
       lastSeenAt: maxDateText(current.lastSeenAt, candidate.lastSeenAt),
@@ -408,41 +440,45 @@ function mergeEntryStatus(
   return candidateStatus === "stale" ? "candidate" : candidateStatus;
 }
 
+// 只校验磁盘根结构，内存部分初始化仍由原归一化函数处理；读取失败不进入写回。
 async function readSnapshot(filePath: string): Promise<MemoryDreamSnapshot> {
   try {
-    return normalizeSnapshot(JSON.parse(await readFile(filePath, "utf8")));
+    const parsed: unknown = JSON.parse(await readFile(filePath, "utf8"));
+    if (!isRecord(parsed) || !Array.isArray(parsed.observations) || !Array.isArray(parsed.entries) || !Array.isArray(parsed.dreamRuns)) {
+      throw new Error("磁盘结构无效");
+    }
+    return normalizeSnapshot(parsed);
   } catch (error) {
     const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
     if (code === "ENOENT") return emptySnapshot();
-    throw error;
+    throw new Error("Memory Dream 文件读取失败，未更新记录。");
   }
 }
 
+// 独占创建私有临时文件再原子替换，失败时保留原快照。
 async function writeSnapshot(filePath: string, snapshot: MemoryDreamSnapshot) {
-  await mkdir(dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
-  await writeFile(tempPath, JSON.stringify(normalizeSnapshot(snapshot), null, 2), "utf8");
-  await rename(tempPath, filePath);
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tempPath = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tempPath, JSON.stringify(normalizeSnapshot(snapshot), null, 2), { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await rename(tempPath, filePath);
+  } finally {
+    await rm(tempPath, { force: true });
+  }
 }
 
+// 沿用原锁路径，增加心跳与过期恢复；整个读改写必须在锁内完成。
 async function withFileLock<T>(filePath: string, action: () => Promise<T>): Promise<T> {
-  const lockPath = `${filePath}.lock`;
-  await mkdir(dirname(filePath), { recursive: true });
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    try {
-      await mkdir(lockPath, { recursive: false });
-      try {
-        return await action();
-      } finally {
-        await rm(lockPath, { recursive: true, force: true });
-      }
-    } catch (error) {
-      const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-      if (code !== "EEXIST") throw error;
-      await sleep(20);
-    }
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const release = await lock(filePath, {
+    realpath: false,
+    retries: { retries: 15, minTimeout: 100, maxTimeout: 1000 },
+  });
+  try {
+    return await action();
+  } finally {
+    await release();
   }
-  throw new Error("memory dream file lock timeout");
 }
 
 function normalizeSnapshot(value: Partial<MemoryDreamSnapshot> | unknown): MemoryDreamSnapshot {

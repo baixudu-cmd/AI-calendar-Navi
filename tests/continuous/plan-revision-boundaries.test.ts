@@ -1,0 +1,10 @@
+// 方案续改必须支持解除旧限制，并保留或更新真实的用时估算说明。
+import {it,expect} from 'vitest';
+import {proposeRangePlan} from '../../src/agent-api/range-planning.js';
+import {createShortTermStateStore} from '../../src/state/index.js';
+import {createMemorySeedLiteStore} from '../../src/seed-lite/index.js';
+import {normalizeRangeAction} from '../../src/contract/range-plan.js';
+const now='2026-10-30T08:00:00+08:00';
+const calendar:any={listEvents:async()=>({ok:true,data:[]})};
+it.each(['preferredWindow','preferredDate','deadline'])('可以明确解除旧限制 %s',async key=>{const state=createShortTermStateStore();const values:any={preferredWindow:'afternoon',preferredDate:'2026-11-04',deadline:'2026-11-05'};await proposeRangePlan({action:{type:'plan_range',startDate:'2026-11-02',endDate:'2026-11-06',tasks:[{id:'a',title:'整理报告',durationMinutes:60,[key]:values[key]}]},state,calendar,now});const v=normalizeRangeAction('plan_range',{startDate:'2026-11-02',endDate:'2026-11-06',contextRef:'pending_plan',taskChanges:[{id:'a',[key]:null}]});expect(v.ok).toBe(true);if(!v.ok)return;const r=await proposeRangePlan({action:v.action as any,state,calendar,now});expect(r.ok).toBe(true);expect(state.snapshot().pending_plan!.tasks[0]).not.toHaveProperty(key);expect(state.snapshot().pending_plan!.items[0].startTime).toBe('09:00');});
+it.each([30,90,120])('用户明确用时%s分钟后，续改不再显示旧的60分钟估算',async durationMinutes=>{const state=createShortTermStateStore(),seedStore=createMemorySeedLiteStore([{seedId:'seed_a',title:'报告'}]);await proposeRangePlan({action:{type:'plan_range',startDate:'2026-11-02',endDate:'2026-11-06'},state,calendar,seedStore,now});const p=state.snapshot().pending_plan!;expect(p.tasks[0].durationEstimated).toBe(true);const r=await proposeRangePlan({action:{type:'plan_range',startDate:p.startDate,endDate:p.endDate,contextRef:'pending_plan',taskChanges:[{id:'seed_a',durationMinutes,durationEstimated:false}]},state,calendar,seedStore,now});expect(r.ok).toBe(true);expect(r.reply).not.toContain('暂按60分钟');expect(state.snapshot().pending_plan!.tasks[0].durationMinutes).toBe(durationMinutes);});

@@ -14,6 +14,10 @@ export type AppSettings = {
     seedLite: string;
     memoryDream: string;
     wechatReminder: string;
+    interaction: string;
+    secretaryHistory:string;
+    businessVocabulary:string;
+    confirmedMemory:string;
   };
   briefing: {
     morningEnabled: boolean;
@@ -40,13 +44,17 @@ type JsonRecord = Record<string, unknown>;
 const DEFAULT_SETTINGS: AppSettings = {
   timezone: "Asia/Shanghai",
   reminders: {
-    wechatLeadMinutes: [40],
-    proactiveLeadMinutes: 40,
+    wechatLeadMinutes: [45],
+    proactiveLeadMinutes: 45,
   },
   stateFiles: {
     seedLite: "state/seed-lite.json",
     memoryDream: "state/memory-dream.json",
     wechatReminder: "state/wechat-reminders.json",
+    interaction: "state/interaction.json",
+    secretaryHistory:"state/secretary-history.json",
+    businessVocabulary:"state/business-vocabulary.json",
+    confirmedMemory:"state/confirmed-business-memory.json",
   },
   briefing: {
     morningEnabled: true,
@@ -141,6 +149,10 @@ function normalizeStateFiles(value: unknown): AppSettings["stateFiles"] {
     seedLite: nonEmptyString(record.seedLite) || DEFAULT_SETTINGS.stateFiles.seedLite,
     memoryDream: nonEmptyString(record.memoryDream) || DEFAULT_SETTINGS.stateFiles.memoryDream,
     wechatReminder: nonEmptyString(record.wechatReminder) || DEFAULT_SETTINGS.stateFiles.wechatReminder,
+    interaction: nonEmptyString(record.interaction) || DEFAULT_SETTINGS.stateFiles.interaction,
+    secretaryHistory:nonEmptyString(record.secretaryHistory)||DEFAULT_SETTINGS.stateFiles.secretaryHistory,
+    businessVocabulary:nonEmptyString(record.businessVocabulary)||DEFAULT_SETTINGS.stateFiles.businessVocabulary,
+    confirmedMemory:nonEmptyString(record.confirmedMemory)||DEFAULT_SETTINGS.stateFiles.confirmedMemory,
   };
 }
 

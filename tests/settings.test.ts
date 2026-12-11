@@ -12,8 +12,8 @@ describe("app settings", () => {
     expect(existsSync("config/settings.example.json")).toBe(true);
     const example = JSON.parse(readFileSync("config/settings.example.json", "utf8"));
 
-    expect(example.reminders.wechatLeadMinutes).toEqual([40]);
-    expect(example.reminders.proactiveLeadMinutes).toBe(40);
+    expect(example.reminders.wechatLeadMinutes).toEqual([45]);
+    expect(example.reminders.proactiveLeadMinutes).toBe(45);
     expect(example.stateFiles.seedLite).toBe("state/seed-lite.json");
     expect(example.stateFiles.memoryDream).toBe("state/memory-dream.json");
     expect(example.stateFiles.wechatReminder).toBe("state/wechat-reminders.json");
@@ -72,7 +72,7 @@ describe("app settings", () => {
     );
 
     const reply = buildSettingsSummary({
-      topic: "all",
+      topic: "reminder",
       env: {
         NAVI_SETTINGS_FILE: settingsPath,
         MODEL_API_KEY: "secret-model-key",
@@ -80,14 +80,13 @@ describe("app settings", () => {
     });
 
     expect(reply).toContain("默认微信提醒：提前 25 分钟");
-    expect(reply).toContain("主动提醒默认提前：15 分钟");
-    expect(reply).toContain("排程默认候选：3 个");
-    expect(reply).toContain("当前状态总览：直接问“你现在记着我什么”");
-    expect(reply).toContain("低摩擦规则");
-    expect(reply).toContain("追问策略：只在缺日期、缺开始时间或目标不唯一时追问");
-    expect(reply).toContain("早晚报排程：早报和晚报会展示待处理上下文");
-    expect(reply).toContain("SEED_LITE_STATE_FILE：runtime/seed.json");
-    expect(reply).toContain("settings.local.json");
+    expect(reply).toContain("你可以为具体事项指定提醒时间");
+    expect(reply).not.toContain("runtime/seed.json");
+    expect(reply).not.toContain("settings.local.json");
+    expect(reply).not.toContain("MODEL_API_KEY");
+    for (const topic of ["all", "model", "runtime"]) {
+      expect(buildSettingsSummary({ topic:topic as never })).toBe("我只处理日程、待办、提醒和一天规划。你可以告诉我需要安排什么。");
+    }
     expect(reply).not.toContain("secret-model-key");
   });
 });

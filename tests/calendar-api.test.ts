@@ -124,4 +124,26 @@ describe("deterministic calendar API", () => {
     });
     expect(adapter.calls).toEqual([]);
   });
+
+  it.each([0, 1, 2])("keeps partial deletion facts when item index %i fails", async (failedIndex) => {
+    const eventIds = ["evt_first", "evt_second", "evt_third"];
+    const attemptedIds: string[] = [];
+    const adapter = createAdapter();
+    adapter.deleteEvent = async ({ eventId }) => {
+      attemptedIds.push(eventId);
+      if (eventId === eventIds[failedIndex]) return { ok: false, code: "network_error", message: "连接断开。" };
+      return { ok: true, data: { eventId } };
+    };
+
+    expect(await deleteManyEvents(adapter, { eventIds, confirmed: true })).toEqual({
+      ok: false,
+      code: "network_error",
+      message: "连接断开。",
+      partialDeletedEventIds: eventIds.slice(0, failedIndex),
+      failedEventId: eventIds[failedIndex],
+      unexecutedEventIds: eventIds.slice(failedIndex + 1),
+    });
+    expect(attemptedIds).toEqual(eventIds.slice(0, failedIndex + 1));
+    expect(adapter.calls).toEqual([]);
+  });
 });

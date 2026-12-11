@@ -103,13 +103,13 @@ describe("Feishu live calendar adapter", () => {
     const created = await result.data.createEvent({ title: "Live bring-up smoke", date: "2026-05-09", startTime: "09:00" });
     expect(created).toEqual({
       ok: true,
-      data: { id: "evt_live", title: "Live bring-up smoke", start: "2026-05-09 01:00", end: undefined },
+      data: { id: "evt_live", title: "Live bring-up smoke", start: "2026-05-09 01:00", end: undefined, busy: true },
     });
     expect(urls.some((url) => url.includes("/tenant_access_token/internal"))).toBe(true);
     expect(urls.some((url) => url.includes("/open-apis/calendar/v4/calendars/cal_test/events"))).toBe(true);
   });
 
-  it("refreshes tenant token for each calendar operation so long-running servers do not reuse stale tokens", async () => {
+  it("refreshes tenant token for each operation when the API omits its expiry", async () => {
     const authorizations: string[] = [];
     let tokenCount = 0;
     const fetchImpl: typeof fetch = async (url, init) => {

@@ -3,6 +3,25 @@ import { loadConfig } from "../src/config/index.js";
 import { evaluateLiveConfigGate, formatLiveConfigGateReport } from "../src/live/index.js";
 
 describe("live config gate", () => {
+  it.each(["main-calendar", " main-calendar "])("rejects the configured main calendar even when labeled as test: %s", (mainCalendarId) => {
+    const report = evaluateLiveConfigGate(loadConfig({
+      MODEL_PROVIDER: "openai-compatible",
+      MODEL_BASE_URL: "https://example.test/v1",
+      MODEL_API_KEY: "secret-model-key",
+      MODEL_NAME: "gpt-test",
+      FEISHU_APP_ID: "app-id",
+      FEISHU_APP_SECRET: "secret-feishu-key",
+      FEISHU_CALENDAR_ID: "main-calendar",
+      FEISHU_TEST_CALENDAR_ID: "main-calendar",
+      FEISHU_MAIN_CALENDAR_ID: mainCalendarId,
+      OPENCLAW_WORKSPACE: "/home/example/.openclaw",
+      WECHAT_ENTRY_SECRET: "secret-wechat-key",
+    }));
+
+    expect(report.ok).toBe(false);
+    expect(report.failures).toContain("live bring-up 不能使用 FEISHU_MAIN_CALENDAR_ID 指定的主日历。");
+  });
+
   it("fails closed when required live config is missing and redacts secrets", () => {
     const report = evaluateLiveConfigGate(
       loadConfig({
@@ -51,6 +70,7 @@ describe("live config gate", () => {
         FEISHU_APP_SECRET: "secret-feishu-key",
         FEISHU_CALENDAR_ID: "test-calendar-id",
         FEISHU_TEST_CALENDAR_ID: "test-calendar-id",
+        FEISHU_MAIN_CALENDAR_ID: "main-calendar-id",
         OPENCLAW_WORKSPACE: "/home/example/.openclaw",
         WECHAT_ENTRY_SECRET: "secret-wechat-key",
       }),

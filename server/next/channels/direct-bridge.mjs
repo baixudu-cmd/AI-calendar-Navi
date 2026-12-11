@@ -1,0 +1,147 @@
+// 已配对微信入口复用旧回执记录，把可信发送人签名后交给候选API，不经过外层模型。
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs/promises';
+import { constants } from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { signWechatEnvelope } from './wechat.mjs';
+import { createTrustedMediaResolver, resolveExistingVoiceTranscript } from './media.mjs';
+
+const MEDIA_REPLY = '我暂时无法读取这条附件。请把要安排的内容发成文字；这次没有新增或修改日程。';
+const TEXT_REPLY = '请把要安排的内容发成文字，每条控制在2000字以内。';
+const FAILURE_REPLY = '这次处理没有完整结束，请先核对日历和提醒，避免重复安排。';
+
+// 只净化失败中的内部诊断，成功事项与业务追问、冲突和未知说明保持原话。
+function publicFailure(body) {
+  if (body?.ok !== false || typeof body.reply !== 'string') return body;
+  const internal = /飞书日历(?:\s*API\s*返回错误|请求失败)[：:]|guard_rejected|工具\s*schema\s*(?:未通过|校验失败)|\bBearer\s+\S+|\b(?:access[_-]?token|refresh[_-]?token|api[_-]?key)\s*[:=]|\b(?:invalid|expired|missing)\s+(?:access[_ -]?token|refresh[_ -]?token|api[_ -]?key)\b|(?:ENOENT|EACCES|ERR_[A-Z_]+|Error:|请求失败|返回错误)[\s\S]*\/(?:opt|etc|private|Users)\//i;
+  return internal.test(body.reply) ? { ...body, reply: FAILURE_REPLY } : body;
+}
+
+// 旧reply_ready没有ok字段；只按明确失败开头处理，成功事项里的相同词语不能触发替换。
+function publicReceipt(reply) {
+  const failed = /^\s*(?:(?:没有成功|失败|错误)[：:]\s*)?(?:飞书日历(?:\s*API\s*返回错误|请求失败)[：:]|工具\s*schema\s*(?:未通过|校验失败)[：:]|guard_rejected\b)/i;
+  return typeof reply === 'string' && failed.test(reply) ? FAILURE_REPLY : reply;
+}
+
+// 轮询等待沿用本次请求的取消信号，超时后不再查询或重新提交业务。
+function waitForPoll(ms, { signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(Error('本次等待已经结束')); return; }
+    const stop = () => { clearTimeout(timer); reject(Error('本次等待已经结束')); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve(); }, ms);
+    signal?.addEventListener('abort', stop, { once: true });
+  });
+}
+
+// 配置错误不附带路径、文件正文或底层异常，插件据此停止本次处理。
+function invalid() { throw Object.assign(Error('候选微信入口配置不可用，未调用日历服务。'), { code: 'NAVI_NEXT_BRIDGE_UNAVAILABLE' }); }
+
+// 宿主路径只接受绝对位置；原消息中的媒体路径永远不能成为配置。
+function absolute(value) { if (typeof value !== 'string' || !path.isAbsolute(value) || /[\x00-\x1f]/.test(value)) invalid(); return value; }
+
+// HTTP只能发到明确的回环API，禁止查询串、跳转与URL凭据。
+function endpoint(value) {
+  let url; try { url = new URL(value); } catch { invalid(); }
+  if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname) || url.pathname !== '/api' || url.username || url.password || url.search || url.hash) invalid();
+  return url;
+}
+
+// 目录与文件分别采用700和600；配置读取有大小和编码限制。
+async function privateJson(filename) {
+  absolute(filename);
+  const directory = await fs.lstat(path.dirname(filename));
+  if (!directory.isDirectory() || directory.isSymbolicLink() || directory.mode & 0o077) invalid();
+  const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.mode & 0o077 || info.size > 65536) invalid();
+    const buffer = Buffer.alloc(65537), { bytesRead } = await handle.read(buffer);
+    if (bytesRead > 65536) invalid();
+    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, bytesRead)));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) invalid();
+    return value;
+  } finally { await handle.close(); }
+}
+
+// 旧处理器继续拥有processing、reply_ready和sent，包装器只替换HTTP传输。
+export async function createNextDirectWeixinBridge(options) {
+  const url = endpoint(options?.endpoint), now = options.now || Date.now, transport = options.fetch || globalThis.fetch;
+  absolute(options.legacyDirectory);
+  if (options.journalPath !== undefined) absolute(options.journalPath);
+  if (!options.journalPath) invalid();
+  if (options.wechatSecretsFile !== undefined) absolute(options.wechatSecretsFile);
+  if (typeof options.secretSource !== 'function' && !options.wechatSecretsFile) invalid();
+  const secretSource = options.secretSource || (async accountId => {
+    const values = await privateJson(options.wechatSecretsFile);
+    return Object.hasOwn(values, accountId) ? values[accountId] : undefined;
+  });
+  const module = options.legacyModule || await import(pathToFileURL(path.join(options.legacyDirectory, 'openclaw/direct-bridge.js')).href);
+  if (typeof module.createDirectWeixinBridge !== 'function') invalid();
+  const pollIntervalMs = options.pollIntervalMs ?? 1000;
+  if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 1 || pollIntervalMs > 10000 || options.wait !== undefined && typeof options.wait !== 'function') invalid();
+  const pollLimit = Math.min(240, Math.max(1, Math.ceil((options.timeoutMs || 120000) / pollIntervalMs))), wait = options.wait || waitForPoll;
+  const context = new AsyncLocalStorage();
+  const bridge = module.createDirectWeixinBridge({
+    url: url.href, secret: randomBytes(32).toString('hex'), journalPath: options.journalPath, timeoutMs: options.timeoutMs, ttlMs: options.ttlMs, maxEntries: options.maxEntries, now,
+    log: record => { if (options.log) options.log({ event: 'navi_next_direct', elapsedMs: record.elapsedMs, outcome: record.outcome }); },
+    fetch: async (_legacyUrl, request) => {
+      const input = context.getStore();
+      if (!input) invalid();
+      let text = input.text, inputMode = 'text', captureRequested = false;
+      if (input.hasMedia) {
+        let resolved;
+        try { resolved = resolveExistingVoiceTranscript(input) || (options.resolveMedia ? await options.resolveMedia({ text, mediaPath: input.mediaPath, mediaType: input.mediaType, signal: request.signal }) : { ok: false, reply: MEDIA_REPLY }); }
+        catch { resolved = { ok: false, reply: MEDIA_REPLY }; }
+        if (resolved?.ok !== true || typeof resolved.text !== 'string') return { ok: true, json: async () => ({ ok: false, reply: typeof resolved?.reply === 'string' && resolved.reply ? resolved.reply : MEDIA_REPLY }) };
+        text = resolved.text;
+        inputMode = resolved.inputMode || 'text'; captureRequested = resolved.captureRequested === undefined ? false : resolved.captureRequested;
+      }
+      if (typeof text !== 'string' || !text.trim() || [...text].length > 2000) return { ok: true, json: async () => ({ ok: false, reply: TEXT_REPLY }) };
+      const key = createHash('sha256').update(JSON.stringify([input.accountId, input.senderId, input.messageId])).digest('hex');
+      // 状态查询与提交使用同一条交代，但每次核对最新签名密钥和时效。
+      const call = async action => {
+        const secret = await secretSource(input.accountId);
+        if (request.signal?.aborted) throw Error('候选请求已经停止，未继续提交。');
+        const envelope = signWechatEnvelope({ receivingAccountId: input.accountId, platformUserId: input.senderId, messageId: 'weixin:' + key, conversationId: 'default', text, inputMode, captureRequested, timestamp: now() }, secret);
+        const response = await transport(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, input: { envelope } }), signal: request.signal, redirect: 'error' });
+        if (!response.ok) throw Error('候选入口暂时无法核对');
+        return response.json();
+      };
+      let body = await call('wechat_message'), polls = 0;
+      while (['queued', 'processing', 'pending'].includes(body?.status)) {
+        if (body.ok !== true || polls++ >= pollLimit) throw Error('本次核对超过等待预算');
+        await wait(pollIntervalMs, { signal: request.signal });
+        if (request.signal?.aborted) throw Error('本次等待已经结束');
+        body = await call('wechat_status');
+      }
+      return { ok: true, json: async () => publicFailure(body) };
+    },
+  });
+  // input来自插件完成配对核对后的通道，公开HTTP不能调用此函数伪造发送人。
+  return async input => {
+    if (!input || typeof input.send !== 'function') throw Error('微信回执发送器无效');
+    for (const name of ['accountId', 'senderId']) if (typeof input[name] !== 'string' || !/^[A-Za-z0-9_.:@-]{1,160}$/.test(input[name])) throw Error('微信消息缺少有效通道身份，未执行日历操作。');
+    if (input.messageId === undefined || input.messageId === null || !String(input.messageId).trim() || String(input.messageId).length > 200) throw Error('微信消息缺少稳定标识，未执行日历操作。');
+    const snapshot = { accountId: input.accountId, senderId: input.senderId, messageId: String(input.messageId), text: input.text, mediaPath: input.mediaPath, mediaType: input.mediaType, hasMedia: input.mediaPath !== undefined || input.mediaType !== undefined };
+    return context.run(snapshot, () => bridge({ accountId: snapshot.accountId, senderId: snapshot.senderId, messageId: snapshot.messageId, text: snapshot.text, send: reply => input.send(publicReceipt(reply)) }));
+  };
+}
+
+let productionBridge;
+// OpenClaw可以直接动态导入本模块；这里仅依赖Node标准库和HMAC，不导入Agent SDK。
+export async function handleDirectWeixinMessage(input) {
+  if (!productionBridge) productionBridge = (async () => {
+    try {
+      const config = await privateJson(process.env.NAVI_NEXT_BRIDGE_CONFIG_FILE);
+      if (Object.keys(config).some(key => !['version', 'legacyDirectory', 'endpoint', 'wechatSecretsFile', 'journalPath', 'timeoutMs', 'ttlMs', 'maxEntries', 'media'].includes(key)) || config.version !== 1) invalid();
+      for (const key of ['timeoutMs', 'ttlMs', 'maxEntries']) if (config[key] !== undefined && (!Number.isInteger(config[key]) || config[key] < 1 || config[key] > 2147483647)) invalid();
+      if (config.media !== undefined && (!config.media || typeof config.media !== 'object' || Array.isArray(config.media) || Object.keys(config.media).some(key => !['envFile', 'mediaDirectories'].includes(key)))) invalid();
+      const resolveMedia = config.media ? await createTrustedMediaResolver({ legacyDirectory: config.legacyDirectory, ...config.media }) : undefined;
+      return await createNextDirectWeixinBridge({ ...config, resolveMedia, log: value => console.info(JSON.stringify(value)) });
+    } catch { invalid(); }
+  })();
+  // 配置或请求失败时只保留本次失败，不切回旧业务重新执行。
+  return (await productionBridge)(input);
+}

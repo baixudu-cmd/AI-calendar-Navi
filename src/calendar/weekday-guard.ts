@@ -55,6 +55,7 @@ export function normalizeExplicitWeekdayCreateDates(input: {
   action: CalendarAction;
   now?: string;
   timezone?: string;
+  retainedDate?: string;
 }): ExplicitWeekdayNormalizationResult {
   const events = getCreateEvents(input.action);
   if (events.length === 0) return { ok: true, action: input.action };
@@ -69,6 +70,8 @@ export function normalizeExplicitWeekdayCreateDates(input: {
     const event = events[index];
     const expected = mentions[index];
     const actualWeekday = weekdayForDate(event.date);
+    // 已绑定待补事项的裸星期沿用原日期，不能把下周事项重算成最近一天。
+    if(input.retainedDate===event.date&&!expected.modifier&&!hasExplicitDate&&actualWeekday===expected.weekday){repairedEvents.push(event);continue;}
     const shouldNormalizeRelativeWeekday = !hasExplicitDate && (!expected.modifier || expected.modifier === "下");
     if (shouldNormalizeRelativeWeekday) {
       const repairedDate = resolveWeekdayDate({
@@ -197,7 +200,12 @@ function resolveWeekdayDate(input: {
 
   const currentWeekday = weekdayForParts(localNow.year, localNow.month, localNow.day);
   let daysToAdd = (input.weekday - currentWeekday + 7) % 7;
-  if (input.modifier === "下" && daysToAdd === 0) daysToAdd = 7;
+  if (input.modifier === "下") {
+    // 以周一为一周起点，定位到下一个自然周，而非未来最近一次同名星期。
+    const currentMondayOffset = (currentWeekday + 6) % 7;
+    const targetMondayOffset = (input.weekday + 6) % 7;
+    daysToAdd = 7 - currentMondayOffset + targetMondayOffset;
+  }
   if (!input.modifier && daysToAdd === 0 && isStartTimePast(input.startTime, localNow.hour, localNow.minute)) {
     daysToAdd = 7;
   }

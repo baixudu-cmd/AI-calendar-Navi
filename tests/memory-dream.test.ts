@@ -246,9 +246,9 @@ describe("memory dream", () => {
     expect(result.entries).toContainEqual(
       expect.objectContaining({
         kind: "preference_candidate",
-        summary: "排程偏好：优先安排在 10:00",
+        summary: "历史观察：多次安排在 10:00，尚未确认偏好",
         sourceIds: ["create_1", "create_2"],
-        status: "stable",
+        status: "candidate",
         reinforcementCount: 2,
       }),
     );
@@ -289,9 +289,9 @@ describe("memory dream", () => {
     expect(result.entries).toContainEqual(
       expect.objectContaining({
         kind: "preference_candidate",
-        summary: "排程偏好：优先安排在 10:00",
+        summary: "历史观察：多次安排在 10:00，尚未确认偏好",
         sourceIds: ["create_structured_1", "create_structured_2"],
-        status: "stable",
+        status: "candidate",
         reinforcementCount: 2,
       }),
     );

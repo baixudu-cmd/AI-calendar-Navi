@@ -169,7 +169,7 @@ function rewriteBatchCreateStep(text: string): string {
 
 // 改写排程推荐上下文，重点覆盖选择、单项改时间和多项对应修改。
 function rewriteScheduleStep(text: string): string {
-  if (text === "明天帮我安排看锐盟材料，推荐几个时间") return "明天看锐盟材料，帮我挑几个可用时间";
+  if (text === "明天帮我安排看松帆材料，推荐几个时间") return "明天看松帆材料，帮我挑几个可用时间";
   if (text === "选第二个") return "就第二个吧";
   if (text === "选第三个") return "第三个吧";
   if (text === "第2个吧") return "第二个可以";
@@ -222,7 +222,7 @@ function rewriteTodoInboxStep(text: string): string {
   if (text === "第二个不用再记了") return "第2个从待推进里去掉";
   if (text === "第二个明天下午提醒我") return "第2个明天下午记得提醒我";
   if (text === "今天只看最重要的3个") return "只给我看前三个待推进";
-  if (text === "把第一个改名成整理锐盟 DCF") return "第一条标题换成整理锐盟 DCF";
+  if (text === "把第一个改名成整理松帆 DCF") return "第一条标题换成整理松帆 DCF";
   if (text === "前两个都完成了") return "第1个第2个都搞定了";
   if (text === "整理 DCF 先取消") return "整理 DCF 这个先别记了";
   if (text === "第一条明天处理") return "第1条放到明天处理";

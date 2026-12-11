@@ -105,8 +105,8 @@ describe("handleControlledShadowRoute", () => {
     const second = await route({ text: "明天下午三点见张总", messageId: "msg_once", secret: "shadow_secret" });
 
     expect(first.ok).toBe(true);
-    expect(second).toMatchObject({ ok: false, actionType: "rejected" });
-    expect(second.reply).toContain("已经处理过");
+    expect(second).toMatchObject({ ok: true, actionType: "replayed" });
+    expect(second.reply).toBe(first.reply);
     expect(decideCalls).toBe(1);
   });
 
@@ -303,7 +303,7 @@ describe("handleControlledShadowRoute", () => {
         decisionClient: {
           decide: async () => {
             decideCalls += 1;
-            return { action: "list_events", date: "2026-05-12" };
+            return {action:"create_event",event:{title:"雷达试验交流",date:"2026-05-12",startTime:"10:00",endTime:"10:45",location:"腾讯会议 370 310 601"}};
           },
         },
         calendar: {
@@ -341,7 +341,7 @@ describe("handleControlledShadowRoute", () => {
       location: "腾讯会议 370 310 601",
     });
     expect(createCalls).toBe(1);
-    expect(decideCalls).toBe(0);
+    expect(decideCalls).toBe(1);
   });
 
   it("blocks parsed image events when OCR weekday conflicts with the parsed date", async () => {
@@ -358,7 +358,7 @@ describe("handleControlledShadowRoute", () => {
         expectedSecret: "shadow_secret",
         state: createShortTermStateStore(),
         seenMessageIds: new Set(),
-        decisionClient: { decide: async () => ({ action: "list_events", date: "2026-05-12" }) },
+        decisionClient: { decide: async () => ({action:"create_event",event:{title:"雷达试验交流",date:"2026-05-12",startTime:"10:00",endTime:"10:45"}}) },
         calendar: {
           ...createFakeCalendar(),
           async createEvent(event) {

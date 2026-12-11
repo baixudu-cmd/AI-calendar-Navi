@@ -111,13 +111,13 @@ describe("briefing", () => {
     expect(result.reply).toContain("今日日程：");
     expect(result.reply).toContain("1. 2026年5月9日 星期六 10:00 电话会");
     expect(result.reply).toContain("待处理工作台：");
-    expect(result.reply).toContain("我现在帮你盯着 2 件事");
+    expect(result.reply).toContain("目前还有这些待处理事项");
     expect(result.reply).toContain("待安排：");
     expect(result.reply).toContain("整理材料（2026-05-12）");
     expect(result.reply).toContain("待推进：");
     expect(result.reply).toContain("拿币");
-    expect(result.reply).toContain("第几个今天下午");
-    expect(result.reply).toContain("第几个完成了");
+    expect(result.reply).not.toContain("第几个今天下午");
+    expect(result.reply).not.toContain("第几个完成了");
   });
 
   it("syncs grouped Watchlist state after daily briefing", async () => {
@@ -162,8 +162,8 @@ describe("briefing", () => {
     });
 
     expect(result.ok).toBe(true);
-    expect(result.reply).toContain("温和拉回：整理材料、订 1011 的 PS 已过原定时间");
-    expect(result.reply).toContain("可以在对应分组里说“待安排里的第几个今天下午”或“待提醒里的第几个提前 2 小时”");
+    expect(result.reply).toContain("原定日期已过：整理材料、订 1011 的 PS");
+    expect(result.reply).not.toContain("可以在对应分组里说“待安排里的第几个今天下午”或“待提醒里的第几个提前 2 小时”");
     expect(result.reply).not.toContain("可以回“今天下午处理”“先不管”或“完成了”");
   });
 
@@ -204,7 +204,7 @@ describe("briefing", () => {
     });
 
     expect(result.ok).toBe(true);
-    expect(result.reply).not.toContain("温和拉回：整理材料");
+    expect(result.reply).not.toContain("原定日期已过：整理材料");
     expect(result.reply).toContain("搁置区还有 1 件");
     await expect(seedStore.list()).resolves.toMatchObject([
       { seedId: "seed_1", title: "整理材料", status: "shelved", pullbackCount: 2, lastPullbackAt: "2026-05-15" },
@@ -233,10 +233,10 @@ describe("briefing", () => {
 
     expect(result.ok).toBe(true);
     expect(result.reply).toContain("待处理工作台：");
-    expect(result.reply).toContain("我现在帮你盯着 1 件事");
+    expect(result.reply).toContain("目前还有这些待处理事项");
     expect(result.reply).toContain("待确认：");
-    expect(result.reply).toContain("排程推荐：整理 DCF（2026-05-09 15:00）");
-    expect(result.reply).toContain("待确认里的排程推荐可以说“确认第 1 个推荐位”");
+    expect(result.reply).toContain("整理 DCF（2026-05-09 15:00");
+    expect(result.reply).not.toContain("待确认里的排程推荐可以说“确认第 1 个推荐位”");
   });
 
   it("uses tomorrow wording when evening briefing has no events", async () => {

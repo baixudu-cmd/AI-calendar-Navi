@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-PROJECT_ROOT="${MEMORY_DREAM_PROJECT_ROOT:-$HOME/projects/codex-workspaces/minical-agent-main}"
+PROJECT_ROOT="${MEMORY_DREAM_PROJECT_ROOT:-${0:A:h:h}}"
 
 if [ -f "$PROJECT_ROOT/.env.proactive" ]; then
   set -a

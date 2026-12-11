@@ -35,7 +35,7 @@ describe("Feishu calendar client", () => {
 
     expect(result).toEqual({
       ok: true,
-      data: { id: "evt_1", title: "见张总", start: "2026-05-09 15:00", end: "2026-05-09 16:00" },
+      data: { id: "evt_1", title: "见张总", start: "2026-05-09 15:00", end: "2026-05-09 16:00", busy: true },
     });
     expect(requests[0]).toMatchObject({
       method: "POST",
@@ -86,6 +86,7 @@ describe("Feishu calendar client", () => {
         start: "2026-06-01 09:00",
         end: "2026-06-01 10:00",
         recurrence: "FREQ=DAILY;INTERVAL=1",
+        busy: true,
       },
     });
     expect(requests[0]?.body).toMatchObject({
@@ -141,7 +142,8 @@ describe("Feishu calendar client", () => {
     });
   });
 
-  it("does not report create success when attendee sync fails", async () => {
+  it("preserves created facts with a warning when attendee sync fails", async () => {
+    let createCalls = 0, attendeeCalls = 0;
     const client = createFeishuCalendarClient({
       config: {
         appId: "app",
@@ -153,7 +155,8 @@ describe("Feishu calendar client", () => {
       tenantAccessToken: "token",
       transport: {
         request: async (request) => {
-          if (request.path.endsWith("/attendees")) return { status: 404, body: { code: 193001, msg: "event not found" } };
+          if (request.path.endsWith("/attendees")) { attendeeCalls++; return { status: 404, body: { code: 193001, msg: "event not found" } }; }
+          createCalls++;
           return {
             status: 200,
             body: {
@@ -171,11 +174,13 @@ describe("Feishu calendar client", () => {
       },
     });
 
-    await expect(client.createEvent({ title: "未同步会议", date: "2026-05-09", startTime: "15:00" })).resolves.toEqual({
-      ok: false,
-      code: "not_found",
-      message: "飞书日历已创建，但同步到个人日历失败：飞书日历事件不存在。",
+    await expect(client.createEvent({ title: "未同步会议", date: "2026-05-09", startTime: "15:00" })).resolves.toMatchObject({
+      ok: true,
+      data: { id: "evt_orphan", title: "未同步会议", start: "2026-05-09 15:00" },
+      postWriteWarning: "日程已创建，但个人日历同步未完成，请先核对；不要重复创建。",
     });
+    expect(createCalls).toBe(1);
+    expect(attendeeCalls).toBe(1);
   });
 
   it("lists events through injected transport", async () => {
@@ -191,11 +196,13 @@ describe("Feishu calendar client", () => {
             body: {
               code: 0,
               data: {
+                has_more: false,
                 items: [
                   {
                     event_id: "evt_1",
                     summary: "见张总",
                     start_time: { timestamp: "1778310000", timezone: "Asia/Shanghai" },
+                  end_time: { timestamp: "1778313600", timezone: "Asia/Shanghai" },
                   },
                 ],
               },
@@ -207,11 +214,11 @@ describe("Feishu calendar client", () => {
 
     const result = await client.listEvents({ date: "2026-05-09" });
 
-    expect(result).toEqual({ ok: true, data: [{ id: "evt_1", title: "见张总", start: "2026-05-09 15:00", end: undefined }] });
+    expect(result).toEqual({ ok: true, data: [{ id: "evt_1", title: "见张总", start: "2026-05-09 15:00", end: "2026-05-09 16:00", busy: true }] });
     expect(requests[0]).toMatchObject({
       method: "GET",
       path: "/open-apis/calendar/v4/calendars/primary/events",
-      query: { start_time: "1778256000", end_time: "1778342399" },
+      query: { anchor_time: "1778256000", page_size: "500" },
     });
   });
 
@@ -225,23 +232,27 @@ describe("Feishu calendar client", () => {
           body: {
             code: 0,
             data: {
+              has_more: false,
               items: [
                 {
                   event_id: "evt_active",
                   summary: "有效日程",
                   start_time: { timestamp: "1778310000", timezone: "Asia/Shanghai" },
+                  end_time: { timestamp: "1778313600", timezone: "Asia/Shanghai" },
                 },
                 {
                   event_id: "evt_deleted",
                   summary: "已删除日程",
                   status: "deleted",
                   start_time: { timestamp: "1778310000", timezone: "Asia/Shanghai" },
+                  end_time: { timestamp: "1778313600", timezone: "Asia/Shanghai" },
                 },
                 {
                   event_id: "evt_cancelled",
                   summary: "已取消日程",
                   status: "cancelled",
                   start_time: { timestamp: "1778310000", timezone: "Asia/Shanghai" },
+                  end_time: { timestamp: "1778313600", timezone: "Asia/Shanghai" },
                 },
               ],
             },
@@ -252,7 +263,7 @@ describe("Feishu calendar client", () => {
 
     await expect(client.listEvents({ date: "2026-05-09" })).resolves.toEqual({
       ok: true,
-      data: [{ id: "evt_active", title: "有效日程", start: "2026-05-09 15:00", end: undefined }],
+      data: [{ id: "evt_active", title: "有效日程", start: "2026-05-09 15:00", end: "2026-05-09 16:00", busy: true }],
     });
   });
 
@@ -283,7 +294,7 @@ describe("Feishu calendar client", () => {
 
     const result = await client.updateEvent({ eventId: "evt_1", patch: { title: "改后" } });
 
-    expect(result).toEqual({ ok: true, data: { id: "evt_1", title: "改后", start: "2026-05-09 16:30", end: undefined } });
+    expect(result).toEqual({ ok: true, data: { id: "evt_1", title: "改后", start: "2026-05-09 16:30", end: undefined, busy: true } });
     expect(requests[0]).toMatchObject({
       method: "PATCH",
       path: "/open-apis/calendar/v4/calendars/primary/events/evt_1",

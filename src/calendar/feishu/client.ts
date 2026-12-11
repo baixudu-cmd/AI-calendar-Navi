@@ -1,5 +1,11 @@
+// 列表按官方 anchor_time 分页并查询真实实例，保留原写入和 tenant 身份。
+// 官方 list：page_size 合法范围50–1000、默认500；instances 保留50，未根据非官方材料提高。
+// https://open.feishu.cn/document/server-docs/calendar-v4/calendar-event/list
+// https://open.feishu.cn/document/calendar-v4/calendar-event/instances
+// 读取预算：每端点最多20页、整次最多100请求/2000条；任何超限或截断都明确失败。
 // 飞书日历客户端。这里只通过注入式 transport 执行请求，方便 fake 测试和后续替换真实 HTTP。
 
+import { calendarEventInterval, calendarIntervalsOverlap } from "../time-interval.js";
 import { mapCreateEventPayload, mapListEventsQuery, mapUpdateEventPayload } from "./mapper.js";
 import type {
   CreateFeishuCalendarClientInput,
@@ -8,9 +14,12 @@ import type {
   FeishuCalendarEvent,
   FeishuResult,
   FeishuTransportRequest,
+  ListEventsInput,
 } from "./types.js";
 
 const DELETE_RATE_LIMIT_RETRY_DELAY_MS = 250;
+const MASTER_PAGE_SIZE = 500, INSTANCE_PAGE_SIZE = 50, MAX_READ_PAGES = 20, MAX_READ_REQUESTS = 100, MAX_READ_ITEMS = 2000;
+type ReadBudget = { requests: number; items: number };
 
 // 创建飞书日历 client，调用方决定传 fake transport 还是真实 transport。
 export function createFeishuCalendarClient(input: CreateFeishuCalendarClientInput): FeishuCalendarClient {
@@ -30,7 +39,8 @@ export function createFeishuCalendarClient(input: CreateFeishuCalendarClientInpu
       if (!created.ok) return created;
 
       const attendeeResult = await addDefaultAttendee(input, basePath, created.data.id);
-      if (!attendeeResult.ok) return attendeeResult;
+      // 事件已经创建，后续同步失败不能抹掉写入事实，更不能触发第二次创建。
+      if (!attendeeResult.ok) return { ...created, postWriteWarning: "日程已创建，但个人日历同步未完成，请先核对；不要重复创建。" };
 
       return created;
     },
@@ -38,6 +48,8 @@ export function createFeishuCalendarClient(input: CreateFeishuCalendarClientInpu
     async listEvents(listInput) {
       const configError = validateConfig(input);
       if (configError) return configError;
+
+      if (listInput.date || listInput.range) return requestRangeEvents(input, basePath, listInput);
 
       return requestFeishuList(input, {
         method: "GET",
@@ -123,18 +135,99 @@ async function requestFeishu(
   return { ok: true, data: event };
 }
 
-// 执行列表请求，并把飞书列表结果转成统一事件数组。
-async function requestFeishuList(
-  input: CreateFeishuCalendarClientInput,
-  request: FeishuTransportRequest,
-): Promise<FeishuResult<FeishuCalendarEvent[]>> {
-  const response = await send(input, request);
-  if (!response.ok) return response;
+// 无范围查询保留原路径；共享有界分页保护，不在本地展开重复规则。
+async function requestFeishuList(input: CreateFeishuCalendarClientInput, request: FeishuTransportRequest): Promise<FeishuResult<FeishuCalendarEvent[]>> {
+  const result = await requestEventPages(input, request, { requests: 0, items: 0 }, false);
+  if (!result.ok) return result;
+  const page = readValidatedEvents({ code: 0, data: { items: result.data } });
+  return page.ok ? { ok: true, data: page.events } : page;
+}
 
-  const apiError = normalizeApiError(response.data.status, response.data.body);
-  if (apiError) return apiError;
+// 官方 list 的日期区间模式不能分页；anchor_time 拉全母项，再由 instances 返回真实实例。
+// https://open.feishu.cn/document/server-docs/calendar-v4/calendar-event/list
+// https://open.feishu.cn/document/calendar-v4/calendar-event/instances
+async function requestRangeEvents(input: CreateFeishuCalendarClientInput, basePath: string, listInput: ListEventsInput): Promise<FeishuResult<FeishuCalendarEvent[]>> {
+  const range = mapListEventsQuery(listInput), start = Number(range.start_time), end = Number(range.end_time);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end - start > 730 * 86400) return incompleteList("飞书日历查询范围无效或超过实例查询上限，请缩小范围。");
+  let window;
+  try { window = calendarEventInterval({ start: formatTimestamp(String(start), input.config.timezone), end: formatTimestamp(String(end + 1), input.config.timezone) }); }
+  catch { return incompleteList(); }
+  if (!window) return incompleteList();
+  const budget = { requests: 0, items: 0 };
+  const masters = await requestEventPages(input, { method: "GET", path: basePath, query: { anchor_time: range.start_time, page_size: String(MASTER_PAGE_SIZE) }, tenantAccessToken: input.tenantAccessToken }, budget, true);
+  if (!masters.ok) return masters;
+  const cancelled = new Set<string>(), originals = new Map<string, Record<string, unknown>>(), output = new Map<string, Record<string, unknown>>();
+  for (const item of masters.data) {
+    const id = readString(item.event_id) || readString(item.id);
+    if (!id.trim()) return incompleteList();
+    if (!isActiveEvent(item)) cancelled.add(id);
+    else originals.set(id, item);
+  }
+  for (const [id, item] of originals) {
+    if (cancelled.has(id)) continue;
+    let master: FeishuCalendarEvent;
+    try { master = normalizedRangeEvent(item, input.config.timezone); } catch { return incompleteList(); }
+    if (!master.recurrence) { output.set(id, { ...output.get(id), ...item }); continue; }
+    const instances = await requestEventPages(input, { method: "GET", path: basePath + "/" + encodeURIComponent(id) + "/instances", query: { ...range, page_size: String(INSTANCE_PAGE_SIZE) }, tenantAccessToken: input.tenantAccessToken }, budget, true);
+    if (!instances.ok) return instances;
+    for (const instance of instances.data) {
+      const instanceId = readString(instance.event_id) || readString(instance.id);
+      if (!instanceId.trim()) return incompleteList();
+      if (!isActiveEvent(instance)) { cancelled.add(instanceId); continue; }
+      // 实例时刻必须来自 instances，不能继承母项首实例的时间。
+      if (!isRecord(instance.start_time) || !isRecord(instance.end_time)) return incompleteList();
+      const exception = originals.get(instanceId);
+      output.set(instanceId, { ...item, ...instance, ...(exception && !readString(exception.recurrence) ? exception : {}), event_id: instanceId, recurrence: undefined });
+    }
+  }
+  const events: FeishuCalendarEvent[] = [];
+  for (const [id, raw] of output) {
+    if (cancelled.has(id)) continue;
+    let event: FeishuCalendarEvent;
+    try { event = normalizedRangeEvent(raw, input.config.timezone); } catch { return incompleteList(); }
+    const interval = calendarEventInterval(event);
+    if (interval && calendarIntervalsOverlap(window, interval)) events.push(event);
+  }
+  return { ok: true, data: events };
+}
 
-  return { ok: true, data: readEvents(response.data.body).filter(isActiveEvent).map(normalizeEvent) };
+// 统一按工作区时区比较真实实例，输出保留可用于后续修改的实例 ID。
+function normalizedRangeEvent(raw: Record<string, unknown>, timezone: string): FeishuCalendarEvent {
+  const normalized = { ...raw };
+  for (const key of ["start_time", "end_time"]) if (isRecord(raw[key]) && readString(raw[key].timestamp)) normalized[key] = { ...raw[key], timezone };
+  const event = normalizeEvent(normalized);
+  if (!event.id.trim() || !event.title.trim() || !event.start || !event.end || !calendarEventInterval(event)) throw new Error("飞书日程事实无效");
+  return event;
+}
+
+// 页数、总请求数和记录数都有上限，任何截断或分页异常均返回失败而非空日历。
+async function requestEventPages(input: CreateFeishuCalendarClientInput, request: FeishuTransportRequest, budget: ReadBudget, strict: boolean): Promise<FeishuResult<Record<string, unknown>[]>> {
+  const items: Record<string, unknown>[] = [], seenTokens = new Set<string>();
+  let nextRequest = request;
+  for (let page = 0; page < MAX_READ_PAGES; page++) {
+    if (++budget.requests > MAX_READ_REQUESTS) return incompleteList("日程查询请求过多，无法确认结果完整，请缩小范围。");
+    const response = await send(input, nextRequest);
+    if (!response.ok) return response;
+    const apiError = normalizeApiError(response.data.status, response.data.body);
+    if (apiError) return apiError;
+    const body = response.data.body;
+    if (!isRecord(body) || readApiCode(body) !== 0 || !isRecord(body.data) || !Array.isArray(body.data.items)) return incompleteList();
+    const data = body.data, pageItems = body.data.items;
+    if (strict ? typeof data.has_more !== "boolean" : data.has_more !== undefined && typeof data.has_more !== "boolean") return incompleteList();
+    if (pageItems.length > Number(request.query?.page_size || MASTER_PAGE_SIZE) || (budget.items += pageItems.length) > MAX_READ_ITEMS) return incompleteList("日程查询超过容量上限，无法确认结果完整，请缩小范围。");
+    for (const item of pageItems) { if (!isRecord(item)) return incompleteList(); items.push(item); }
+    if (data.has_more !== true) return { ok: true, data: items };
+    const token = readString(data.page_token);
+    if (!token.trim() || seenTokens.has(token)) return incompleteList("飞书日历分页令牌缺失或重复，无法确认查询结果完整。");
+    seenTokens.add(token);
+    nextRequest = { ...request, query: { ...request.query, page_token: token } };
+  }
+  return incompleteList("日程查询超过分页上限，无法确认结果完整，请缩小范围。");
+}
+
+// 固定完整性错误，调用方不能把已拿到的部分记录当作全部忙闲。
+function incompleteList(message = "飞书日历列表不完整或时间无效，暂时无法确认忙闲；尚未继续写入。"): Extract<FeishuResult<never>, { ok: false }> {
+  return { ok: false, code: "invalid_response", message };
 }
 
 // 执行删除请求；飞书删除成功不返回完整事件，所以用调用方传入的事件 ID 作为结果。
@@ -193,6 +286,11 @@ function validateConfig(input: CreateFeishuCalendarClientInput): FeishuResult<ne
 function normalizeApiError(status: number, body: unknown): FeishuResult<never> | null {
   const code = readApiCode(body);
 
+  // 网关故障或请求超时不能证明供应商没有受理写入；调用方须保留未知结果而非自动重放。
+  if (status === 408 || (status >= 500 && status < 600)) {
+    return { ok: false, code: "network_error", message: `飞书日历请求结果未能确认（HTTP ${status}），请先核对实际日历。` };
+  }
+
   if (status === 404) {
     return { ok: false, code: "not_found", message: "飞书日历事件不存在。" };
   }
@@ -212,8 +310,9 @@ function normalizeEvent(value: unknown): FeishuCalendarEvent {
     title: readString(event.summary) || readString(event.title),
     start: readEventTime(event.start_time),
     end: readEventTime(event.end_time) || undefined,
-    ...(isRecord(event.location) && readString(event.location.name) ? { location: readString(event.location.name) } : {}),
-    ...(readString(event.description) ? { notes: readString(event.description) } : {}),
+    busy: event.free_busy_status !== "free",
+    ...(isRecord(event.location) && typeof event.location.name === "string" ? { location: event.location.name } : {}),
+    ...(typeof event.description === "string" ? { notes: event.description } : {}),
     ...(readString(event.recurrence) ? { recurrence: readString(event.recurrence) } : {}),
   };
 }
@@ -224,17 +323,28 @@ function readEvent(body: unknown): unknown {
   return body.data.event;
 }
 
-// 从飞书查询响应中读取事件列表。
-function readEvents(body: unknown): unknown[] {
-  if (!isRecord(body) || !isRecord(body.data) || !Array.isArray(body.data.items)) return [];
-  return body.data.items;
+// 非法根结构、分页标记或活跃事件必须报错，不能被当作空日历。
+function readValidatedEvents(body: unknown): { ok: true; events: FeishuCalendarEvent[] } | Extract<FeishuResult<never>, { ok: false }> {
+  const failure = { ok: false as const, code: "invalid_response" as const, message: "飞书日历列表不完整或时间无效，暂时无法确认忙闲；尚未继续写入。" };
+  if (!isRecord(body) || readApiCode(body) !== 0 || !isRecord(body.data) || !Array.isArray(body.data.items)) return failure;
+  if (body.data.has_more !== undefined && typeof body.data.has_more !== "boolean") return failure;
+  const events: FeishuCalendarEvent[] = [];
+  for (const item of body.data.items) {
+    if (!isRecord(item)) return failure;
+    if (!isActiveEvent(item)) continue;
+    let event: FeishuCalendarEvent;
+    try { event = normalizeEvent(item); } catch { return failure; }
+    if (!event.id.trim() || !event.start || !event.end || !calendarEventInterval(event)) return failure;
+    events.push(event);
+  }
+  return { ok: true, events };
 }
 
 // 飞书列表里可能短暂返回已删除事件，业务层不应再把它当成可操作日程。
 function isActiveEvent(value: unknown): boolean {
   if (!isRecord(value)) return true;
   const status = readString(value.status).toLowerCase();
-  return !["deleted", "cancelled"].includes(status);
+  return !["deleted", "cancelled", "canceled"].includes(status);
 }
 
 // 清理流程里重复删除已删事件应视为幂等成功。

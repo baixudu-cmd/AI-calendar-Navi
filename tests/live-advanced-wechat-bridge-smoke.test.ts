@@ -37,8 +37,37 @@ describe("advanced WeChat bridge smoke", () => {
     });
 
     expect(result.ok).toBe(false);
-    expect(result.summary).toEqual({ total: 4, passed: 0, failed: 4 });
+    expect(result.summary).toEqual({ total: 1, passed: 0, failed: 1 });
+    expect(result.steps).toHaveLength(1);
     expect(result.failures[0]).toMatchObject({ family: "bridge_output" });
+  });
+
+  it.each([0, 1, 2])("stops after step %s fails without sending later commands", async (failedIndex) => {
+    const sent: string[] = [];
+    const result = await runAdvancedWechatBridgeSmoke({
+      dispatch: async (input) => {
+        sent.push(input.text);
+        if (sent.length === failedIndex + 1) throw new Error("dispatch failed");
+        return `actionType=${input.expectedAction}`;
+      },
+    });
+
+    expect(sent).toHaveLength(failedIndex + 1);
+    expect(sent).not.toContain("确认删除");
+    expect(result.summary).toEqual({ total: failedIndex + 1, passed: failedIndex, failed: 1 });
+  });
+
+  it("stops before delete when creation returns the wrong action", async () => {
+    const sent: string[] = [];
+    const result = await runAdvancedWechatBridgeSmoke({
+      dispatch: async (input) => {
+        sent.push(input.text);
+        return `actionType=${sent.length === 2 ? "clarify" : input.expectedAction}`;
+      },
+    });
+
+    expect(sent).toEqual(["明天约张总开会", "上午10点"]);
+    expect(result.summary).toEqual({ total: 2, passed: 1, failed: 1 });
   });
 
   it("parses actionType from diagnostic output only", () => {

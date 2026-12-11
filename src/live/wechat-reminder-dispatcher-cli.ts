@@ -35,6 +35,9 @@ const result = await dispatchDueWechatReminders({
 });
 const status = await inspectWechatReminderStatus({ store, now });
 
+// 循环空闲时保持安静，发送、到期任务及任何失败仍输出状态。
+if (process.env.WECHAT_REMINDER_QUIET_IDLE === "1" && result.ok && status.ok && result.sent === 0 && result.failed === 0 && status.due === 0 && status.failed === 0) process.exit();
+
 console.log(`WeChat reminder dispatcher: ${result.ok ? "ok" : "failed"}`);
 console.log(`mode=${delivery.mode}`);
 console.log(`sent=${result.sent}`);

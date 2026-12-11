@@ -1,5 +1,6 @@
 // 进阶真实压测 runner：用真实模型和 fake calendar 验证状态链路，不写飞书。
 
+import {calendarEventInterval} from "../calendar/time-interval.js";
 import { handleCalendarAgentRequest } from "../agent-api/index.js";
 import type { CalendarAdapter } from "../calendar/action-executor.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
@@ -324,7 +325,7 @@ function createFakeAdvancedCalendar(seedEvents: AdvancedSeedEvent[]): { adapter:
   return {
     adapter: {
       async createEvent(event) {
-        const created = toStoredEvent({ id: `evt_${events.length + 1}`, title: event.title, date: event.date, startTime: event.startTime });
+        const created = toStoredEvent({ id: `evt_${events.length + 1}`, ...event });
         events.push(created);
         return { ok: true, data: toFeishuEvent(created) };
       },
@@ -355,18 +356,23 @@ function createFakeAdvancedCalendar(seedEvents: AdvancedSeedEvent[]): { adapter:
   };
 }
 
-type StoredEvent = AdvancedSeedEvent;
+type StoredEvent = AdvancedSeedEvent & {endDate?:string;endTime?:string};
 
-function toStoredEvent(event: AdvancedSeedEvent): StoredEvent {
-  return { id: event.id, title: event.title, date: event.date, startTime: event.startTime };
+function toStoredEvent(event: AdvancedSeedEvent & {endDate?:string;endTime?:string}): StoredEvent {
+  const interval=calendarEventInterval({start:event.date+" "+event.startTime,end:event.endTime?(event.endDate||event.date)+" "+event.endTime:undefined});
+  if(!interval)throw new Error("合成日程时间无效");
+  const end=new Date(interval.endMinute*60000).toISOString();
+  return { ...event,endDate:end.slice(0,10),endTime:end.slice(11,16) };
 }
 
 function toFeishuEvent(event: StoredEvent): FeishuCalendarEvent {
-  return { id: event.id, title: event.title, start: `${event.date} ${event.startTime}` };
+  return { id: event.id, title: event.title, start: `${event.date} ${event.startTime}`,end:`${event.endDate||event.date} ${event.endTime}` };
 }
 
 function applyPatch(event: StoredEvent, patch: Partial<EventDraft>) {
   if (patch.title) event.title = patch.title;
   if (patch.date) event.date = patch.date;
   if (patch.startTime) event.startTime = patch.startTime;
+  if (patch.endDate) event.endDate=patch.endDate;
+  if (patch.endTime) event.endTime=patch.endTime;
 }

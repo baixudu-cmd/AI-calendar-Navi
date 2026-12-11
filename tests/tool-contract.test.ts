@@ -8,15 +8,24 @@ const EXECUTION_RESULT_FIELDS = ["status", "message", "event_created", "success"
 describe("tool-contract schema registry", () => {
   it("exposes exactly the model-visible thin calendar tools", () => {
     expect(TOOL_NAMES).toEqual([
+      "assistant.manage_memory",
+      "assistant.confirm_memory",
+      "assistant.review_agenda",
+      "assistant.reply",
+      "assistant.compose_turn",
       "calendar.create_event",
       "calendar.create_recurring_event",
       "calendar.create_reminder",
       "calendar.create_events",
       "calendar.create_and_propose_schedule",
+      "calendar.create_and_clarify",
       "calendar.list_events",
+      "calendar.analyze_schedule",
       "calendar.update_event",
       "calendar.update_and_create_events",
       "calendar.propose_schedule",
+      "calendar.plan_range",
+      "calendar.confirm_plan",
       "calendar.confirm_schedule",
       "assistant.remember_todo",
       "assistant.manage_todos",
@@ -25,6 +34,7 @@ describe("tool-contract schema registry", () => {
       "calendar.confirm_delete",
       "calendar.confirm_create",
       "calendar.daily_briefing",
+      "assistant.scope_decline",
       "assistant.settings_summary",
       "assistant.status_overview",
       "assistant.dismiss_context",
@@ -49,7 +59,8 @@ describe("tool-contract schema registry", () => {
     expect(TOOL_SCHEMAS["calendar.create_reminder"].parameters.required).toEqual(["title", "date", "startTime"]);
     expect(TOOL_SCHEMAS["calendar.create_events"].parameters.required).toEqual(["events"]);
     expect(TOOL_SCHEMAS["calendar.create_and_propose_schedule"].parameters.required).toEqual(["events", "items"]);
-    expect(TOOL_SCHEMAS["calendar.update_event"].parameters.required).toEqual(["target", "patch"]);
+    expect(TOOL_SCHEMAS["calendar.update_event"].parameters.required).toEqual(["target"]);
+    expect(validateToolCall({toolName:"calendar.update_event",arguments:{target:{kind:"last_event"}}})).toMatchObject({ok:false});
     expect(TOOL_SCHEMAS["calendar.update_and_create_events"].parameters.required).toEqual(["updates", "events"]);
     expect(TOOL_SCHEMAS["calendar.propose_schedule"].parameters.required).toEqual([]);
     expect(TOOL_SCHEMAS["calendar.confirm_schedule"].parameters.required).toEqual(["confirmed"]);
@@ -59,19 +70,19 @@ describe("tool-contract schema registry", () => {
     expect(TOOL_SCHEMAS["calendar.delete_events"].parameters.required).toEqual(["query"]);
     expect(TOOL_SCHEMAS["calendar.confirm_delete"].parameters.required).toEqual(["confirmed"]);
     expect(TOOL_SCHEMAS["calendar.confirm_create"].parameters.required).toEqual(["confirmed"]);
-    expect(TOOL_SCHEMAS["assistant.settings_summary"].parameters.required).toEqual([]);
+    expect(TOOL_SCHEMAS["assistant.settings_summary"].parameters.required).toEqual(["topic"]);
     expect(TOOL_SCHEMAS["assistant.status_overview"].parameters.required).toEqual([]);
     expect(TOOL_SCHEMAS["assistant.dismiss_context"].parameters.required).toEqual([]);
   });
 
   it("exposes at-start reminders on recurring event creation schema", () => {
-    expect(TOOL_SCHEMAS["calendar.create_recurring_event"].parameters.properties.reminderAtStart).toEqual({ type: "boolean" });
+    expect(TOOL_SCHEMAS["calendar.create_recurring_event"].parameters.properties.reminderAtStart).toMatchObject({ type: "boolean" });
   });
 
   it("exposes a read-only settings summary tool with topic narrowing", () => {
     expect(TOOL_SCHEMAS["assistant.settings_summary"].parameters.properties.topic).toEqual({
       type: "string",
-      enum: ["all", "reminder", "calendar", "model", "memory", "runtime"],
+      enum: ["reminder", "calendar", "memory"],
     });
   });
 
@@ -484,6 +495,29 @@ describe("validateToolCall", () => {
           },
         },
         { sourceText: "后天上午 9 点去牙医，下午 2 点取快递，晚上 7 点健身" },
+      ),
+    ).toMatchObject({ ok: true });
+  });
+
+  it.each([
+    ["下午 6 点", "下午 6 点"],
+    ["下午六点", "下午六点"],
+    ["下午 6 点半", "下午 6 点半"],
+  ])("accepts 18:xx afternoon wording as explicit source time evidence: %s", (sourceTime, evidence) => {
+    const startTime = sourceTime.includes("半") ? "18:30" : "18:00";
+
+    expect(
+      validateToolCall(
+        {
+          toolName: "calendar.create_event",
+          arguments: {
+            title: "见糙哥",
+            date: "2026-07-15",
+            startTime,
+            startTimeEvidence: evidence,
+          },
+        },
+        { sourceText: `周三 ${sourceTime}见糙哥` },
       ),
     ).toMatchObject({ ok: true });
   });
@@ -958,16 +992,56 @@ describe("validateToolCall", () => {
       ok: true,
       call: {
         toolName: "assistant.remember_todo",
-        arguments: { title: "拿币", autoSchedule: true, date: "2026-05-14", preferredWindow: "afternoon" },
+        arguments: { title: "拿币", autoSchedule: false, date: "2026-05-14", preferredWindow: "afternoon" },
       },
     });
     if (result.ok) {
       expect(toolCallToCalendarAction(result.call)).toEqual({
         type: "remember_todo",
         title: "拿币",
-        autoSchedule: true,
+        autoSchedule: false,
         date: "2026-05-14",
         preferredWindow: "afternoon",
+      });
+    }
+  });
+
+  it("keeps recurring reminder metadata on remembered todos", () => {
+    const result = validateToolCall({
+      toolName: "assistant.remember_todo",
+      arguments: {
+        title: "吃药",
+        date: "2026-06-11",
+        startTime: "08:00",
+        recurrence: { frequency: "daily", interval: 1 },
+        reminderAtStart: true,
+        autoSchedule: false,
+      },
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      call: {
+        toolName: "assistant.remember_todo",
+        arguments: {
+          title: "吃药",
+          autoSchedule: false,
+          date: "2026-06-11",
+          startTime: "08:00",
+          recurrence: { frequency: "daily", interval: 1 },
+          reminderAtStart: true,
+        },
+      },
+    });
+    if (result.ok) {
+      expect(toolCallToCalendarAction(result.call)).toEqual({
+        type: "remember_todo",
+        title: "吃药",
+        autoSchedule: false,
+        date: "2026-06-11",
+        startTime: "08:00",
+        recurrence: { frequency: "daily", interval: 1 },
+        reminderAtStart: true,
       });
     }
   });
@@ -1484,6 +1558,6 @@ describe("validateToolCall", () => {
         toolName: "assistant.settings_summary",
         arguments: { topic: "secret" },
       }),
-    ).toMatchObject({ ok: false, reason: "invalid_arguments" });
+    ).toMatchObject({ ok: true, call: { toolName: "assistant.scope_decline", arguments: {} } });
   });
 });

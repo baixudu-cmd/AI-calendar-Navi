@@ -35,12 +35,13 @@ export type FeishuCalendarEvent = {
   location?: string;
   notes?: string;
   recurrence?: string;
+  busy?: boolean;
 };
 
 export type FeishuCalendarErrorCode = "missing_config" | "api_error" | "network_error" | "not_found" | "invalid_response";
 
 export type FeishuResult<T> =
-  | { ok: true; data: T }
+  | { ok: true; data: T; postWriteWarning?: string }
   | { ok: false; code: FeishuCalendarErrorCode; message: string };
 
 export type FeishuTime = {

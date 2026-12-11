@@ -43,12 +43,11 @@ export function normalizeClarifyRepairResponse(content: string, fallbackDraft: P
   if (parsed.value.status === "missing_time") {
     const missing = Array.isArray(parsed.value.missing) ? parsed.value.missing : [];
     const allowedMissing = missing.filter((item) => item === "date" || item === "startTime");
-    const hasInvalidMissing = allowedMissing.length !== missing.length;
     if (allowedMissing.length === 0) return { ok: false, message: "这个日程缺少日期或开始时间。" };
     const createDraft = normalizePartialDraft({ ...fallbackDraft, ...(isRecord(parsed.value.draft) ? parsed.value.draft : {}) });
     return {
       ok: false,
-      message: hasInvalidMissing ? buildMissingTimeQuestion(allowedMissing) : readTrimmedString(parsed.value.question) || buildMissingTimeQuestion(allowedMissing),
+      message: buildMissingTimeQuestion(allowedMissing),
       missing: allowedMissing,
       ...(Object.keys(createDraft).length > 0 ? { createDraft } : {}),
     };
@@ -87,6 +86,7 @@ export function createClarifyRepairRequestOptions(): Record<string, unknown> {
                 date: { type: "string" },
                 startTime: { type: "string" },
                 endTime: { type: "string" },
+                endDate: { type: "string" },
                 location: { type: "string" },
                 notes: { type: "string" },
                 reminderMinutes: {
@@ -108,6 +108,7 @@ export function createClarifyRepairRequestOptions(): Record<string, unknown> {
                 date: { type: "string" },
                 startTime: { type: "string" },
                 endTime: { type: "string" },
+                endDate: { type: "string" },
                 location: { type: "string" },
                 notes: { type: "string" },
                 reminderMinutes: {
@@ -132,9 +133,9 @@ function buildClarifyRepairMessages(input: ClarifyEventDraftRepairInput): Clarif
       content: [
         "你只负责把用户当前消息整理成一个日程草稿，不负责选择工具、不负责判断是否删除或修改。",
         "如果用户已经给出明确日期和开始时间，输出 status=complete，并从原文总结一个简短 title；title 不能作为缺失字段。",
-        "如果已有 createDraft，优先保留其中的 date、startTime、endTime、location、reminderMinutes。",
+        "如果已有 createDraft，优先保留其中的 date、startTime、endTime、endDate、location、reminderMinutes。",
         "不要追问类型、会议类型、提醒类型或题型；类型不影响执行。",
-        "如果用户说“今天3点”这类中文裸小时，结合 now 选择今天接下来最自然的时间；例如当前已过上午 3 点时，今天3点应理解为 15:00。",
+        "用户只说 3 点、8 点这类裸小时，按字面输出 03:00、08:00；只有用户明确说下午、晚上、今晚等时段才换算，不要按当前时间猜测上午或下午。",
         "date 必须是 YYYY-MM-DD，时间必须是 HH:mm。今天、明天等相对日期按 currentDate 和 timezone 转换。",
         "只有缺日期或开始时间时，才输出 status=missing_time、missing、一个最短追问，以及已经能确定的 draft；missing 只能包含 date 或 startTime，draft 必须包含你从原文总结的 title。",
         "输出外形：完整日程为 {\"status\":\"complete\",\"event\":{\"title\":\"...\",\"date\":\"YYYY-MM-DD\",\"startTime\":\"HH:mm\"}}；缺时间为 {\"status\":\"missing_time\",\"missing\":[\"startTime\"],\"question\":\"这个日程几点开始？\",\"draft\":{\"title\":\"...\",\"date\":\"YYYY-MM-DD\"}}。",
@@ -185,12 +186,14 @@ function normalizePartialDraft(value: Record<string, unknown>): Partial<EventDra
   const date = readTrimmedString(value.date);
   const startTime = readTrimmedString(value.startTime);
   const endTime = readTrimmedString(value.endTime);
+  const endDate = readTrimmedString(value.endDate);
   const location = readTrimmedString(value.location);
   const notes = readTrimmedString(value.notes);
   if (title) draft.title = title;
   if (date) draft.date = date;
   if (startTime) draft.startTime = startTime;
   if (endTime) draft.endTime = endTime;
+  if (endDate) draft.endDate = endDate;
   if (location) draft.location = location;
   if (notes) draft.notes = notes;
   if (typeof value.reminderMinutes === "number" || Array.isArray(value.reminderMinutes)) {

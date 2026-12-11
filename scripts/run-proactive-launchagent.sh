@@ -1,9 +1,9 @@
 #!/bin/zsh
-# P6.5 主动消息定时任务 runner：只设置运行门禁，然后调用新版 proactive briefing CLI。
+# 主动消息定时任务 runner：设置运行门禁，优先执行编译后的现有 CLI。
 
 set -euo pipefail
 
-PROJECT_ROOT="${PROACTIVE_PROJECT_ROOT:-$HOME/projects/codex-workspaces/minical-agent-main}"
+PROJECT_ROOT="${PROACTIVE_PROJECT_ROOT:-${0:A:h:h}}"
 MODE="${1:-morning}"
 
 # 读取 Mac mini 本地配置；该文件不提交，用来放微信 target/account 等本机值。
@@ -37,7 +37,7 @@ export WECHAT_REMINDER_STATE_FILE="${WECHAT_REMINDER_STATE_FILE:-$PROJECT_ROOT/s
 export PROACTIVE_OPENCLAW_PATH="${PROACTIVE_OPENCLAW_PATH:-$HOME/.openclaw/bin/openclaw}"
 
 if [ "$MODE" = "reminder" ]; then
-  export PROACTIVE_REMINDER_LEAD_MINUTES="${PROACTIVE_REMINDER_LEAD_MINUTES:-40}"
+  export PROACTIVE_REMINDER_LEAD_MINUTES="${PROACTIVE_REMINDER_LEAD_MINUTES:-45}"
 fi
 
 if [ -z "${PROACTIVE_WECHAT_TARGET:-}" ] || [ -z "${PROACTIVE_WECHAT_ACCOUNT_ID:-}" ]; then
@@ -46,12 +46,28 @@ if [ -z "${PROACTIVE_WECHAT_TARGET:-}" ] || [ -z "${PROACTIVE_WECHAT_ACCOUNT_ID:
 fi
 
 cd "$PROJECT_ROOT"
+NODE_BIN="${PROACTIVE_NODE_PATH:-node}"
+
+# 按入口选择编译文件或开发源码；已存在的编译入口失败时不重跑，避免重复发送。
+prepare_cli() {
+  local entry="$1"
+  if [ -f "dist/runtime/live/$entry.js" ]; then
+    CLI_ARGS=("dist/runtime/live/$entry.js")
+  else
+    CLI_ARGS=(--import tsx "src/live/$entry.ts")
+  fi
+}
+
 if [ "${PROACTIVE_RUNTIME_SKIP_DOCTOR:-0}" != "1" ]; then
-  PROACTIVE_RUNTIME_ENABLE_LIVE=1 npm --silent run live:proactive-runtime-doctor
+  prepare_cli proactive-runtime-doctor-cli
+  PROACTIVE_RUNTIME_ENABLE_LIVE=1 "$NODE_BIN" "${CLI_ARGS[@]}"
 fi
 
 if [ "$MODE" = "reminder" ]; then
-  npm --silent run live:wechat-reminder-dispatcher
+  prepare_cli wechat-reminder-dispatcher-cli
 else
-  npm --silent run live:proactive-briefing
+  prepare_cli proactive-briefing-cli
 fi
+
+# 直接交给 CLI，保留标准输出、错误输出和退出码，不强制终止发送中的任务。
+exec "$NODE_BIN" "${CLI_ARGS[@]}"

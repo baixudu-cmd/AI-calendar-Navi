@@ -1,6 +1,9 @@
 // 本机 shadow HTTP 入口：组装服务端依赖后，只给本机 OpenClaw 调用最小 payload。
 
 import "dotenv/config";
+import {resolve} from "node:path";
+import {createFileConfirmedMemoryStore} from "../confirmed-memory/index.js";
+import {createFileSecretaryProfileSource} from "../secretary-memory/file-source.js";
 import { createLiveFeishuCalendarAdapter } from "../calendar/feishu/live-adapter.js";
 import { createClarifyEventDraftRepairer, createClarifyRepairRequestOptions } from "../clarify-repair/index.js";
 import { loadConfig } from "../config/index.js";
@@ -14,8 +17,9 @@ import { evaluateLiveConfigGate, formatLiveConfigGateReport } from "../live/conf
 import { createFileMemoryDreamStore } from "../memory-dream/index.js";
 import { createLocalAddressFetch } from "../net/local-address-fetch.js";
 import { createFileSeedLiteStore } from "../seed-lite/index.js";
+import {createFileBusinessVocabularySource} from "../secretary-memory/business-vocabulary.js";
 import { loadAppSettings } from "../settings/index.js";
-import { createShortTermStateStore } from "../state/index.js";
+import { createFileInteractionState } from "../state/file-store.js";
 import { createFileWechatReminderStore, DEFAULT_WECHAT_REMINDER_LEAD_MINUTES } from "../wechat-reminder/index.js";
 import { resolveShadowCalendarTarget } from "./shadow-calendar-target.js";
 import { createControlledShadowRoute } from "./controlled-shadow-route.js";
@@ -43,6 +47,17 @@ async function startServerWithLiveDependencies() {
 
   const feishuFetch = createLocalAddressFetch(process.env.NAVI_OUTBOUND_LOCAL_ADDRESS, process.env.NAVI_FEISHU_RESOLVE_IP);
   const modelFetch = createLocalAddressFetch(process.env.NAVI_OUTBOUND_LOCAL_ADDRESS, process.env.NAVI_MODEL_RESOLVE_IP);
+  // 三个模型入口使用相同切换边界；备用模型只接收未成功的模型请求。
+  function createServerModelTransport(input: { requestOptions: Record<string, unknown> }) {
+    return createOpenAICompatibleTransport({
+      baseUrl: config.modelBaseUrl || "",
+      apiKey: config.modelApiKey || "",
+      fetch: modelFetch,
+      requestOptions: input.requestOptions,
+      fallbackModel: process.env.MODEL_FALLBACK_NAME,
+      onFallback: record => console.warn(JSON.stringify(record)),
+    });
+  }
 
   const calendar = await createLiveFeishuCalendarAdapter({
     config: {
@@ -60,16 +75,17 @@ async function startServerWithLiveDependencies() {
     console.log(calendar.message);
     process.exitCode = 1;
   } else {
+    const interaction = await createFileInteractionState(process.env.NAVI_SHORT_TERM_STATE_FILE || appSettings.stateFiles.interaction);
     const route = createControlledShadowRoute({
       expectedSecret: config.wechatEntrySecret || "",
-      state: createShortTermStateStore(),
+      state: interaction.state,
+      saveInteractionState: interaction.save,
+      logRequest: (record) => console.info(JSON.stringify(record)),
       seenMessageIds: new Set<string>(),
       decisionClient: createModelDecisionClient({
         model: config.modelName || "",
-        transport: createOpenAICompatibleTransport({
-          baseUrl: config.modelBaseUrl || "",
-          apiKey: config.modelApiKey || "",
-          fetch: modelFetch,
+        analysisTransport: createServerModelTransport({ requestOptions: {} }),
+        transport: createServerModelTransport({
           requestOptions: createCalendarToolCallRequestOptions(),
         }),
       }),
@@ -77,24 +93,21 @@ async function startServerWithLiveDependencies() {
       now: readShadowRouteNow,
       timezone: config.timezone,
       seedStore: createFileSeedLiteStore(process.env.SEED_LITE_STATE_FILE || appSettings.stateFiles.seedLite),
+      confirmedMemoryStore:appSettings.features.memoryDream?createFileConfirmedMemoryStore({path:resolve(process.env.NAVI_CONFIRMED_MEMORY_FILE||appSettings.stateFiles.confirmedMemory)}):undefined,
+      businessVocabularySource:appSettings.features.memoryDream?createFileBusinessVocabularySource({path:resolve(process.env.NAVI_BUSINESS_VOCABULARY_FILE||appSettings.stateFiles.businessVocabulary)}):undefined,
+      secretaryProfileSource:appSettings.features.memoryDream?createFileSecretaryProfileSource({path:process.env.NAVI_SECRETARY_HISTORY_FILE||appSettings.stateFiles.secretaryHistory,calendar:calendar.data,timezone:config.timezone}):undefined,
       memoryDreamStore: createFileMemoryDreamStore(process.env.MEMORY_DREAM_STATE_FILE || appSettings.stateFiles.memoryDream),
       wechatReminderStore: createFileWechatReminderStore(process.env.WECHAT_REMINDER_STATE_FILE || appSettings.stateFiles.wechatReminder),
       defaultWechatReminderLeadMinutes: readLeadMinutes(process.env.WECHAT_REMINDER_LEAD_MINUTES, appSettings.reminders.wechatLeadMinutes),
       imageDraftParser: createImageDraftParserFromEnv(process.env, {
         model: config.modelName || "",
-        transport: createOpenAICompatibleTransport({
-          baseUrl: config.modelBaseUrl || "",
-          apiKey: config.modelApiKey || "",
-          fetch: modelFetch,
+        transport: createServerModelTransport({
           requestOptions: createImageDraftRequestOptions(),
         }),
       }), // 只有 IMAGE_CAPTURE_ENABLE_DRAFT=1 时才启用图片草稿解析。
       clarifyEventDraftRepairer: createClarifyEventDraftRepairer({
         model: config.modelName || "",
-        transport: createOpenAICompatibleTransport({
-          baseUrl: config.modelBaseUrl || "",
-          apiKey: config.modelApiKey || "",
-          fetch: modelFetch,
+        transport: createServerModelTransport({
           requestOptions: createClarifyRepairRequestOptions(),
         }),
       }),

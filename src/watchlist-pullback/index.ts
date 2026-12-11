@@ -11,24 +11,21 @@ export type AdvanceWatchlistPullbackInput = {
 // 推进过期待安排/待提醒事项的拉回状态：当天最多记一次，两次后自动进入搁置区。
 export async function advanceWatchlistPullback(input: AdvanceWatchlistPullbackInput): Promise<SeedLiteItem[]> {
   if (!input.seedStore || !isDateText(input.today)) return input.seedItems;
-
-  let currentItems = input.seedItems;
-  for (const item of input.seedItems) {
-    if (!shouldAdvancePullback(item, input.today)) continue;
-    if ((item.pullbackCount || 0) >= 2) {
-      currentItems = await input.seedStore.update([item.seedId], { status: "shelved" });
-      continue;
-    }
-    currentItems = await input.seedStore.update([item.seedId], {
-      pullbackCount: (item.pullbackCount || 0) + 1,
-      lastPullbackAt: input.today,
-    });
+  // 判断日期和写回进度必须读取同一份最新快照，不能把用户刚改的事项搁置。
+  if (input.seedStore.updateLatest) {
+    return input.seedStore.updateLatest(items => items.map(item => {
+      if (!shouldAdvancePullback(item, input.today)) return item;
+      if ((item.pullbackCount || 0) >= 2) return { ...item, status: "shelved" };
+      return { ...item, pullbackCount: (item.pullbackCount || 0) + 1, lastPullbackAt: input.today };
+    }));
   }
-
-  return currentItems;
+  // 旧自定义 store 没有原子更新能力时，只展示最新事项，不冒险用旧判断修改它。
+  return input.seedStore.list();
 }
 
 function shouldAdvancePullback(item: SeedLiteItem, today: string): boolean {
+  // 重复事项的起始日期过期不代表整个系列已经过期。
+  if (item.recurrence) return false;
   if (item.status === "shelved") return false;
   if (item.lastPullbackAt === today) return false;
   const targetDate = item.targetDate || parseReminderDate(item.reminderAt);

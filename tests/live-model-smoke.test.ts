@@ -99,7 +99,7 @@ describe("live model contract smoke", () => {
     expect(result).toEqual({
       ok: false,
       reason: "contract_rejected",
-      message: "工具 Schema 未通过：unknown_tool",
+      message: "我没能准确整理这些日程，本次没有写入日历。请核对每场会面的时间和地点后重新提交。",
     });
   });
 

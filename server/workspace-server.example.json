@@ -1,0 +1,7 @@
+{
+  "directory": "/var/lib/navi/workspace",
+  "timezone": "Asia/Shanghai",
+  "host": "127.0.0.1",
+  "port": 37892,
+  "modelTimeoutMs": 45000
+}

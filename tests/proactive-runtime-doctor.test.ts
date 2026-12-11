@@ -71,15 +71,26 @@ describe("proactive runtime doctor", () => {
     expect(result.details).toContain("缺少新版主动 LaunchAgent：com.navi-calendar.proactive-reminder。");
   });
 
+  it("passes when the proactive fallback loop is running and LaunchAgents cannot be loaded", () => {
+    const result = runProactiveRuntimeDoctor({
+      launchctlList: "",
+      openclawCronJobsJson: healthyCron,
+      processList: "vine 73413 /bin/zsh scripts/run-proactive-loop.sh",
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.details).toContain("主动消息 fallback loop 已运行。");
+  });
+
   it("fails when proactive Weixin target casing does not match the context token cache", () => {
     const result = runProactiveRuntimeDoctor({
       launchctlList: healthyLaunchctl,
       openclawCronJobsJson: healthyCron,
       processList: "",
       proactiveWechatAccountId: "106501ee843a-im-bot",
-      proactiveWechatTarget: "o9cq80yspgcctonn6_g9ir3cpcwu@im.wechat",
+      proactiveWechatTarget: "demoaccountcase@im.wechat",
       weixinContextTokensJson: JSON.stringify({
-        "o9cq80ySPgCcTOnn6_g9Ir3CpcWU@im.wechat": "context-token",
+        "DemoAccountCase@im.wechat": "context-token",
       }),
     });
 
@@ -93,9 +104,9 @@ describe("proactive runtime doctor", () => {
       openclawCronJobsJson: healthyCron,
       processList: "",
       proactiveWechatAccountId: "106501ee843a-im-bot",
-      proactiveWechatTarget: "o9cq80ySPgCcTOnn6_g9Ir3CpcWU@im.wechat",
+      proactiveWechatTarget: "DemoAccountCase@im.wechat",
       weixinContextTokensJson: JSON.stringify({
-        "o9cq80ySPgCcTOnn6_g9Ir3CpcWU@im.wechat": "context-token",
+        "DemoAccountCase@im.wechat": "context-token",
       }),
     });
 
@@ -109,9 +120,9 @@ describe("proactive runtime doctor", () => {
       openclawCronJobsJson: healthyCron,
       processList: "",
       proactiveWechatAccountId: "106501ee843a-im-bot",
-      proactiveWechatTarget: "o9cq80ySPgCcTOnn6_g9Ir3CpcWU@im.wechat",
+      proactiveWechatTarget: "DemoAccountCase@im.wechat",
       weixinContextTokensJson: JSON.stringify({
-        "o9cq80ySPgCcTOnn6_g9Ir3CpcWU@im.wechat": "context-token",
+        "DemoAccountCase@im.wechat": "context-token",
       }),
       weixinContextTokensUpdatedAt: "2026-05-19T11:28:12.206Z",
       now: "2026-05-22T00:30:00.000Z",

@@ -2,15 +2,16 @@
 
 import type { EventDraft, RecurrenceRuleDraft } from "../../contract/index.js";
 import type { FeishuCreatePayload, FeishuUpdatePayload, ListEventsInput } from "./types.js";
+import { DEFAULT_EVENT_DURATION_MINUTES } from "../time-interval.js";
 
 const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const CHINA_TIMEZONE_OFFSET = "+08:00";
-const DEFAULT_CREATE_REMINDER_MINUTES = 40;
+const DEFAULT_CREATE_REMINDER_MINUTES = 45;
 
 // 把本地日程草稿转成飞书创建事件 payload。
 export function mapCreateEventPayload(event: EventDraft, timezone = DEFAULT_TIMEZONE): FeishuCreatePayload {
   const startTimestamp = toSecondTimestamp(event.date, event.startTime);
-  const endTimestamp = event.endTime ? toSecondTimestamp(event.date, event.endTime) : addOneHourTimestamp(startTimestamp);
+  const endTimestamp = event.endTime ? toSecondTimestamp(event.endDate || event.date, event.endTime) : addOneHourTimestamp(startTimestamp);
 
   return {
     summary: event.title,
@@ -56,9 +57,9 @@ export function mapUpdateEventPayload(patch: Partial<EventDraft>, timezone = DEF
   return {
     ...(patch.title ? { summary: patch.title } : {}),
     ...(patch.date && patch.startTime ? { start_time: { timestamp: toSecondTimestamp(patch.date, patch.startTime), timezone } } : {}),
-    ...(patch.date && patch.endTime ? { end_time: { timestamp: toSecondTimestamp(patch.date, patch.endTime), timezone } } : {}),
-    ...(patch.location ? { location: { name: patch.location } } : {}),
-    ...(patch.notes ? { description: patch.notes } : {}),
+    ...(patch.date && patch.endTime ? { end_time: { timestamp: toSecondTimestamp(patch.endDate || patch.date, patch.endTime), timezone } } : {}),
+    ...(patch.location !== undefined ? { location: { name: patch.location } } : {}),
+    ...(patch.notes !== undefined ? { description: patch.notes } : {}),
     ...mapEventReminder(patch),
   };
 }
@@ -84,5 +85,5 @@ function toSecondTimestamp(date: string, time: string): string {
 
 // 简单处理 HH:mm 的默认结束时间；无效格式保持原值，避免误改用户输入。
 function addOneHourTimestamp(timestamp: string): string {
-  return String(Number(timestamp) + 60 * 60);
+  return String(Number(timestamp) + DEFAULT_EVENT_DURATION_MINUTES * 60);
 }

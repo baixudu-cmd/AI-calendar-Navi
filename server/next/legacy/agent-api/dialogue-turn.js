@@ -1,0 +1,161 @@
+import { hasCompleteCalendarList } from '../calendar/read-completeness.js';
+import { buildDialogueLayout, finishDialogueReply } from '../dialogue/reply-layout.js';
+import { formatConfirmedPlan } from "./plan-reply.js";
+import { renderDialogueFacts } from '../dialogue/reply.js';
+import { DIALOGUE_LIMITS } from '../dialogue/budget.js';
+import { normalizeDialogueQuery } from '../dialogue/contracts.js';
+import { canSupplementDiscussion, nextDiscussionWindow } from './discussion-coverage.js';
+import { directNamedAlternatives, directReadMatches } from './direct-calendar-read.js';
+// 日历仍按日期读取。答复拿到时段和筛选结果，观察记录仍保留供应商原始覆盖。
+function scopedReplyQueries(queries,read,visibleIds) {
+    if (!read) return queries;
+    return queries.map(query=>{
+        if (query.purpose!=='answer') return query;
+        const eventIds=query.eventIds.filter(id=>visibleIds.has(id));
+        if (!read.window||!('date' in read.query)||!('date' in query.query)||query.query.date!==read.query.date)
+            return {...query,eventIds};
+        const from=periodClock(read.window.startMinute-read.startMinute);
+        const to=periodClock(read.window.endMinute-read.startMinute);
+        return {...query,eventIds,window:{label:read.window.label,from,to}};
+    });
+}
+function periodClock(minutes) {
+    return String(Math.floor(minutes/60)).padStart(2,'0')+':'+String(minutes%60).padStart(2,'0');
+}
+
+// 补查异常按读取失败处理，已经完成的操作仍沿用真实回执。
+async function readForReply(observed, query) { try {
+    return await observed.calendar.listEvents(query);
+}
+catch {
+    return { ok: false };
+} }
+// 常规创建和查询直接用真实字段表达；跨来源总览与讨论才增加一次无工具推理。
+export async function completeDialogueTurn(input, result, trace, observed) {
+    if (!input.decisionClient.replyToTurn || !trace.action || result.actionType === 'scope_decline' || result.actionType === 'rejected')
+        return result;
+    const operations = trace.operations || [{ id: input.requestId || 'current', type: result.actionType === 'clarify' ? 'clarify' : trace.action.type, ok: result.ok, calendarChanged: result.calendarChanged === true, reply: result.reply, ...(result.postWriteWarning ? { warnings: [result.postWriteWarning] } : {}) }];
+    const metadata = () => ({ operations: operations.map(({ id, type, ok, calendarChanged }) => ({ id, type, ok, calendarChanged })), queries: observed.queries() });
+    if (!result.ok || operations.some(op => !op.ok))
+        return { ...result, dialogue: metadata() };
+    if (trace.action.type === 'confirm_schedule' && result.calendarChanged) {
+        const actual = observed.writes().filter(write => write.ok && write.kind === 'create' && write.event).map(write => write.event);
+        if (actual.length)
+            return { ...result, reply: formatConfirmedPlan(actual, [], { now: input.now, timezone: input.timezone }) + (result.postWriteWarning || ''), dialogue: metadata() };
+    }
+    if (trace.action.type === 'analyze_schedule')
+        return { ...result, dialogue: metadata() };
+    if (trace.action.type === 'conversation_reply' && trace.action.kind === 'acknowledge')
+        return { ...result, reply: '好。', dialogue: metadata() };
+    let todos = trace.todos || input.state.snapshot().seed_items || [], todoCoverage = trace.todoCoverage || 'unavailable';
+    if (!trace.todos && input.seedStore) {
+        try {
+            todos = await input.seedStore.list();
+            todoCoverage = 'complete';
+        }
+        catch {
+            todoCoverage = 'unavailable';
+        }
+    }
+    let reminderJobs, reminderCoverage = 'unavailable', reminderReadAt;
+    // 提醒事实总在实际读取后标记完整，失败不把未知队列变成空数组。
+    const refreshReminders = async () => { reminderJobs = undefined; reminderCoverage = 'unavailable'; reminderReadAt = undefined; if (input.wechatReminderStore)
+        try {
+            const jobs = await input.wechatReminderStore.list();
+            if (Array.isArray(jobs)) {
+                reminderJobs = jobs;
+                reminderCoverage = 'complete';
+                reminderReadAt = input.now || new Date().toISOString();
+            }
+        }
+        catch {
+            reminderCoverage = 'unavailable';
+        } };
+    await refreshReminders();
+    const build = () => {
+        const queries = observed.queries();
+        const answerIds = new Set(queries.filter(query => query.purpose === 'answer' && query.ok).flatMap(query => query.eventIds));
+        const answerEvents = observed.facts().filter(event => answerIds.has(event.id));
+        const read = trace.directRead;
+        const exact = read ? answerEvents.filter(event => directReadMatches(event, read)) : answerEvents;
+        const alternatives = read && !exact.length ? directNamedAlternatives(answerEvents, read) : [];
+        const events = alternatives.length ? alternatives : exact;
+        const visibleIds = new Set(events.map(event => event.id));
+        const replyQueries = scopedReplyQueries(queries, read, visibleIds);
+        const facts = { request: trace.imageSourceText || input.text, now: input.now, timezone: input.timezone || 'Asia/Shanghai', actionTypes: trace.action?.type === 'compose_turn' ? trace.action.actions.map(a => a.type) : [trace.action.type], operations, events, writes: observed.writes(), queries:replyQueries, todos, reminderJobs, reminderCoverage, reminderReadAt, state: input.state.snapshot(), fallbackReply: result.reply, todoCoverage, secretaryContext: trace.secretaryContext, factsPartial: observed.partial() };
+        return { facts, alternatives };
+    };
+    const needsReasoning = trace.action.type === 'review_agenda' || trace.action.type === 'compose_turn' && trace.action.actions.some(action => action.type === 'review_agenda') || trace.action.type === 'conversation_reply' && trace.action.kind === 'discuss';
+    if (!needsReasoning) {
+        const { facts } = build();
+        return { ...result, reply: trace.action.type === 'compose_turn' ? finishDialogueReply(facts, buildDialogueLayout(facts), []) : renderDialogueFacts(facts), dialogue: metadata() };
+    }
+    const readOnlyDiscussion = trace.action.type === 'conversation_reply' && trace.action.kind === 'discuss' && !observed.writes().length && operations.every(op => op.type === 'conversation_reply' && !op.calendarChanged);
+    const lastTurn = input.state.snapshot().conversation_context?.turns.at(-1);
+    let initialQuery, forwardQuery, inheritedScope = false;
+    // 讨论沿用当前明确的日期范围重新读取；历史本身不能证明今天仍然空闲。
+    if (trace.action.type === 'conversation_reply') {
+        const discussion = input.state.snapshot().conversation_context?.discussion;
+        const previousQuery = [...(input.state.snapshot().conversation_context?.turns || [])].reverse().flatMap(turn => [...(turn.queries || [])].reverse()).find(query => query.ok && query.complete)?.query;
+        initialQuery = trace.action.query || (discussion?.range ? { range: discussion.range } : previousQuery);
+        inheritedScope = !trace.action.query;
+        if (readOnlyDiscussion)
+            forwardQuery = nextDiscussionWindow(initialQuery, lastTurn, input.text, input.now, input.timezone);
+        const query = forwardQuery || initialQuery;
+        if (query) {
+            trace.readPurpose = 'answer';
+            const read = await readForReply(observed, query);
+            if (!hasCompleteCalendarList(read)) {
+                const preserved = operations.filter(operation => operation.type !== 'conversation_reply').map(operation => operation.reply);
+                const warnings = operations.flatMap(operation => operation.warnings || []);
+                return { ...result, ok: false, reply: [...preserved, '这次未能完整读到日历，暂时不能判断那段时间的安排。', ...warnings].filter(Boolean).join('\n'), dialogue: metadata() };
+            }
+            if (trace.directRead?.window && observed.partial())
+                return { ...result, ok:false, reply:'这段时间的日历结果没核对全，暂时不能确认安排。', dialogue:metadata() };
+            await refreshReminders();
+        }
+    }
+    const render = () => trace.directRead?.kind === 'relatedDay'
+        ? '我还没确认你说的是哪一天。告诉我日程名称或日期，我再帮你查当天的安排。'
+        : renderDialogueFacts(build().facts);
+    let reply = render();
+    let extraReads = forwardQuery || (!readOnlyDiscussion && trace.action.type === 'conversation_reply' && observed.queries().some(q => q.purpose === 'answer')) ? 1 : 0;
+    for (let attempt = 0; attempt < DIALOGUE_LIMITS.maxReplyModelCalls; attempt++) {
+        const { facts, alternatives } = build();
+        if (alternatives.length > 1) {
+            const choices = alternatives.slice(0, 3).map(event => event.start.slice(0, 16) + ' ' + event.title).join('\n');
+            return { ...result, reply: '有几场名字相近，你指哪一场？\n' + choices, dialogue:metadata() };
+        }
+        let answer;
+        try {
+            answer = await input.decisionClient.replyToTurn(facts);
+        }
+        catch {
+            return { ...result, reply, dialogue: metadata() };
+        }
+        if (!answer.ok)
+            return { ...result, reply, dialogue: metadata() };
+        if (answer.readRequest) {
+            if (trace.directRead?.window) return { ...result, reply, dialogue:metadata() };
+            const query = normalizeDialogueQuery(answer.readRequest);
+            if (!query || extraReads >= DIALOGUE_LIMITS.maxExtraReads || attempt + 1 >= DIALOGUE_LIMITS.maxReplyModelCalls)
+                return { ...result, reply, dialogue: metadata() };
+            if (readOnlyDiscussion && !canSupplementDiscussion(query, initialQuery, observed.queries(), input.text, inheritedScope ? lastTurn : undefined, input.now, input.timezone))
+                return { ...result, reply, dialogue: metadata() };
+            extraReads++;
+            trace.readPurpose = 'answer';
+            const read = await readForReply(observed, query);
+            if (!hasCompleteCalendarList(read))
+                return { ...result, reply: reply + '\n这次未能完整读到补查的日历，暂时不能判断那段时间的安排。', dialogue: metadata() };
+            await refreshReminders();
+            reply = render();
+            continue;
+        }
+        reply = answer.reply;
+        break;
+    }
+    for (const warning of operations.flatMap(op => op.warnings || []))
+        if (!reply.includes(warning))
+            reply += warning;
+    return { ...result, reply, dialogue: metadata() };
+}

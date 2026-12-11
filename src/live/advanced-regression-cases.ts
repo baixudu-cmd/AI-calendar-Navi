@@ -475,12 +475,12 @@ function scheduleContextScenarios(): AdvancedRegressionScenario[] {
     {
       id: "001",
       seed: event("evt_schedule_busy_001", "已有晨会", TOMORROW, "09:00"),
-      firstText: "明天帮我安排看锐盟材料，推荐几个时间",
+      firstText: "明天帮我安排看松帆材料，推荐几个时间",
       secondText: "选第二个",
       secondActionType: "create_event",
       expectedFinalEvents: [
         event("evt_schedule_busy_001", "已有晨会", TOMORROW, "09:00"),
-        event("evt_2", "看锐盟材料", TOMORROW, "10:30"),
+        event("evt_2", "看松帆材料", TOMORROW, "10:30"),
       ],
     },
     {
@@ -588,9 +588,11 @@ function todoAutoScheduleScenarios(): AdvancedRegressionScenario[] {
     id: `advanced_todo_auto_schedule_${item.id}`,
     category: "todo_auto_schedule" as const,
     steps: [
-      { text: item.text, expected: { actionType: "create_event", replyIncludes: ["已新增", item.title] } },
+      { text: `${item.text}，给我推荐一个合适时间`, expected: { actionType: "propose_schedule", replyIncludes: ["可选时间", item.title] }, expectedEventsAfterStep: [] },
+      { text: "确认第一个推荐时间", expected: { actionType: "create_event", replyIncludes: ["已新增", item.title] }, expectedEventsAfterStep: [event("evt_1", item.title, TODAY, item.startTime)], expectedSeedItemsAfterStep: [] },
     ],
     expectedFinalEvents: [event("evt_1", item.title, TODAY, item.startTime)],
+    expectedFinalSeedItems: [],
   }));
 }
 
@@ -614,7 +616,7 @@ function todoInboxManagementScenarios(): AdvancedRegressionScenario[] {
     },
     {
       id: "003",
-      text: "第二个先别提醒了",
+      text: "待提醒里的第一个先别提醒了",
       operation: "update",
       seedItems: [seedItem("seed_1", "拿币"), seedItem("seed_2", "整理 DCF", undefined, "2026-05-18 14:00")],
       expectedReplyIncludes: ["已关闭提醒", "整理 DCF"],

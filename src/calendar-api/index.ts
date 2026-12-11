@@ -27,6 +27,13 @@ export type DeleteManyEventsResult = {
   deletedEventIds: string[];
 };
 
+export type DeleteManyEventsFailureResult = Extract<FeishuResult<DeleteManyEventsResult>, { ok: false }> & {
+  partialDeletedEventIds: string[];
+  // 请求返回失败的事件；网络错误时不保证远端仍未删除。
+  failedEventId: string;
+  unexecutedEventIds: string[];
+};
+
 export type ClearCalendarInput = {
   confirmed: boolean;
 };
@@ -61,16 +68,24 @@ export function deleteEvent(adapter: DeterministicCalendarAdapter, input: Delete
 export async function deleteManyEvents(
   adapter: DeterministicCalendarAdapter,
   input: DeleteManyEventsInput,
-): Promise<FeishuResult<DeleteManyEventsResult> | CalendarGuardFailure> {
+): Promise<FeishuResult<DeleteManyEventsResult> | DeleteManyEventsFailureResult | CalendarGuardFailure> {
   if (!input.confirmed) return { ok: false, code: "confirmation_required", message: "批量删除需要先确认。" };
 
   const eventIds = [...new Set(input.eventIds.map((eventId) => eventId.trim()).filter(Boolean))];
   if (eventIds.length === 0) return guardRejected("批量删除需要至少一个明确的事件 ID。");
 
   const deletedEventIds: string[] = [];
-  for (const eventId of eventIds) {
+  for (const [index, eventId] of eventIds.entries()) {
     const result = await adapter.deleteEvent({ eventId });
-    if (!result.ok) return result;
+    if (!result.ok) {
+      // 保留已删除事实，交给上层清理提醒；不重试整个批次或自动恢复已删日程。
+      return {
+        ...result,
+        partialDeletedEventIds: deletedEventIds,
+        failedEventId: eventId,
+        unexecutedEventIds: eventIds.slice(index + 1),
+      };
+    }
     deletedEventIds.push(result.data.eventId);
   }
 

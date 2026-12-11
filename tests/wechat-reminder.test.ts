@@ -15,26 +15,26 @@ import {
 } from "../src/wechat-reminder/index.js";
 
 describe("WeChat reminder queue", () => {
-  it("uses one 40-minute default reminder to avoid repeated reminders", () => {
-    expect(DEFAULT_WECHAT_REMINDER_LEAD_MINUTES).toEqual([40]);
+  it("uses one 45-minute default reminder to avoid repeated reminders", () => {
+    expect(DEFAULT_WECHAT_REMINDER_LEAD_MINUTES).toEqual([45]);
     expect(buildWechatReminderJobs({ id: "evt_default", title: "投委会", start: "2026-05-09 15:00" }, DEFAULT_WECHAT_REMINDER_LEAD_MINUTES)).toEqual([
       {
-        jobId: "wechat-reminder:evt_default:2026-05-09 15:00:40",
+        jobId: "wechat-reminder:evt_default:2026-05-09 15:00:45",
         eventId: "evt_default",
         title: "投委会",
         start: "2026-05-09 15:00",
-        leadMinutes: 40,
-        dueAt: "2026-05-09T06:20:00.000Z",
+        leadMinutes: 45,
+        dueAt: "2026-05-09T06:15:00.000Z",
         status: "pending",
       },
     ]);
   });
 
-  it("uses explicit reminder leads while keeping 40 minutes as the default", () => {
+  it("uses explicit reminder leads while keeping 45 minutes as the default", () => {
     expect(
       buildWechatReminderJobs(
         { id: "evt_1", title: "投委会", start: "2026-05-09 15:00" },
-        [120, 40],
+        [120, 45],
         { leadSource: "explicit" },
       ),
     ).toEqual([
@@ -49,12 +49,13 @@ describe("WeChat reminder queue", () => {
         status: "pending",
       },
       {
-        jobId: "wechat-reminder:evt_1:2026-05-09 15:00:40",
+        jobId: "wechat-reminder:evt_1:2026-05-09 15:00:45",
         eventId: "evt_1",
         title: "投委会",
         start: "2026-05-09 15:00",
-        leadMinutes: 40,
-        dueAt: "2026-05-09T06:20:00.000Z",
+        leadMinutes: 45,
+        leadSource: "explicit",
+        dueAt: "2026-05-09T06:15:00.000Z",
         status: "pending",
       },
     ]);
@@ -85,7 +86,33 @@ describe("WeChat reminder queue", () => {
     ]);
   });
 
-  it("drops old non-40-minute queued jobs that were created before explicit reminder support", async () => {
+  it("migrates old 40-minute default jobs to the current 45-minute default", async () => {
+    const store = createMemoryWechatReminderStore([
+      {
+        jobId: "wechat-reminder:old_evt:2026-05-09 15:00:40",
+        eventId: "old_evt",
+        title: "旧默认提醒",
+        start: "2026-05-09 15:00",
+        leadMinutes: 40,
+        dueAt: "2026-05-09T06:20:00.000Z",
+        status: "pending",
+      },
+    ]);
+
+    await expect(store.list()).resolves.toMatchObject([
+      {
+        jobId: "wechat-reminder:old_evt:2026-05-09 15:00:45",
+        eventId: "old_evt",
+        title: "旧默认提醒",
+        start: "2026-05-09 15:00",
+        leadMinutes: 45,
+        dueAt: "2026-05-09T06:15:00.000Z",
+        status: "pending",
+      },
+    ]);
+  });
+
+  it("drops old non-default queued jobs that were created before explicit reminder support", async () => {
     const store = createMemoryWechatReminderStore([
       {
         jobId: "wechat-reminder:old_evt:2026-05-09 15:00:30",
@@ -121,14 +148,14 @@ describe("WeChat reminder queue", () => {
     expect(result).toEqual({ ok: true, sent: 1, failed: 0 });
     expect(delivered).toEqual(["微信提醒｜还有 25 分钟\n2026年5月9日 星期六 15:00 投委会"]);
     await expect(store.list()).resolves.toMatchObject([
-      { jobId: "wechat-reminder:evt_1:2026-05-09 15:00:40", status: "sent" },
-      { jobId: "wechat-reminder:evt_2:2026-05-09 16:00:40", status: "pending" },
+      { jobId: "wechat-reminder:evt_1:2026-05-09 15:00:45", status: "sent" },
+      { jobId: "wechat-reminder:evt_2:2026-05-09 16:00:45", status: "pending" },
     ]);
   });
 
   it("uses actual remaining minutes when a due reminder is dispatched late", async () => {
     const store = createMemoryWechatReminderStore([
-      ...buildWechatReminderJobs({ id: "evt_late", title: "锐盟交流", start: "2026-05-26 09:00" }, DEFAULT_WECHAT_REMINDER_LEAD_MINUTES),
+      ...buildWechatReminderJobs({ id: "evt_late", title: "松帆交流", start: "2026-05-26 09:00" }, DEFAULT_WECHAT_REMINDER_LEAD_MINUTES),
     ]);
     const delivered: string[] = [];
     const delivery = createInjectedProactiveDelivery(async (input) => {
@@ -143,7 +170,7 @@ describe("WeChat reminder queue", () => {
     });
 
     expect(result).toEqual({ ok: true, sent: 1, failed: 0 });
-    expect(delivered).toEqual(["微信提醒｜还有 34 分钟\n2026年5月26日 星期二 09:00 锐盟交流"]);
+    expect(delivered).toEqual(["微信提醒｜还有 34 分钟\n2026年5月26日 星期二 09:00 松帆交流"]);
   });
 
   it("keeps failed due jobs visible and unsent after WeChat delivery fails", async () => {
@@ -165,7 +192,7 @@ describe("WeChat reminder queue", () => {
     expect(result).toEqual({ ok: false, sent: 0, failed: 1 });
     await expect(store.list()).resolves.toMatchObject([
       {
-        jobId: "wechat-reminder:evt_failed:2026-05-09 15:00:40",
+        jobId: "wechat-reminder:evt_failed:2026-05-09 15:00:45",
         status: "failed",
         lastError: "network unavailable",
         lastAttemptAt: "2026-05-09T06:35:00.000Z",
@@ -241,12 +268,12 @@ describe("WeChat reminder queue", () => {
       due: 1,
       sent: 1,
       failed: 1,
-      nextDueAt: "2026-05-09T06:20:00.000Z",
+      nextDueAt: "2026-05-09T06:15:00.000Z",
       failedJobs: [
         {
-          jobId: "wechat-reminder:evt_failed:2026-05-09 18:00:40",
+          jobId: "wechat-reminder:evt_failed:2026-05-09 18:00:45",
           title: "失败提醒",
-          dueAt: "2026-05-09T09:20:00.000Z",
+          dueAt: "2026-05-09T09:15:00.000Z",
           lastError: "wechat failed",
           lastAttemptAt: "2026-05-09T09:20:00.000Z",
         },
@@ -283,9 +310,9 @@ describe("WeChat reminder queue", () => {
     rmSync(root, { recursive: true, force: true });
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("WeChat reminder dispatcher: ok");
-    expect(result.stdout).toContain("sent=1");
+    expect(result.stdout).toContain("sent=0");
     expect(result.stdout).toContain("mode=dry-run");
-    expect(result.stdout).toContain("pending=0");
+    expect(result.stdout).toContain("pending=1");
     expect(result.stdout).toContain("storedFailed=0");
     expect(result.stdout + result.stderr).not.toContain("FEISHU");
   });

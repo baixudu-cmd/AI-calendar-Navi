@@ -1,13 +1,18 @@
 {
   "timezone": "Asia/Shanghai",
   "reminders": {
-    "wechatLeadMinutes": [40],
-    "proactiveLeadMinutes": 40
+    "wechatLeadMinutes": [
+      45
+    ],
+    "proactiveLeadMinutes": 45
   },
   "stateFiles": {
     "seedLite": "state/seed-lite.json",
     "memoryDream": "state/memory-dream.json",
-    "wechatReminder": "state/wechat-reminders.json"
+    "wechatReminder": "state/wechat-reminders.json",
+    "interaction": "state/interaction.json",
+    "businessVocabulary": "state/business-vocabulary.json",
+    "confirmedMemory": "state/confirmed-business-memory.json"
   },
   "briefing": {
     "morningEnabled": true,

@@ -93,7 +93,7 @@ export async function runBasicRegression(input: BasicRegressionInput): Promise<B
       failure = {
         caseId: testCase.id,
         text: testCase.text,
-        family: classifyRegressionFailure({ reason: loopResult.reason, message: loopResult.message }),
+        family: classifyRegressionFailure({ reason: "failureFamily" in loopResult&&loopResult.failureFamily==="tool_schema"?"tool_schema_rejected":loopResult.reason, message: loopResult.message }),
         message: loopResult.message,
         actionType: "rejected",
       };

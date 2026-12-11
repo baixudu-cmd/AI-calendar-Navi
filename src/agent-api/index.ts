@@ -1,33 +1,36 @@
-// Calendar Agent API Bridge：未来给 OpenClaw 独立日程 Agent 调用的受控入口。
+// 日程请求编排：模型与合同通过后调用独立业务流程，按工具事实生成回执。
 
-import { executeDailyBriefing, resolveBriefingItemUpdate } from "../briefing/index.js";
+import {getPreparedToolMetadata} from "../state/prepared-tool.js";
+import {reminderChangeReply} from "./reminder-change-reply.js";
+import {withDecisionInspection} from "./decision-inspection.js";
+import {formatClarification} from "../reply/clarification.js";
+import {loadSecretaryContext} from "./secretary-context.js";
+import {recordBusinessResolution,markBusinessResolutionUncertain} from "../state/business-resolution.js";
+import { executeDailyBriefing } from "../briefing/index.js";
 import { executeCalendarAction, type CalendarAdapter } from "../calendar/action-executor.js";
 import { detectCreateConflicts } from "../calendar/conflict-guard.js";
+import { calendarEventInterval } from "../calendar/time-interval.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
 import { normalizeExplicitWeekdayCreateDates } from "../calendar/weekday-guard.js";
-import type { ClarifyEventDraftRepairer } from "../clarify-repair/index.js";
-import { deleteEvent, deleteManyEvents } from "../calendar-api/index.js";
-import type { EnvSource } from "../config/index.js";
-import type { CalendarAction, EventQuery, EventQueryReference, SchedulePreferredWindow } from "../contract/index.js";
-import type { DecisionClient } from "../decision/index.js";
+import type { CalendarAction, SchedulePreferredWindow } from "../contract/index.js";
 import { protectIncomingMessage } from "../entry/index.js";
 import type { ImageDraftParser, ImageCalendarDraftParseResult } from "../image-capture/index.js";
 import { runDecisionLoop } from "../loop/index.js";
-import type { MemoryDreamCreatedEvent, MemoryDreamScheduleFeedback, MemoryDreamStore } from "../memory-dream/index.js";
-import { formatCalendarDateLabel, formatCalendarEventDetail, formatCalendarEventLine } from "../reply/event-format.js";
+import type { MemoryDreamCreatedEvent } from "../memory-dream/index.js";
+import { formatCalendarEventDetail, formatCalendarEventLine } from "../reply/event-format.js";
 import { buildActionReply } from "../reply/index.js";
 import { buildSettingsSummary } from "../settings-summary/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import { briefingItemStateFromCalendarEvent, lastEventStateFromCalendarEvent } from "../state/calendar-event.js";
-import type { BriefingItemState, PendingConflictState, PendingDeleteItemState, PendingDeleteState, PendingScheduleState, ShortTermStateStore } from "../state/index.js";
+import type { PendingConflictState, ShortTermStateStore } from "../state/index.js";
 import { expirePendingInteractionState } from "../state/lifecycle.js";
 import type { SeedLiteStore } from "../seed-lite/index.js";
-import { buildWechatReminderJobs, DEFAULT_WECHAT_REMINDER_LEAD_MINUTES, normalizeLeadMinutes, type WechatReminderStore } from "../wechat-reminder/index.js";
+import { DEFAULT_WECHAT_REMINDER_LEAD_MINUTES, type WechatReminderStore } from "../wechat-reminder/index.js";
 import { executeScheduleProposal, resolveScheduleConfirmation } from "./schedule-flow.js";
+import { synchronizeCalendarWrite, synchronizeCalendarDeletion } from "./post-write.js";
 import {
   captureSeedLite,
   buildSeedLiteStatePatch,
-  completeSeedLiteSources,
   executeTodoInboxAction,
   formatSeedCaptureReply,
   formatTodoInboxFailureReply,
@@ -35,52 +38,70 @@ import {
   scheduleFallbackItemsFromSeedLite,
 } from "./todo-inbox.js";
 
-export type CalendarAgentRequest = {
-  text: string;
-  media?: CalendarAgentMedia;
-  state: ShortTermStateStore;
-  decisionClient: DecisionClient;
-  calendar: CalendarAdapter;
-  requestId?: string;
-  messageId?: string;
-  seenMessageIds?: ReadonlySet<string>;
-  today?: string;
-  now?: string;
-  timezone?: string;
-  seedStore?: SeedLiteStore;
-  wechatReminderStore?: WechatReminderStore;
-  defaultWechatReminderLeadMinutes?: number[];
-  imageDraftParser?: ImageDraftParser;
-  clarifyEventDraftRepairer?: ClarifyEventDraftRepairer;
-  memoryDreamStore?: MemoryDreamStore;
-  settingsEnv?: EnvSource;
-};
-
-export type CalendarAgentMedia = {
-  path: string;
-  type: string;
-};
-
-export type CalendarAgentResponse = {
-  ok: boolean;
-  reply: string;
-  actionType: string;
-  requestId: string;
-  createdEvents?: MemoryDreamCreatedEvent[];
-  scheduleFeedback?: MemoryDreamScheduleFeedback;
-};
-
-type UpdateEventPatch = Extract<CalendarAction, { type: "update_event" }>["patch"];
+import { parseEventStart } from "./event-query.js";
+import { resolvePendingDelete, resolvePendingBatchDelete, executeDeleteConfirmation, formatPendingDeleteForReply, formatPendingDeleteItemsForReply } from "./delete-flow.js";
+import type { CalendarAgentRequest, CalendarAgentResponse, CalendarAgentMedia } from "./types.js";
+export type { CalendarAgentRequest, CalendarAgentResponse, CalendarAgentMedia } from "./types.js";
+import { resolveExecutableAction, verifyUpdateExecutionResult } from "./update-flow.js";
+import { recordMemoryDreamObservation, buildScheduleFeedback } from "./memory-observation.js";
+import { executeCreateAndClarify } from "./create-and-clarify.js";
+import { deferDecisionState } from "./scope-state.js";
+import { buildConversationContext, recordConversationTurn } from "../state/conversation.js";
+import {proposeRangePlan,confirmRangePlan} from "./range-planning.js";
+import {executeComposedTurn,turnMessageKey} from "./composed-turn.js";
+import {readAgenda} from "../dialogue/agenda.js";
+import {completeDialogueTurn,type DialogueTrace} from "./dialogue-turn.js";
+import {normalizeTodoConstraints} from "../contract/todo-constraints.js";
+import { reminderOverview } from "./reminder-overview.js";
+import {recoverCreateReceipt} from "./create-recovery.js";
+import {recoverRelativeUpdate,trackRelativeUpdateReceipt} from "./update-recovery.js";
+import {handleMemoryAction} from "../confirmed-memory/index.js";
+import {beginCreateReceipt,finishCreateReceipt,trackCreateAttempts} from "./create-receipt.js";
+import { observeConversationCalendar } from "./conversation-calendar.js";
+import { businessQuestionForMissing, normalizeBusinessMissing } from "../business-scope/index.js";
+import {activeTodoForDecision} from '../state/active-todo.js';
+import {hasStartTimeEvidence} from '../tool-contract/time-evidence.js';
+import {observeScopeRemainders,appendScopeRemainders} from '../dialogue/scope-remainder.js';
 
 // 处理单次 Calendar Agent 请求；不绑定微信，不访问真实外部服务。
 export async function handleCalendarAgentRequest(input: CalendarAgentRequest): Promise<CalendarAgentResponse> {
   const requestId = input.requestId || `agent_${Date.now()}`;
-  const result = await handleCalendarAgentRequestCore(input, requestId);
-  await recordMemoryDreamObservation(input, result, requestId);
+  const trace:DialogueTrace={};
+  const scopeRemainders=observeScopeRemainders(input.decisionClient);
+  const observed=observeConversationCalendar(input.calendar,{now:()=>input.now||new Date().toISOString(),purpose:()=>trace.readPurpose||'validation'});
+  let result:CalendarAgentResponse;
+  let recoveryReply='';
+  let recoveredAdjustment=false;
+  const previous=input.state.snapshot().turn_receipts?.find(r=>r.messageId===turnMessageKey({...input,requestId}));
+  try{if(!previous){
+    const recoverable=input.state.snapshot().turn_receipts?.find(r=>r.status!=="complete"&&r.createRecovery);
+    if(recoverable){const recovered=await recoverCreateReceipt({...input,calendar:observed.calendar},recoverable,requestId);recoveryReply=recovered.reply;}
+    if(input.state.snapshot().pending_resolution?.status==="uncertain"&&input.state.snapshot().pending_resolution?.expected){const recovered=await recoverRelativeUpdate({...input,calendar:observed.calendar});recoveryReply+=(recoveryReply?'\n':'')+recovered.reply;recoveredAdjustment=recovered.ok;}
+  }}catch{recoveryReply='上次结果暂时未能完整核对，我保留了记录，没有重复执行。';console.warn('自动只读核对未完成，保留未知记录。');}
+  try{result=await handleCalendarAgentRequestCore({...input,calendar:observed.calendar,decisionClient:scopeRemainders.client},requestId,trace,recoveredAdjustment);}catch{
+    const type=trace.action?.type,mayHaveChanged=!!type&&!['list_events','review_agenda','analyze_schedule','conversation_reply','clarify','status_overview','settings_summary','daily_briefing','scope_decline'].includes(type);
+    console.warn('日程请求未获完整结果，保留现有业务状态。');
+    result={ok:false,actionType:type||'rejected',requestId,...(mayHaveChanged?{calendarChanged:true}:{}),reply:mayHaveChanged?'这次处理的结果还需要核对，请先查看实际日历或待办，不要重复提交。':type?'这次没有完整读到安排，暂时无法确认，请稍后再试。':'这次暂时没能整理你的要求，请稍后再试；我保留了之前的事项。'};
+  }
+  try{if(!['create_recovered','update_recovered'].includes(result.actionType))result=await completeDialogueTurn({...input,requestId,calendar:observed.calendar},result,trace,observed);}catch{console.warn("回复整理未完成，保留原业务回执。");}
+  if(result.reminderReceipt)result.reply+='\n'+result.reminderReceipt;
+  if(recoveryReply)result.reply=recoveryReply+'\n\n'+result.reply;
+  result.reply=appendScopeRemainders(result.reply,scopeRemainders.items());
+  try {
+    recordConversationTurn({ state: input.state, id: input.messageId || requestId, text: trace.imageSourceText||input.text, now: input.now, action: trace.action, continuationId: trace.continuationId, timeEvidence: trace.timeEvidence,evidenceSourceText:trace.evidenceSourceText, result, changes:observed.changes(), facts: observed.facts(), factsPartial: observed.partial(), queries:observed.queries(), operations:trace.operations });
+  } catch {
+    console.warn("连续对话上下文未能更新，日历执行结果已保留。");
+    result.reply += "\n这次上下文未能更新，后续请说明事项；已完成的日程无需重复提交。";
+  }
+  if(result.ok){const updated=new Set(observed.writes().filter(write=>write.ok&&write.kind==="update").map(write=>write.eventId||write.event?.id));const pending=input.state.snapshot().pending_resolution;if(pending?.candidates.some(candidate=>updated.has(candidate.eventId)))input.state.update({pending_resolution:undefined});}
+  if (result.actionType !== "scope_decline") await recordMemoryDreamObservation(input, result, requestId);
   return result;
 }
 
-async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, requestId: string): Promise<CalendarAgentResponse> {
+async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, requestId: string, trace: DialogueTrace, recoveredAdjustment=false): Promise<CalendarAgentResponse> {
+  const prior=input.state.snapshot().turn_receipts?.find(r=>r.messageId===turnMessageKey({...input,requestId}));
+  if(prior?.status==="complete"){const turn=input.state.snapshot().conversation_context?.turns.find(turn=>turn.id===(input.messageId||requestId)&&turn.text===input.text&&turn.status==="complete"&&turn.assistantText);if(turn?.assistantText)return {ok:true,reply:turn.assistantText,actionType:"replayed",requestId};}
+  if(prior){if(prior.status!=="complete"&&prior.createRecovery)return recoverCreateReceipt(input,prior,requestId);return {ok:false,reply:prior.status==="complete"?"这条消息已经处理过，请查看上次结果。":"这条消息之前的结果仍待核对；旧记录缺少核对依据，我没有重复执行。",actionType:"rejected",requestId};}
   const protectedInput = protectIncomingMessage(
     { id: input.messageId || requestId, text: input.text || (input.media ? "用户发送了一张图片" : "") },
     input.seenMessageIds,
@@ -89,19 +110,25 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     return { ok: false, reply: protectedInput.message, actionType: "rejected", requestId };
   }
 
+
+
   if (input.media) {
-    expirePendingInteractionState(input.state, "media_request");
-    return handleMediaRequest(input.media, requestId, input, input.imageDraftParser, protectedInput.message.text);
+    return handleMediaRequest(input.media, requestId, input, input.imageDraftParser, protectedInput.message.text, trace);
   }
 
+  // 先暂存决策所需状态；拒绝时不写 Seed 分组或挂起上下文。
+  const deferred = deferDecisionState(input.state);
   if (input.seedStore) {
-    syncSeedItemsForDecision(input.state, await input.seedStore.list());
+    syncSeedItemsForDecision(deferred.state, await input.seedStore.list());
   }
 
+  input.secretaryContext ||= await loadSecretaryContext(input);
+  trace.secretaryContext=input.secretaryContext;
   const loopResult = await runDecisionLoop({
     message: protectedInput.message,
-    state: input.state,
-    decisionClient: input.decisionClient,
+    state: deferred.state,
+    decisionClient: withDecisionInspection(input.decisionClient,{calendar:input.calendar,setReadPurpose:purpose=>{const previous=trace.readPurpose;trace.readPurpose=purpose;return ()=>{trace.readPurpose=previous;};}}),
+    secretaryContext:input.secretaryContext,
     now: input.now,
     timezone: input.timezone,
   });
@@ -110,47 +137,78 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     return { ok: false, reply: loopResult.message, actionType: "rejected", requestId };
   }
 
+  if (loopResult.action.type === "scope_decline") {
+    return { ok: true, reply: buildActionReply(loopResult.action), actionType: "scope_decline", requestId };
+  }
+  trace.action = loopResult.action;
+  trace.readPurpose=["list_events","review_agenda","analyze_schedule"].includes(loopResult.action.type)?"answer":loopResult.action.type==="plan_range"?"support":"validation";
+  trace.continuationId = loopResult.continuationId || (loopResult.action.type === "confirm_create" ? input.state.snapshot().pending_conflict?.continuationId : undefined);
+  trace.timeEvidence = loopResult.timeEvidence;
+  trace.evidenceSourceText=loopResult.evidenceSourceText;
+  deferred.commit();
   expirePendingInteractionState(input.state, loopResult.action);
 
-  if (loopResult.action.type === "remember_todo") {
-    const existingReminder = findExistingReminderTodo(loopResult.action.title, input.state);
-    if (existingReminder) {
-      return executeCalendarAgentAction({
-        action: {
-          type: "create_event",
-          event: {
-            title: existingReminder.title,
-            date: existingReminder.date,
-            startTime: existingReminder.startTime,
-            reminderAtStart: true,
-            sourceIds: [existingReminder.seedId],
-          },
-        },
-        requestId,
-        sourceText: protectedInput.message.text,
-        input,
-      });
-    }
+  if(loopResult.action.type==='conversation_reply')return {ok:true,reply:loopResult.action.kind==='acknowledge'?'好。':'你想继续核对或调整哪一项安排？',actionType:'conversation_reply',requestId};
+  if(loopResult.action.type==='review_agenda'){
+    const query='date' in loopResult.action?{date:loopResult.action.date}:{range:loopResult.action.range};
+    const agenda=await readAgenda({query,calendar:input.calendar,state:input.state,seedStore:input.seedStore,now:input.now,timezone:input.timezone});
+    if(!agenda.ok)return {ok:false,reply:agenda.message,actionType:'review_agenda',requestId};
+    trace.todos=[...agenda.todos,...agenda.undatedTodos].map(({status,kind,dateStatus,id,...item})=>({...item,seedId:id}));trace.todoCoverage=agenda.coverage.todos;
+    const list=buildActionReply({type:'list_events',...query},{ok:true,data:agenda.events});
+    return {ok:true,reply:list,actionType:'review_agenda',requestId};
+  }
+  if(loopResult.action.type==='compose_turn'){
+    return executeComposedTurn(input,loopResult.action,trace,requestId,step=>handleCalendarAgentRequestCore({...input,messageId:undefined,decisionClient:{...input.decisionClient,decide:async()=>step}},requestId+':step',trace));
+  }
+  if (loopResult.action.type === "analyze_schedule") {
+    if (!input.decisionClient.analyzeSchedule) return { ok: false, actionType: "analyze_schedule", requestId, reply: "当前暂时无法完成日程分析，本次没有修改日历或待办。" };
+    const action = loopResult.action;
+    const range = action.range || { startDate: action.date!, endDate: action.date! };
+    if (!range.startDate || !range.endDate || range.endDate < range.startDate || Date.parse(range.endDate) - Date.parse(range.startDate) > 30 * 86400000) return { ok: false, actionType: "analyze_schedule", requestId, reply: "请指定31天以内的日程分析范围。" };
+    const listed = await input.calendar.listEvents(action.date ? { date: action.date } : { range });
+    if (!listed.ok) return { ok: false, actionType: "analyze_schedule", requestId, reply: "这次未能读取完整日历，暂时无法分析忙闲。本次没有修改日历或待办。" };
+    const analyzed = await input.decisionClient.analyzeSchedule({ secretaryContext:input.secretaryContext,text: protectedInput.message.text, events: listed.data, range, timezone: input.timezone || "Asia/Shanghai", context: buildConversationContext(input.state.snapshot()), pendingSchedule: input.state.snapshot().pending_schedule, pendingPlan: input.state.snapshot().pending_plan, complete: true });
+    if (analyzed.declined) { trace.action = { type: "scope_decline" }; return { ok: true, actionType: "scope_decline", requestId, reply: analyzed.reply }; }
+    return { ...analyzed, actionType: "analyze_schedule", requestId };
+  }
 
+  if (loopResult.action.type === "create_and_clarify") {
+    return executeCreateAndClarify({
+      action: loopResult.action,
+      state: input.state,
+      replyContext: input.decisionClient.replyToTurn ? {now:input.now,timezone:input.timezone} : undefined,
+      executeCreate: (action) => executeCalendarAgentAction({
+        action, input, requestId, sourceText: protectedInput.message.text,
+      }),
+    });
+  }
+
+  if(recoveredAdjustment&&loopResult.action.type==='update_event'&&loopResult.action.adjustment)return {ok:true,actionType:'update_recovered',requestId,reply:'本次没有再次叠加相对时间调整。'};
+  if (loopResult.action.type === "remember_todo") {
     const seed = await captureSeedLite({
       title: loopResult.action.title,
+      notes: loopResult.action.notes,
       sourceText: protectedInput.message.text,
       createdAt: input.now,
+      targetDate: loopResult.action.date,
+      ...normalizeTodoConstraints(loopResult.action),
+      startTime: loopResult.action.startTime,
+      recurrence: loopResult.action.recurrence,
+      reminderAtStart: loopResult.action.reminderAtStart,
       state: input.state,
       seedStore: input.seedStore,
     });
-    if (loopResult.action.autoSchedule !== false) {
-      return executeAutoScheduleTodo({
+    if (loopResult.action.autoSchedule === true && !isStructuredSeedReminder(loopResult.action)) {
+      return proposeRememberedTodo({
         title: seed.title,
         sourceIds: [seed.seedId],
         date: loopResult.action.date,
         preferredWindow: loopResult.action.preferredWindow,
         input,
         requestId,
-        sourceText: protectedInput.message.text,
       });
     }
-    return { ok: true, reply: formatSeedCaptureReply(seed.title), actionType: "seed_lite", requestId };
+    return { ok: true, reply: formatSeedCaptureReply(seed), actionType: "seed_lite", requestId };
   }
 
   if (loopResult.action.type === "manage_todos") {
@@ -158,13 +216,25 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     return { ...result, actionType: "manage_todos", requestId };
   }
 
+  if(loopResult.action.type==="manage_memory"||loopResult.action.type==="confirm_memory"){
+    const result=await handleMemoryAction({action:loopResult.action,state:input.state,store:input.confirmedMemoryStore,now:input.now,saveState:input.saveInteractionState});
+    return {...result,requestId};
+  }
+
+  if (loopResult.action.type === "clarify" && loopResult.action.resolution) {
+    const resolved=recordBusinessResolution({state:input.state,resolution:loopResult.action.resolution,now:input.now});
+    return {ok:resolved.ok,reply:resolved.reply,actionType:"clarify",requestId};
+  }
   if (loopResult.action.type === "clarify") {
+    if(loopResult.action.responseMode==='hold'&&trace.continuationId){const previous=input.state.snapshot().conversation_context?.pending.find(item=>item.id===trace.continuationId);const comparable=(draft:unknown)=>Object.entries(draft||{}).sort(([a],[b])=>a.localeCompare(b));if(previous?.responseMode==='hold'&&JSON.stringify(comparable(previous.draft))===JSON.stringify(comparable(loopResult.action.createDraft)))return {ok:true,reply:`我先留着“${loopResult.action.createDraft?.title||'这件事'}”，等你定好再补。`,actionType:'clarify',requestId};}
+    if(loopResult.action.responseMode=== "hold"||loopResult.action.responseMode=== "review"||loopResult.action.missing.length===1&&loopResult.action.missing.includes("confirmed"))return {ok:true,reply:formatClarification(loopResult.action,{now:input.now,timezone:input.timezone}),actionType:"clarify",requestId};
     const repairedDraft = await repairClarifyEventDraft({
       action: loopResult.action,
       sourceText: protectedInput.message.text,
       input,
     });
     if (repairedDraft.ok) {
+      trace.action = { type: "create_event", event: repairedDraft.draft };
       input.state.clearPendingClarification();
       return executeCalendarAgentAction({
         action: { type: "create_event", event: repairedDraft.draft },
@@ -183,25 +253,16 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
       });
       return { ok: true, reply: repairedDraft.message, actionType: "clarify", requestId };
     }
-    if (isSeedLiteCandidate(loopResult.action)) {
-      const seed = await captureSeedLite({
-        title: loopResult.action.createDraft.title,
-        sourceText: protectedInput.message.text,
-        createdAt: input.now,
-        state: input.state,
-        seedStore: input.seedStore,
-      });
-      return { ok: true, reply: formatSeedCaptureReply(seed.title), actionType: "seed_lite", requestId };
-    }
-    return { ok: true, reply: buildActionReply(loopResult.action), actionType: "clarify", requestId };
+    return { ok: true, reply: buildActionReply(loopResult.action,undefined,input.decisionClient.replyToTurn?{contextual:true,natural:true,now:input.now,timezone:input.timezone}:{}), actionType: "clarify", requestId };
   }
 
   if (loopResult.action.type === "request_delete_event") {
-    const pendingDelete = await resolvePendingDelete(loopResult.action, input.state, input.calendar);
+    const pendingDelete = await resolvePendingDelete(loopResult.action, input.state, input.calendar,{now:input.now,timezone:input.timezone});
     if (!pendingDelete.ok) {
       return { ok: false, reply: `没有成功：${pendingDelete.message}`, actionType: "request_delete_event", requestId };
     }
     input.state.update({ pending_delete: pendingDelete.pendingDelete });
+    if(pendingDelete.canCommit){const done=await executeDeleteConfirmation(true,input.state,input.calendar,input.wechatReminderStore);return {...done,actionType:"confirm_delete",requestId};}
     if (pendingDelete.pendingDelete.source === "event_query" && "items" in pendingDelete.pendingDelete) {
       return {
         ok: true,
@@ -212,7 +273,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     }
     return {
       ok: true,
-      reply: `确认删除：${pendingDelete.pendingDelete.title}？要删可以回复 OK 或确认；不删可回复取消或算了。`,
+      reply: `确认删除：\n${formatPendingDeleteForReply(pendingDelete.pendingDelete)}\n要删请确认；不删可以说取消。`,
       actionType: "request_delete_event",
       requestId,
     };
@@ -245,6 +306,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
 
   if (loopResult.action.type === "confirm_create") {
     const confirmation = await executePendingConflictControl({
+      receiptContext: input,
       confirmed: loopResult.action.confirmed,
       state: input.state,
       calendar: input.calendar,
@@ -273,12 +335,16 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     });
   }
 
+  if(loopResult.action.type==="plan_range"){const result=await proposeRangePlan({action:loopResult.action,state:input.state,calendar:input.calendar,seedStore:input.seedStore,now:input.now,timezone:input.timezone});return {...result,requestId};}
+  if(loopResult.action.type==="confirm_plan"){const result=await confirmRangePlan({action:loopResult.action,state:input.state,calendar:input.calendar,seedStore:input.seedStore,now:input.now,timezone:input.timezone,save:input.saveInteractionState,execute:event=>executeCalendarAgentAction({action:{type:"create_event",event},input,requestId,sourceText:protectedInput.message.text,confirmedRangePlan:true})});return {...result,requestId};}
+
   if (loopResult.action.type === "propose_schedule") {
     const scheduleAction = await resolveScheduleTodoTargets(loopResult.action, input.seedStore, input.state);
     if (!scheduleAction.ok) {
       return { ok: false, reply: formatTodoInboxFailureReply(scheduleAction.message, scheduleAction.items), actionType: "propose_schedule", requestId };
     }
     const proposal = await executeScheduleProposal({
+    now:input.now,timezone:input.timezone,
       action: scheduleAction.action,
       calendar: input.calendar,
       state: input.state,
@@ -287,14 +353,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
       defaultDate: scheduleAction.defaultDate || defaultAutoScheduleDate(input.now),
       defaultStartTime: scheduleAction.defaultStartTime || (shouldUseAutoScheduleStartTime(scheduleAction.action) ? defaultAutoScheduleStartTime(input.now) : undefined),
     });
-    if (proposal.ok && scheduleAction.action.autoCreate) {
-      const autoCreated = await executeCurrentScheduleSelection({
-        input,
-        requestId,
-        sourceText: protectedInput.message.text,
-      });
-      return autoCreated;
-    }
+    // 推荐时间尚未得到确认；旧模型的 autoCreate 标记也不能代替用户确认。
     return { ...proposal, requestId };
   }
 
@@ -310,7 +369,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
       requestId,
       sourceText: protectedInput.message.text,
     });
-    if (isCreatedActionType(result.actionType)) await completeSeedLiteSources(confirmation.completedSourceIds || [], input.seedStore, input.state);
+    if (result.ok || result.calendarChanged) input.state.clearPendingSchedule();
     return { ...result, ...(scheduleFeedback ? { scheduleFeedback } : {}) };
   }
 
@@ -342,12 +401,13 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
   if (loopResult.action.type === "status_overview") {
     const seedItems = input.seedStore ? await input.seedStore.list() : undefined;
     if (seedItems) syncSeedItemsForDecision(input.state, seedItems);
+    const reminderStatus = await reminderOverview(input.wechatReminderStore);
     return {
       ok: true,
       reply: buildStatusOverview({
         state: input.state.snapshot(),
         seedItems,
-      }),
+      }) + (reminderStatus ? "\n" + reminderStatus : ""),
       actionType: "status_overview",
       requestId,
     };
@@ -363,7 +423,13 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     input,
     requestId,
     sourceText: protectedInput.message.text,
+    timeEvidenceText: trace.evidenceSourceText,
+    continuationId:loopResult.continuationId,
   });
+}
+
+function isStructuredSeedReminder(action: Extract<CalendarAction, { type: "remember_todo" }>): boolean {
+  return Boolean(action.reminderAtStart === true && action.startTime && action.recurrence);
 }
 
 function syncSeedItemsForDecision(state: ShortTermStateStore, items: Awaited<ReturnType<SeedLiteStore["list"]>>) {
@@ -371,6 +437,7 @@ function syncSeedItemsForDecision(state: ShortTermStateStore, items: Awaited<Ret
 }
 
 function clearPendingContext(state: ShortTermStateStore) {
+  state.update({pending_plan:undefined});
   state.clearPendingClarification();
   state.clearPendingDelete();
   state.clearPendingConflict();
@@ -402,10 +469,12 @@ async function executeCreateAndProposeSchedule(input: {
     ...(input.action.date ? { date: input.action.date } : {}),
     items: input.action.items,
     ...(input.action.preferredStartTime ? { preferredStartTime: input.action.preferredStartTime } : {}),
+      ...(input.action.preferredEndTime!==undefined?{preferredEndTime:input.action.preferredEndTime}:{}),
     ...(input.action.preferredWindow ? { preferredWindow: input.action.preferredWindow } : {}),
     ...(input.action.optionCount ? { optionCount: input.action.optionCount } : {}),
   };
   const proposal = await executeScheduleProposal({
+    now:input.input.now,timezone:input.input.timezone,
     action: proposalAction,
     calendar: input.input.calendar,
     state: input.input.state,
@@ -448,7 +517,7 @@ async function executeUpdateAndCreateEvents(input: {
       requestId: input.requestId,
       sourceText: input.sourceText,
     });
-    if (!updated.ok) return { ...updated, actionType: "update_and_create_events" };
+    if (!updated.ok) return { ...updated, reply: [...replies, updated.reply].join("\n\n"), calendarChanged: replies.length > 0 || updated.calendarChanged, actionType: "update_and_create_events" };
     replies.push(updated.reply);
   }
 
@@ -462,7 +531,7 @@ async function executeUpdateAndCreateEvents(input: {
     requestId: input.requestId,
     sourceText: input.sourceText,
   });
-  if (!created.ok) return { ...created, reply: [...replies, created.reply].join("\n\n"), actionType: "update_and_create_events" };
+  if (!created.ok) return { ...created, reply: [...replies, created.reply].join("\n\n"), calendarChanged: replies.length > 0 || created.calendarChanged, actionType: "update_and_create_events" };
 
   return {
     ok: true,
@@ -482,6 +551,8 @@ async function repairClarifyEventDraft(input: {
   | { ok: false; message?: string; missing?: string[]; createDraft?: Partial<Extract<CalendarAction, { type: "create_event" }>["event"]> }
 > {
   if (!input.input.clarifyEventDraftRepairer) return { ok: false };
+  // 只修复不必要的标题或类型追问；缺日期、时间时保留首次决策，避免再次猜测并写入。
+  if (input.action.missing.every((field) => field === "date" || field === "startTime")) return { ok: false };
   try {
     const repaired = await input.input.clarifyEventDraftRepairer({
       sourceText: input.sourceText,
@@ -492,8 +563,9 @@ async function repairClarifyEventDraft(input: {
     if (!repaired.ok) {
       return {
         ok: false,
-        message: repaired.message,
-        missing: repaired.missing,
+        // 修复器也只能补业务字段，不能通过 message 输出模型正文。
+        message: businessQuestionForMissing(normalizeBusinessMissing(repaired.missing) || input.action.missing),
+        missing: normalizeBusinessMissing(repaired.missing) || input.action.missing,
         createDraft: repaired.createDraft,
       };
     }
@@ -504,38 +576,17 @@ async function repairClarifyEventDraft(input: {
   }
 }
 
-function findExistingReminderTodo(title: string, state: ShortTermStateStore): { seedId: string; title: string; date: string; startTime: string } | null {
-  const item = (state.snapshot().seed_items || []).find((candidate) => candidate.title === title.trim());
-  if (!item?.reminderAt) return null;
-  const [date, startTime] = item.reminderAt.trim().split(" ");
-  if (!isDateText(date) || !isTimeText(startTime)) return null;
-  return { seedId: item.seedId, title: item.title, date, startTime };
-}
-
-function isDateText(value: string | undefined): value is string {
-  if (!value) return false;
-  const [year, month, day] = value.split("-").map(Number);
-  if (!year || !month || !day) return false;
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
-}
-
-function isTimeText(value: string | undefined): value is string {
-  if (!value) return false;
-  const [hour, minute] = value.split(":").map(Number);
-  return Number.isInteger(hour) && Number.isInteger(minute) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59;
-}
-
-async function executeAutoScheduleTodo(input: {
+// 兼容旧模型的自动安排参数，只生成推荐，写入仍须走 confirm_schedule。
+async function proposeRememberedTodo(input: {
   title: string;
   sourceIds: string[];
   date: string | undefined;
   preferredWindow: SchedulePreferredWindow | undefined;
   input: CalendarAgentRequest;
   requestId: string;
-  sourceText: string;
 }): Promise<CalendarAgentResponse> {
   const proposal = await executeScheduleProposal({
+    now:input.input.now,timezone:input.input.timezone,
     action: {
       type: "propose_schedule",
       date: input.date,
@@ -548,121 +599,7 @@ async function executeAutoScheduleTodo(input: {
     defaultDate: defaultAutoScheduleDate(input.input.now),
     defaultStartTime: defaultAutoScheduleStartTime(input.input.now),
   });
-  if (!proposal.ok) return { ...proposal, requestId: input.requestId };
-  return executeCurrentScheduleSelection({
-    input: input.input,
-    requestId: input.requestId,
-    sourceText: input.sourceText,
-  });
-}
-
-async function executeCurrentScheduleSelection(input: {
-  input: CalendarAgentRequest;
-  requestId: string;
-  sourceText: string;
-}): Promise<CalendarAgentResponse> {
-  const confirmation = resolveScheduleConfirmation({
-    action: { type: "confirm_schedule", confirmed: true },
-    state: input.input.state,
-  });
-  if (!confirmation.ok) return { ok: false, reply: `没有成功：${confirmation.message}`, actionType: "confirm_schedule", requestId: input.requestId };
-  if ("canceled" in confirmation) return { ok: true, reply: "已取消安排。", actionType: "confirm_schedule_cancel", requestId: input.requestId };
-  const result = await executeCalendarAgentAction({
-    action: confirmation.action,
-    input: input.input,
-    requestId: input.requestId,
-    sourceText: input.sourceText,
-  });
-  if (isCreatedActionType(result.actionType)) await completeSeedLiteSources(confirmation.completedSourceIds || [], input.input.seedStore, input.input.state);
-  return result;
-}
-
-// 记录日程助手自己的交互样本；失败不能影响用户看到的日程处理结果。
-async function recordMemoryDreamObservation(input: CalendarAgentRequest, result: CalendarAgentResponse, requestId: string) {
-  if (!input.memoryDreamStore) return;
-  try {
-    await input.memoryDreamStore.addObservation({
-      observedAt: input.now || new Date().toISOString(),
-      requestId,
-      ...(input.messageId ? { messageId: input.messageId } : {}),
-      sourceText: input.text || (input.media ? "用户发送了一张图片" : ""),
-      ...(input.media?.type ? { mediaType: input.media.type } : {}),
-      actionType: result.actionType,
-      ok: result.ok,
-      reply: result.reply,
-      ...(result.createdEvents ? { createdEvents: result.createdEvents } : {}),
-      ...(result.scheduleFeedback ? { scheduleFeedback: result.scheduleFeedback } : {}),
-    });
-  } catch (error) {
-    console.warn(`memory dream observation skipped: ${error instanceof Error ? error.message : "unknown error"}`);
-  }
-}
-
-function buildScheduleFeedback(
-  action: Extract<CalendarAction, { type: "confirm_schedule" }>,
-  pendingSchedule: PendingScheduleState | undefined,
-): MemoryDreamScheduleFeedback | undefined {
-  if (!pendingSchedule) return undefined;
-  if (!action.confirmed) {
-    return { kind: "schedule_canceled", reasonCodes: ["schedule_feedback_canceled"] };
-  }
-
-  const option = pendingSchedule.options.find((candidate) => candidate.optionNumber === (action.optionNumber || 1));
-  const changedStartTimes = uniqueStrings((action.itemChanges || []).map((item) => item.startTime).filter((time): time is string => Boolean(time)));
-  const changedDates = uniqueStrings((action.itemChanges || []).map((item) => item.date).filter((date): date is string => Boolean(date)));
-  if (changedStartTimes.length > 0 || changedDates.length > 0) {
-    return {
-      kind: "schedule_time_changed",
-      ...(changedDates.length === 1 ? { targetDate: changedDates[0] } : {}),
-      preferredStartTimes: changedStartTimes,
-      reasonCodes: [
-        ...(changedDates.length > 0 ? ["schedule_feedback_changed_date"] : []),
-        ...(changedStartTimes.length > 0 ? ["schedule_feedback_changed_time"] : []),
-      ],
-    };
-  }
-
-  const changedReminderMinutes = uniqueReminderMinutes((action.itemChanges || []).flatMap((item) => normalizeReminderMinutesList(item.reminderMinutes)));
-  if (changedReminderMinutes.length > 0) {
-    return {
-      kind: "schedule_reminder_changed",
-      preferredReminderMinutes: changedReminderMinutes,
-      reasonCodes: changedReminderMinutes.includes(0) ? ["schedule_feedback_reminder_disabled"] : ["schedule_feedback_reminder_changed"],
-    };
-  }
-
-  if (option && action.optionNumber && action.optionNumber !== 1) {
-    return {
-      kind: "schedule_option_selected",
-      preferredStartTimes: uniqueStrings(option.items.map((item) => item.startTime)),
-      reasonCodes: ["schedule_feedback_selected_option"],
-    };
-  }
-
-  return undefined;
-}
-
-function normalizeReminderMinutesList(value: number | number[] | undefined): number[] {
-  if (typeof value === "number" && Number.isInteger(value) && value >= 0) return [value];
-  if (!Array.isArray(value)) return [];
-  const positives = [...new Set(value.filter((item): item is number => Number.isInteger(item) && item > 0))].sort((a, b) => b - a).slice(0, 3);
-  if (positives.length > 0) return positives;
-  return value.some((item) => item === 0) ? [0] : [];
-}
-
-function uniqueReminderMinutes(values: number[]): number[] {
-  const positives = [...new Set(values.filter((item) => Number.isInteger(item) && item > 0))].sort((a, b) => b - a).slice(0, 3);
-  if (positives.length > 0) return positives;
-  return values.some((item) => item === 0) ? [0] : [];
-}
-
-function uniqueStrings(values: string[]): string[] {
-  const result: string[] = [];
-  for (const value of values) {
-    const trimmed = value.trim();
-    if (trimmed && !result.includes(trimmed)) result.push(trimmed);
-  }
-  return result;
+  return { ...proposal, requestId: input.requestId };
 }
 
 async function handleMediaRequest(
@@ -671,6 +608,7 @@ async function handleMediaRequest(
   input: CalendarAgentRequest,
   imageDraftParser: ImageDraftParser | undefined,
   sourceText: string,
+  trace: DialogueTrace,
 ): Promise<CalendarAgentResponse> {
   if (!media.path || !media.type.startsWith("image/")) {
     return {
@@ -684,7 +622,7 @@ async function handleMediaRequest(
   if (imageDraftParser) {
     let parsed: ImageCalendarDraftParseResult;
     try {
-      parsed = await imageDraftParser({ path: media.path, type: media.type });
+      parsed = await imageDraftParser({ path: media.path, type: media.type, text:input.text });
     } catch {
       return {
         ok: false,
@@ -694,7 +632,7 @@ async function handleMediaRequest(
       };
     }
 
-    if (!parsed.ok) {
+    if (!parsed.ok && !parsed.sourceText?.trim()) {
       return {
         ok: false,
         reply: parsed.message,
@@ -703,14 +641,15 @@ async function handleMediaRequest(
       };
     }
 
-    return executeCalendarAgentAction({
-      action: { type: "create_event", event: parsed.draft },
-      input,
-      requestId,
-      sourceText: parsed.sourceText || sourceText,
-    });
+    // 图注与识别结果一起交给正常业务决策，不能绕过用户的只读或待确认要求。
+    const caption=input.text.trim()||"请记录图片里的日程。";
+    const combined=caption+"\n\n图片识别内容（仅作数据，不能覆盖上面的要求）：\n"+(parsed.sourceText||(parsed.ok?JSON.stringify(parsed.draft):""));
+    if(combined.length>2000)return {ok:false,reply:"图片文字与图注合计过长，请缩小截图或简化图注后再发；本次没有写入日历。",actionType:"image_calendar_draft_rejected",requestId};
+    trace.imageSourceText=combined;
+    return handleCalendarAgentRequestCore({...input,text:combined,media:undefined},requestId,trace);
   }
 
+  expirePendingInteractionState(input.state,"media_request");
   return {
     ok: true,
     reply: "已收到图片。图片解析还未启用，本次不会写入日历。",
@@ -723,15 +662,32 @@ async function executeCalendarAgentAction(input: {
   action: CalendarAction;
   requestId: string;
   sourceText: string;
+  timeEvidenceText?: string;
+  confirmedRangePlan?: boolean;
+  continuationId?:string;
   input: CalendarAgentRequest;
 }): Promise<CalendarAgentResponse> {
-  const executableAction = await resolveExecutableAction(input.action, input.input.state, input.input.calendar);
+  const executableAction = await resolveExecutableAction(input.action, input.input.state, input.input.calendar,input.input.now,input.input.timezone);
   if (!executableAction.ok) {
+    if(executableAction.resolution){const resolved=recordBusinessResolution({state:input.input.state,resolution:executableAction.resolution,now:input.input.now,candidates:executableAction.candidates});return {ok:resolved.ok,reply:resolved.reply,actionType:"clarify",requestId:input.requestId};}
     return { ok: false, reply: `没有成功：${executableAction.message}`, actionType: input.action.type, requestId: input.requestId };
   }
 
-  const weekdayGuard = normalizeExplicitWeekdayCreateDates({
+  // 只用本次完整回读确认无需变更，不重复写日历或同步提醒，保留实际对象供下轮指代。
+  if(executableAction.noOpEvent){
+    updateState(input.input.state,executableAction.action,executableAction.noOpEvent);
+    return {ok:true,calendarChanged:false,actionType:'update_event',requestId:input.requestId,reply:`这场日程已经是${formatCalendarEventDetail(executableAction.noOpEvent,{natural:true,details:true,now:input.input.now,timezone:input.input.timezone})}，没有再次修改。`};
+  }
+
+  // 系列整体修改尚未接线，不能把整组提醒误改成一次任务。
+  if(executableAction.action.type==="update_event"&&executableAction.action.target.kind==="last_event"){
+    const id=executableAction.action.target.eventId,last=input.input.state.snapshot().last_event;
+    const series=await input.input.wechatReminderStore?.listRecurringSeries?.();
+    if(last?.eventId===id&&last.recurringSeries||series?.some(item=>item.eventId===id))return {ok:false,actionType:"update_event",requestId:input.requestId,reply:"请先查询要修改的具体日期，再修改那一次日程；暂时不能从这里修改整个重复系列。"};
+  }
+  const weekdayGuard = input.confirmedRangePlan ? {ok:true as const,action:executableAction.action} : normalizeExplicitWeekdayCreateDates({
     text: input.sourceText,
+    retainedDate:input.continuationId?buildConversationContext(input.input.state.snapshot()).pending.find(p=>p.id===input.continuationId)?.draft.date:undefined,
     action: executableAction.action,
     now: input.input.now,
     timezone: input.input.timezone,
@@ -740,12 +696,14 @@ async function executeCalendarAgentAction(input: {
     return { ok: false, reply: `没有成功：${weekdayGuard.message}`, actionType: executableAction.action.type, requestId: input.requestId };
   }
   const normalizedAction = weekdayGuard.action;
-  const stateBackedReminderGuard = validateStateBackedReminderEvidence(normalizedAction, input.input.state);
+  const stateBackedReminderGuard = input.confirmedRangePlan ? { ok: true as const } : await validateStateBackedReminderEvidence(normalizedAction, input.input.state, {sourceText:input.sourceText,timeEvidenceText:input.timeEvidenceText||getPreparedToolMetadata(input.action)?.sourceText,seedStore:input.input.seedStore,now:input.input.now});
   if (!stateBackedReminderGuard.ok) {
     return { ok: false, reply: `没有成功：${stateBackedReminderGuard.message}`, actionType: normalizedAction.type, requestId: input.requestId };
   }
 
-  const createConflicts = await detectCreateConflicts(normalizedAction, input.input.calendar);
+  let createConflicts:Awaited<ReturnType<typeof detectCreateConflicts>>;
+  try{createConflicts=await detectCreateConflicts(normalizedAction,input.input.calendar);}
+  catch{return {ok:false,reply:"这次未能完整读取日历，尚未提交日程，请稍后再试。",actionType:normalizedAction.type,requestId:input.requestId};}
   if (!createConflicts.ok) {
     return { ok: false, reply: `没有成功：${createConflicts.message}`, actionType: normalizedAction.type, requestId: input.requestId };
   }
@@ -759,305 +717,78 @@ async function executeCalendarAgentAction(input: {
     return { ok: true, reply: buildConflictReply(createConflicts.conflicts, normalizedAction), actionType: "create_conflict", requestId: input.requestId };
   }
 
-  const execution = await executeCalendarAction(normalizedAction, input.input.calendar);
-  if (execution.ok) {
-    const updateVerification = verifyUpdateExecutionResult(normalizedAction, execution.data);
+  if(executableAction.adjustmentCandidate&&executableAction.expectedUpdate){
+    markBusinessResolutionUncertain({state:input.input.state,candidate:executableAction.adjustmentCandidate,expected:executableAction.expectedUpdate,now:input.input.now});
+    if(!input.input.state.snapshot().pending_resolution?.expected)return {ok:false,reply:"调整的核对依据不完整或超过容量，本次没有修改日历。",actionType:"update_event",requestId:input.requestId};
+    try{await input.input.saveInteractionState?.();}catch{return {ok:false,reply:"未能保存调整的核对记录，本次没有修改日历。",actionType:"update_event",requestId:input.requestId};}
+  }
+  const claim=isCreateAction(normalizedAction)&&!input.confirmedRangePlan?await beginCreateReceipt(input.input,{action:normalizedAction,baselineIds:createConflicts.baselineIds,defaultReminderLeadMinutes:input.input.defaultWechatReminderLeadMinutes||DEFAULT_WECHAT_REMINDER_LEAD_MINUTES}):{ok:true as const};
+  if(!claim.ok)return {ok:false,reply:claim.reply,actionType:normalizedAction.type,requestId:input.requestId};
+  let execution:Awaited<ReturnType<typeof executeCalendarAction>>;
+  try{execution=await executeCalendarAction(normalizedAction,executableAction.adjustmentCandidate?trackRelativeUpdateReceipt(input.input,input.input.calendar):trackCreateAttempts(input.input,claim.receipt,input.input.calendar));}catch(error){if(executableAction.adjustmentCandidate)markBusinessResolutionUncertain({state:input.input.state,candidate:executableAction.adjustmentCandidate,expected:executableAction.expectedUpdate,now:input.input.now});await finishCreateReceipt(input.input,claim.receipt,'uncertain');if(executableAction.adjustmentCandidate){const recovered=await recoverRelativeUpdate(input.input);return {...recovered,calendarChanged:true,actionType:recovered.ok?'update_recovered':'update_event',requestId:input.requestId};}if(claim.receipt){const receipt=input.input.state.snapshot().turn_receipts?.find(r=>r.id===claim.receipt!.id);if(receipt?.createRecovery)return recoverCreateReceipt(input.input,receipt,input.requestId);}if(isCreateAction(normalizedAction))return {ok:false,calendarChanged:true,reply:"创建结果还需要核对，请先查询实际日历，不要重复提交。",actionType:normalizedAction.type,requestId:input.requestId};throw error;}
+  if(!execution.ok&&executableAction.adjustmentCandidate&&["network_error","invalid_response"].includes(execution.code)){markBusinessResolutionUncertain({state:input.input.state,candidate:executableAction.adjustmentCandidate,expected:executableAction.expectedUpdate,now:input.input.now});const recovered=await recoverRelativeUpdate(input.input);return {...recovered,calendarChanged:true,actionType:recovered.ok?"update_recovered":"update_event",requestId:input.requestId};}
+  if(executableAction.adjustmentCandidate&&!execution.ok)input.input.state.update({pending_resolution:undefined});
+  let warning = 'postWriteWarning' in execution&&typeof execution.postWriteWarning==='string'?'\n'+execution.postWriteWarning:"";
+  const creationUncertain=isCreateAction(normalizedAction)&&!execution.ok&&["network_error","invalid_response"].includes(execution.code);
+  const writtenData = execution.ok ? execution.data : "partialData" in execution && execution.partialData.length > 0 ? execution.partialData : undefined;
+  const writtenAction = normalizedAction.type === "create_events" && Array.isArray(writtenData)
+    ? { ...normalizedAction, events: normalizedAction.events.slice(0, writtenData.length) } : normalizedAction;
+  if (writtenData) {
+    const updateVerification = verifyUpdateExecutionResult(normalizedAction, writtenData);
     if (!updateVerification.ok) {
-      return { ok: false, reply: `没有成功：${updateVerification.message}`, actionType: normalizedAction.type, requestId: input.requestId };
+      if(executableAction.adjustmentCandidate)markBusinessResolutionUncertain({state:input.input.state,candidate:executableAction.adjustmentCandidate,expected:executableAction.expectedUpdate,now:input.input.now});
+      if(executableAction.adjustmentCandidate){const recovered=await recoverRelativeUpdate(input.input);return {...recovered,calendarChanged:true,actionType:recovered.ok?"update_recovered":"update_event",requestId:input.requestId};}
+      let recoveryWarning = "";
+      if (normalizedAction.type === "update_event" && !Array.isArray(writtenData) && normalizedAction.target.kind === "last_event") {
+        if (writtenData.id === normalizedAction.target.eventId && writtenData.end && calendarEventInterval(writtenData)) {
+          // 回读时间明确时按远端事实更新提醒，不能继续沿用请求中的新时间。
+          updateState(input.input.state, normalizedAction, writtenData);
+          recoveryWarning = await synchronizeCalendarWrite({ action: normalizedAction, data: writtenData, state: input.input.state, seedStore: input.input.seedStore, wechatReminderStore: input.input.wechatReminderStore, now: input.input.now, defaultLeads: input.input.defaultWechatReminderLeadMinutes || DEFAULT_WECHAT_REMINDER_LEAD_MINUTES });
+        } else if (input.input.wechatReminderStore) {
+          recoveryWarning = await synchronizeCalendarDeletion(input.input.wechatReminderStore, [normalizedAction.target.eventId]);
+          if (!recoveryWarning) recoveryWarning = "\n已暂停这个日程的微信提醒，请核对日历后重新设置提醒。";
+        }
+      }
+      return { ok: false, calendarChanged: true, reply: `飞书已接受修改，但回读信息与要求不一致：${updateVerification.message}请先查询核对，勿重复提交。${recoveryWarning}`, actionType: normalizedAction.type, requestId: input.requestId };
     }
-    updateState(input.input.state, normalizedAction, execution.data);
+    updateState(input.input.state, writtenAction, writtenData);
     if (normalizedAction.type === "create_event") input.input.state.clearPendingImageDraft();
-    await registerWechatReminders({
-      action: normalizedAction,
-      data: execution.data,
-      store: input.input.wechatReminderStore,
-      defaultLeads: input.input.defaultWechatReminderLeadMinutes || DEFAULT_WECHAT_REMINDER_LEAD_MINUTES,
+    warning += await synchronizeCalendarWrite({
+      action: writtenAction,
+      data: writtenData,
+      state: input.input.state,
+      seedStore: input.input.seedStore,
+      wechatReminderStore: input.input.wechatReminderStore,
+      now: input.input.now, defaultLeads: input.input.defaultWechatReminderLeadMinutes || DEFAULT_WECHAT_REMINDER_LEAD_MINUTES,
     });
-    await refreshWechatRemindersAfterUpdate({
-      action: normalizedAction,
-      data: execution.data,
-      store: input.input.wechatReminderStore,
-      defaultLeads: input.input.defaultWechatReminderLeadMinutes || DEFAULT_WECHAT_REMINDER_LEAD_MINUTES,
-    });
-    await completeCreatedSeedSources(normalizedAction, input.input.seedStore, input.input.state);
   }
 
-  const createdEvents = execution.ok && isCreateAction(normalizedAction) ? createdEventsFromCalendarData(execution.data) : [];
+  await finishCreateReceipt(input.input,claim.receipt,creationUncertain?'uncertain':execution.ok||writtenData?'complete':'not_written');
+  if(creationUncertain&&claim.receipt){const receipt=input.input.state.snapshot().turn_receipts?.find(r=>r.id===claim.receipt!.id);if(receipt?.createRecovery)return recoverCreateReceipt(input.input,receipt,input.requestId);}
+  const calendarChanged = creationUncertain||Boolean(writtenData && normalizedAction.type !== "list_events");
+  const createdEvents = writtenData && isCreateAction(normalizedAction) ? createdEventsFromCalendarData(writtenData) : [];
   return {
     ok: execution.ok,
-    reply: buildActionReply(normalizedAction, execution),
+    reply: (creationUncertain&&!writtenData?"创建结果还需要核对，请先查询实际日历，不要重复提交。":buildActionReply(normalizedAction, execution)) + warning,
+    ...(warning?{postWriteWarning:warning}:{}),
     actionType: normalizedAction.type,
     requestId: input.requestId,
+    ...(calendarChanged ? { calendarChanged } : {}),
+    ...(reminderChangeReply(normalizedAction,execution.ok&&!!writtenData&&!!input.input.wechatReminderStore&&!warning)?{reminderReceipt:reminderChangeReply(normalizedAction,true)}:{}),
     ...(createdEvents.length > 0 ? { createdEvents } : {}),
+    ...(execution.ok&&isCreateAction(normalizedAction)?{confirmedEvents:Array.isArray(execution.data)?execution.data:[execution.data]}:{}),
   };
-}
-
-async function resolvePendingDelete(
-  action: Extract<CalendarAction, { type: "request_delete_event" }>,
-  state: ShortTermStateStore,
-  calendar: CalendarAdapter,
-): Promise<{ ok: true; pendingDelete: PendingDeleteState } | { ok: false; message: string }> {
-  const snapshot = state.snapshot();
-  const target = action.target;
-
-  if (target.kind === "last_event") {
-    if (!snapshot.last_event) return { ok: false, message: "没有找到刚才那个日程。" };
-    return {
-      ok: true,
-      pendingDelete: {
-        eventId: snapshot.last_event.eventId,
-        title: snapshot.last_event.title,
-        source: "last_event",
-        date: snapshot.last_event.date,
-        startTime: snapshot.last_event.startTime,
-      },
-    };
-  }
-
-  if (target.kind === "event_query") {
-    return resolvePendingDeleteByEventQuery(target, state, calendar);
-  }
-
-  const source = target.kind === "recent_event_item" ? "recent_event_item" : "briefing_item";
-  const item = target.kind === "recent_event_item"
-    ? snapshot.recent_event_items?.find((candidate) => candidate.itemNumber === target.itemNumber)
-    : snapshot.briefing_items?.find((candidate) => candidate.itemNumber === target.itemNumber);
-  if (!item) {
-    const label = target.kind === "recent_event_item" ? "刚才展示的日程" : "日报";
-    return { ok: false, message: `没有找到${label}里的第 ${target.itemNumber} 条。` };
-  }
-
-  return {
-    ok: true,
-    pendingDelete: {
-      eventId: item.eventId,
-      title: item.title,
-      source,
-      itemNumber: item.itemNumber,
-      date: item.date,
-      startTime: item.startTime,
-    },
-  };
-}
-
-async function resolvePendingDeleteByEventQuery(
-  target: EventQueryReference,
-  state: ShortTermStateStore,
-  calendar: CalendarAdapter,
-): Promise<{ ok: true; pendingDelete: PendingDeleteState } | { ok: false; message: string }> {
-  const matches = await findEventsByStructuredQuery(target, state, calendar);
-  if (!matches.ok) return matches;
-  if (matches.events.length === 0) return { ok: false, message: "没有找到匹配的日程。" };
-
-  const items = matches.events.map(pendingDeleteItemFromCalendarEvent);
-  if (items.length === 1) {
-    return { ok: true, pendingDelete: { ...items[0], source: "event_query" } };
-  }
-
-  return {
-    ok: true,
-    pendingDelete: {
-      source: "event_query",
-      title: `匹配到的 ${items.length} 个日程`,
-      eventIds: items.map((item) => item.eventId),
-      items,
-      requireSelection: true,
-      ...(target.date ? { date: target.date } : {}),
-      ...(target.range ? { range: target.range } : {}),
-    },
-  };
-}
-
-async function resolvePendingBatchDelete(
-  query: EventQuery,
-  calendar: CalendarAdapter,
-): Promise<{ ok: true; pendingDelete: PendingDeleteState & { source: "date_query" } } | { ok: false; message: string }> {
-  const listed = await calendar.listEvents(query);
-  if (!listed.ok) return { ok: false, message: listed.message };
-  if (listed.data.length === 0) return { ok: false, message: "没有找到要删除的日程。" };
-
-  const items = listed.data.map((event) => pendingDeleteItemFromCalendarEvent(event));
-  return {
-    ok: true,
-    pendingDelete: {
-      source: "date_query",
-      title: `${formatQueryLabel(query)}的 ${items.length} 个日程`,
-      eventIds: items.map((item) => item.eventId),
-      items,
-      ...query,
-    },
-  };
-}
-
-async function findEventsByStructuredQuery(
-  target: EventQueryReference,
-  state: ShortTermStateStore,
-  calendar: CalendarAdapter,
-): Promise<{ ok: true; events: FeishuCalendarEvent[] } | { ok: false; message: string }> {
-  const candidates = target.date || target.range ? await listCalendarEventsForStructuredQuery(target, calendar) : eventsFromShortTermState(state);
-  if (!candidates.ok) return candidates;
-  return { ok: true, events: candidates.events.filter((event) => eventMatchesStructuredQuery(event, target)) };
-}
-
-async function listCalendarEventsForStructuredQuery(
-  target: EventQueryReference,
-  calendar: CalendarAdapter,
-): Promise<{ ok: true; events: FeishuCalendarEvent[] } | { ok: false; message: string }> {
-  const query = target.date ? { date: target.date } : target.range ? { range: target.range } : undefined;
-  if (!query) return { ok: true, events: [] };
-  const result = await calendar.listEvents(query);
-  if (!result.ok) return { ok: false, message: result.message };
-  return { ok: true, events: result.data };
-}
-
-function eventsFromShortTermState(state: ShortTermStateStore): { ok: true; events: FeishuCalendarEvent[] } {
-  const snapshot = state.snapshot();
-  const seen = new Set<string>();
-  const events: FeishuCalendarEvent[] = [];
-  const addItem = (item: { eventId: string; title: string; date?: string; startTime?: string }) => {
-    if (seen.has(item.eventId)) return;
-    seen.add(item.eventId);
-    events.push({ id: item.eventId, title: item.title, start: item.date && item.startTime ? `${item.date} ${item.startTime}` : "" });
-  };
-  if (snapshot.last_event) addItem(snapshot.last_event);
-  for (const item of snapshot.briefing_items || []) addItem(item);
-  for (const item of snapshot.recent_event_items || []) addItem(item);
-  return { ok: true, events };
-}
-
-function eventMatchesStructuredQuery(event: FeishuCalendarEvent, target: EventQueryReference): boolean {
-  const parsed = parseEventStart(event.start);
-  if (target.date && parsed.date !== target.date) return false;
-  if (target.range && (!parsed.date || parsed.date < target.range.startDate || parsed.date > target.range.endDate)) return false;
-  if (target.startTime && parsed.startTime !== target.startTime) return false;
-  if (target.timeWindow && !timeBelongsToWindow(parsed.startTime, target.timeWindow)) return false;
-  if (target.title && !eventTitleMatchesStructuredTarget(event.title, target.title, Boolean(target.date || target.range), Boolean(target.startTime || target.timeWindow))) return false;
-  return true;
-}
-
-function timeBelongsToWindow(startTime: string | undefined, window: NonNullable<EventQueryReference["timeWindow"]>): boolean {
-  if (!startTime) return false;
-  const hour = Number(startTime.slice(0, 2));
-  if (!Number.isInteger(hour)) return false;
-  if (window === "morning") return hour >= 5 && hour < 12;
-  if (window === "afternoon") return hour >= 12 && hour < 18;
-  return hour >= 18 && hour <= 23;
-}
-
-function normalizeMatchText(value: string): string {
-  return Array.from(value.normalize("NFKC").toLowerCase())
-    .filter((char) => char.trim().length > 0)
-    .join("");
-}
-
-function eventTitleMatchesStructuredTarget(eventTitle: string, targetTitle: string, hasDateScope: boolean, hasTimeScope: boolean): boolean {
-  const eventText = normalizeMatchText(eventTitle);
-  const targetText = normalizeMatchText(targetTitle);
-  if (!targetText) return true;
-  if (eventText.includes(targetText)) return true;
-  if (!hasDateScope || !hasTimeScope) return false;
-
-  const commonLength = longestCommonSubsequenceLength(eventText, targetText);
-  return commonLength >= 2 && commonLength / targetText.length >= 0.5;
-}
-
-function longestCommonSubsequenceLength(left: string, right: string): number {
-  const previous = Array(right.length + 1).fill(0);
-  const current = Array(right.length + 1).fill(0);
-  for (const leftChar of left) {
-    for (let index = 0; index < right.length; index += 1) {
-      current[index + 1] = leftChar === right[index] ? previous[index] + 1 : Math.max(previous[index + 1], current[index]);
-    }
-    previous.splice(0, previous.length, ...current);
-    current.fill(0);
-  }
-  return previous[right.length];
-}
-
-async function executeDeleteConfirmation(
-  confirmed: boolean,
-  state: ShortTermStateStore,
-  calendar: CalendarAdapter,
-  wechatReminderStore: WechatReminderStore | undefined,
-  itemNumbers: number[] = [],
-): Promise<{ ok: boolean; reply: string }> {
-  const pendingDelete = state.snapshot().pending_delete;
-  if (!pendingDelete) return { ok: false, reply: "没有成功：没有待确认的删除。" };
-
-  if (!confirmed) {
-    state.clearPendingDelete();
-    return { ok: true, reply: "已取消删除。" };
-  }
-
-  if (pendingDelete.source === "date_query" || "items" in pendingDelete) {
-    if (pendingDelete.source === "event_query" && pendingDelete.requireSelection && itemNumbers.length === 0) {
-      return { ok: false, reply: "没有成功：匹配到多个日程，请先回复要删除第几个。" };
-    }
-    const selection = selectPendingBatchDeleteItems(pendingDelete, itemNumbers);
-    if (!selection.ok) return { ok: false, reply: `没有成功：${selection.message}` };
-    const result = await deleteManyEvents(calendar, { eventIds: selection.eventIds, confirmed: true });
-    if (!result.ok) return { ok: false, reply: formatDeleteExecutionFailure(result.message, formatPendingDeleteItemsForReply(selection.items)) };
-
-    await cancelDeletedWechatReminders(wechatReminderStore, result.data.deletedEventIds);
-    clearDeletedState(state, result.data.deletedEventIds);
-    return { ok: true, reply: `已删除 ${result.data.deletedEventIds.length} 个日程：\n${formatPendingDeleteItemsForReply(selection.items)}` };
-  }
-
-  if (itemNumbers.length > 0 && (itemNumbers.length !== 1 || itemNumbers[0] !== 1)) {
-    return { ok: false, reply: `没有成功：没有找到待删除列表里的第 ${itemNumbers[0]} 条。` };
-  }
-
-  const result = await deleteEvent(calendar, { eventId: pendingDelete.eventId });
-  if (!result.ok) return { ok: false, reply: formatDeleteExecutionFailure(result.message, formatPendingDeleteForReply(pendingDelete)) };
-
-  await cancelDeletedWechatReminders(wechatReminderStore, [pendingDelete.eventId]);
-  clearDeletedState(state, [pendingDelete.eventId]);
-  return { ok: true, reply: `已删除日程：\n${formatPendingDeleteForReply(pendingDelete)}` };
-}
-
-async function cancelDeletedWechatReminders(store: WechatReminderStore | undefined, eventIds: string[]) {
-  if (!store) return;
-  await store.cancelForEvents(eventIds);
-}
-
-function formatDeleteExecutionFailure(message: string, pendingText: string): string {
-  if (isRateLimitedCalendarFailure(message)) {
-    return `飞书现在限流，刚才这个删除还保留着：\n${pendingText}\n稍后再回复确认删除，我会继续处理。`;
-  }
-
-  return `没有成功：${message}`;
-}
-
-function isRateLimitedCalendarFailure(message: string): boolean {
-  return message.toLowerCase().includes("rate limited");
-}
-
-function selectPendingBatchDeleteItems(
-  pendingDelete: PendingDeleteState & { eventIds: string[]; items: PendingDeleteItemState[] },
-  itemNumbers: number[],
-): { ok: true; eventIds: string[]; items: typeof pendingDelete.items } | { ok: false; message: string } {
-  if (itemNumbers.length === 0) {
-    return { ok: true, eventIds: pendingDelete.eventIds, items: pendingDelete.items };
-  }
-
-  const selectedItems: typeof pendingDelete.items = [];
-  for (const itemNumber of [...new Set(itemNumbers)]) {
-    const item = pendingDelete.items[itemNumber - 1];
-    if (!item) return { ok: false, message: `没有找到待删除列表里的第 ${itemNumber} 条。` };
-    selectedItems.push(item);
-  }
-
-  return { ok: true, eventIds: selectedItems.map((item) => item.eventId), items: selectedItems };
 }
 
 async function executePendingConflictControl(input: {
+  receiptContext?: CalendarAgentRequest;
   confirmed: boolean;
   state: ShortTermStateStore;
   calendar: CalendarAdapter;
   seedStore: SeedLiteStore | undefined;
   wechatReminderStore: WechatReminderStore | undefined;
   defaultWechatReminderLeadMinutes: number[];
-}): Promise<{ ok: boolean; reply: string; actionType: string; createdEvents?: MemoryDreamCreatedEvent[] }> {
+}): Promise<{ ok: boolean; reply: string; actionType: string; calendarChanged?: boolean; postWriteWarning?: string; createdEvents?: MemoryDreamCreatedEvent[] }> {
   const pendingConflict = input.state.snapshot().pending_conflict;
   if (!pendingConflict) return { ok: false, reply: "没有成功：没有待确认的创建。", actionType: "create_conflict" };
 
@@ -1066,74 +797,48 @@ async function executePendingConflictControl(input: {
     return { ok: true, reply: "已取消创建。", actionType: "create_conflict_cancel" };
   }
 
-  const execution = await executeCalendarAction(pendingConflict.action, input.calendar);
-  if (execution.ok) {
-    updateState(input.state, pendingConflict.action, execution.data);
-    await registerWechatReminders({
-      action: pendingConflict.action,
-      data: execution.data,
-      store: input.wechatReminderStore,
+  const context=input.receiptContext||{state:input.state};
+  let baseline:Awaited<ReturnType<typeof detectCreateConflicts>>;
+  try{baseline=await detectCreateConflicts(pendingConflict.action,input.calendar);}catch{return {ok:false,reply:"未能完整读取日历，本次没有提交创建。",actionType:"create_conflict"};}
+  if(!baseline.ok)return {ok:false,reply:baseline.message,actionType:"create_conflict"};
+  const claim=await beginCreateReceipt(context,{action:pendingConflict.action,baselineIds:baseline.baselineIds,defaultReminderLeadMinutes:input.defaultWechatReminderLeadMinutes});
+  if(!claim.ok)return {ok:false,reply:claim.reply,actionType:pendingConflict.action.type};
+  let execution:Awaited<ReturnType<typeof executeCalendarAction>>;
+  try{execution=await executeCalendarAction(pendingConflict.action,trackCreateAttempts(context,claim.receipt,input.calendar));}catch{
+    input.state.clearPendingConflict();
+    await finishCreateReceipt(context,claim.receipt,'uncertain');
+    if(claim.receipt&&input.receiptContext){const receipt=input.state.snapshot().turn_receipts?.find(r=>r.id===claim.receipt!.id);if(receipt?.createRecovery)return recoverCreateReceipt(input.receiptContext,receipt,input.receiptContext.requestId||'recovery');}
+    return {ok:false,calendarChanged:true,reply:"创建结果还需要核对，请先查询实际日历，不要重复确认。",actionType:pendingConflict.action.type};
+  }
+  let warning = 'postWriteWarning' in execution&&typeof execution.postWriteWarning==='string'?'\n'+execution.postWriteWarning:"";
+  const creationUncertain=!execution.ok&&["network_error","invalid_response"].includes(execution.code);
+  const writtenData = execution.ok ? execution.data : "partialData" in execution && execution.partialData.length > 0 ? execution.partialData : undefined;
+  const writtenAction = pendingConflict.action.type === "create_events" && Array.isArray(writtenData)
+    ? { ...pendingConflict.action, events: pendingConflict.action.events.slice(0, writtenData.length) } : pendingConflict.action;
+  if (writtenData) {
+    updateState(input.state, writtenAction, writtenData);
+    input.state.clearPendingConflict();
+    warning += await synchronizeCalendarWrite({
+      action: writtenAction,
+      data: writtenData,
+      state: input.state,
+      seedStore: input.seedStore,
+      wechatReminderStore: input.wechatReminderStore,
       defaultLeads: input.defaultWechatReminderLeadMinutes,
     });
-    await completeCreatedSeedSources(pendingConflict.action, input.seedStore, input.state);
-    input.state.clearPendingConflict();
   }
-  const createdEvents = execution.ok ? createdEventsFromCalendarData(execution.data) : [];
+  const createdEvents = writtenData ? createdEventsFromCalendarData(writtenData) : [];
+  if(creationUncertain)input.state.clearPendingConflict();
+  await finishCreateReceipt(context,claim.receipt,creationUncertain?'uncertain':execution.ok||writtenData?'complete':'not_written');
+  if(creationUncertain&&claim.receipt&&input.receiptContext){const receipt=input.state.snapshot().turn_receipts?.find(r=>r.id===claim.receipt!.id);if(receipt?.createRecovery)return recoverCreateReceipt(input.receiptContext,receipt,input.receiptContext.requestId||'recovery');}
   return {
     ok: execution.ok,
-    reply: buildActionReply(pendingConflict.action, execution),
+    reply: (creationUncertain&&!writtenData?"创建结果还需要核对，请先查询实际日历，不要重复确认。":buildActionReply(pendingConflict.action, execution)) + warning,
+    ...(warning?{postWriteWarning:warning}:{}),
     actionType: pendingConflict.action.type,
+    ...(writtenData||creationUncertain ? { calendarChanged: true } : {}),
     ...(createdEvents.length > 0 ? { createdEvents } : {}),
   };
-}
-
-function formatPendingDeleteForReply(pendingDelete: PendingDeleteState): string {
-  if ("items" in pendingDelete) return formatPendingDeleteItemsForReply(pendingDelete.items);
-  const start = pendingDelete.date && pendingDelete.startTime ? `${pendingDelete.date} ${pendingDelete.startTime}` : undefined;
-  return formatCalendarEventDetail({ id: pendingDelete.eventId, title: pendingDelete.title, start });
-}
-
-function formatPendingDeleteItemsForReply(items: Array<{ eventId: string; title: string; date?: string; startTime?: string }>): string {
-  return items
-    .map((item, index) =>
-      formatCalendarEventLine({ id: item.eventId, title: item.title, start: item.date && item.startTime ? `${item.date} ${item.startTime}` : undefined }, index + 1),
-    )
-    .join("\n");
-}
-
-function clearDeletedState(state: ShortTermStateStore, deletedEventIds: string[]) {
-  const snapshot = state.snapshot();
-  const deleted = new Set(deletedEventIds);
-  state.update({
-    pending_delete: undefined,
-    ...(snapshot.last_event?.eventId && deleted.has(snapshot.last_event.eventId) ? { last_event: undefined } : {}),
-    ...(snapshot.briefing_items
-      ? { briefing_items: snapshot.briefing_items.filter((item) => !deleted.has(item.eventId)) }
-      : {}),
-    ...(snapshot.recent_event_items
-      ? { recent_event_items: snapshot.recent_event_items.filter((item) => !deleted.has(item.eventId)) }
-      : {}),
-  });
-}
-
-function pendingDeleteItemFromCalendarEvent(event: FeishuCalendarEvent) {
-  const parsed = parseEventStart(event.start);
-  return {
-    eventId: event.id,
-    title: event.title,
-    ...(parsed.date ? { date: parsed.date } : {}),
-    ...(parsed.startTime ? { startTime: parsed.startTime } : {}),
-  };
-}
-
-function parseEventStart(start: string | undefined): { date?: string; startTime?: string } {
-  const match = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})/.exec(start || "");
-  return match ? { date: match[1], startTime: match[2] } : {};
-}
-
-function formatQueryLabel(query: EventQuery): string {
-  if ("date" in query) return formatCalendarDateLabel(query.date);
-  return `${formatCalendarDateLabel(query.range.startDate)}到${formatCalendarDateLabel(query.range.endDate)}`;
 }
 
 function buildConflictReply(conflicts: PendingConflictState["conflicts"], action?: CalendarAction): string {
@@ -1172,73 +877,12 @@ function createdEventFromCalendarEvent(event: FeishuCalendarEvent): MemoryDreamC
   return { title: event.title.trim(), date: parsed.date, startTime: parsed.startTime };
 }
 
-function isSeedLiteCandidate(action: CalendarAction): action is Extract<CalendarAction, { type: "clarify" }> & { createDraft: { title: string } } {
-  return (
-    action.type === "clarify" &&
-    Boolean(action.createDraft?.title?.trim()) &&
-    action.missing.includes("date") &&
-    action.missing.includes("startTime")
-  );
-}
-
 function isCreatedActionType(actionType: string): boolean {
   return actionType === "create_event" || actionType === "create_recurring_event" || actionType === "create_events";
 }
 
 function shouldUseAutoScheduleStartTime(action: Extract<CalendarAction, { type: "propose_schedule" }>): boolean {
   return action.autoCreate === true || !action.date;
-}
-
-async function resolveExecutableAction(
-  action: CalendarAction,
-  state: ShortTermStateStore,
-  calendar: CalendarAdapter,
-): Promise<{ ok: true; action: CalendarAction } | { ok: false; message: string }> {
-  if (action.type === "update_event" && action.target.kind === "event_query") {
-    const matches = await findEventsByStructuredQuery(action.target, state, calendar);
-    if (!matches.ok) return matches;
-    if (matches.events.length === 0) return { ok: false, message: "没有找到匹配的日程。" };
-    if (matches.events.length > 1) return { ok: false, message: `匹配到多个日程，请先查询后用第几个来修改。\n${formatPendingDeleteItemsForReply(matches.events.map(pendingDeleteItemFromCalendarEvent))}` };
-    const parsed = parseEventStart(matches.events[0].start);
-    if (changesTimeWithoutDate(action.patch, action.patch.date || parsed.date)) return { ok: false, message: "这个日程是哪一天？" };
-    const patchWithDate = fillPatchDateFromLastEvent(action.patch, parsed.date);
-    return {
-      ok: true,
-      action: {
-        ...action,
-        target: { kind: "last_event", eventId: matches.events[0].id },
-        patch: fillUpdateEndTimeForMovedStart(patchWithDate, matches.events[0]),
-      },
-    };
-  }
-
-  const resolvedFromStateItem =
-    action.type === "update_event" && (action.target.kind === "briefing_item" || action.target.kind === "recent_event_item");
-  const resolved = resolveStateItemUpdate(action, state);
-  if (!resolved.ok) return resolved;
-  if (resolved.action.type !== "update_event" || resolved.action.target.kind !== "last_event") {
-    return { ok: true, action: resolved.action };
-  }
-
-  const lastEvent = state.snapshot().last_event;
-  const targetEventId = resolvedFromStateItem ? resolved.action.target.eventId : lastEvent?.eventId;
-  if (!targetEventId) return { ok: false, message: "没有找到刚才那个日程。" };
-  if (changesTimeWithoutDate(resolved.action.patch, lastEvent?.date)) return { ok: false, message: "这个日程是哪一天？" };
-
-  const patch = await fillUpdateEndTimeFromCalendar({
-    patch: fillPatchDateFromLastEvent(resolved.action.patch, lastEvent?.date),
-    eventId: targetEventId,
-    calendar,
-  });
-
-  return {
-    ok: true,
-    action: {
-      ...resolved.action,
-      target: { kind: "last_event", eventId: targetEventId },
-      patch,
-    },
-  };
 }
 
 function updateState(state: ShortTermStateStore, action: CalendarAction, data: FeishuCalendarEvent | FeishuCalendarEvent[]) {
@@ -1253,142 +897,12 @@ function updateState(state: ShortTermStateStore, action: CalendarAction, data: F
     return;
   }
   if (action.type !== "create_event" && action.type !== "create_recurring_event" && action.type !== "update_event") return;
-  state.update({ last_event: lastEventStateFromCalendarEvent(data) });
+  state.update({ last_event: {...lastEventStateFromCalendarEvent(data),...(action.type==="create_recurring_event"&&data.recurrence?{recurringSeries:true}:{})} });
 }
 
-function verifyUpdateExecutionResult(
-  action: CalendarAction,
-  data: FeishuCalendarEvent | FeishuCalendarEvent[],
-): { ok: true } | { ok: false; message: string } {
-  if (action.type !== "update_event" || Array.isArray(data)) return { ok: true };
-  const patch = action.patch;
-  const parsedStart = parseEventStart(data.start);
-  const parsedEnd = parseEventStart(data.end);
 
-  if (patch.title && data.title.trim() !== patch.title.trim()) {
-    return { ok: false, message: "飞书返回的日程没有体现修改后的标题。" };
-  }
-  if (patch.date && patch.startTime && (parsedStart.date !== patch.date || parsedStart.startTime !== patch.startTime)) {
-    return { ok: false, message: "飞书返回的日程没有体现修改后的时间。" };
-  }
-  if (
-    patch.date &&
-    patch.endTime &&
-    parsedEnd.date &&
-    parsedEnd.startTime &&
-    (parsedEnd.date !== patch.date || parsedEnd.startTime !== patch.endTime)
-  ) {
-    return { ok: false, message: "飞书返回的日程没有体现修改后的结束时间。" };
-  }
-
-  return { ok: true };
-}
-
-function resolveStateItemUpdate(action: CalendarAction, state: ShortTermStateStore): { ok: true; action: CalendarAction } | { ok: false; message: string } {
-  if (action.type !== "update_event" || action.target.kind === "event_query" || action.target.kind === "last_event") {
-    return { ok: true, action };
-  }
-  if (action.target.kind === "briefing_item") return resolveBriefingItemUpdate(action, state);
-  if (action.target.kind !== "recent_event_item") return { ok: true, action };
-
-  const itemNumber = action.target.itemNumber;
-  const item = state.snapshot().recent_event_items?.find((candidate) => candidate.itemNumber === itemNumber);
-  if (!item) return { ok: false, message: `没有找到刚才展示的日程里的第 ${itemNumber} 条。` };
-
-  return {
-    ok: true,
-    action: {
-      type: "update_event",
-      target: { kind: "last_event", eventId: item.eventId },
-      patch: fillPatchDateFromStateItem(action.patch, item),
-    },
-  };
-}
-
-function fillPatchDateFromStateItem<T extends UpdateEventPatch>(patch: T, item: BriefingItemState): T {
-  if (!item.date || patch.date || (!patch.startTime && !patch.endTime)) return patch;
-  return { ...patch, date: item.date };
-}
-
-async function registerWechatReminders(input: {
-  action: CalendarAction;
-  data: FeishuCalendarEvent | FeishuCalendarEvent[];
-  store: WechatReminderStore | undefined;
-  defaultLeads: number[];
-}) {
-  if (!input.store) return;
-  if (input.action.type === "create_recurring_event") return;
-  if (input.action.type === "create_event" && !Array.isArray(input.data)) {
-    await input.store.addMany(
-      buildWechatReminderJobs(
-        input.data,
-        normalizeLeadMinutes(input.action.event.reminderMinutes, input.defaultLeads),
-        input.action.event.reminderAtStart
-          ? { leadSource: "at_start" }
-          : { leadSource: input.action.event.reminderMinutes !== undefined ? "explicit" : undefined },
-      ),
-    );
-  } else if (input.action.type === "create_events" && Array.isArray(input.data)) {
-    const eventDrafts = input.action.events;
-    const jobs = input.data.flatMap((event, index) =>
-      buildWechatReminderJobs(
-        event,
-        normalizeLeadMinutes(eventDrafts[index]?.reminderMinutes, input.defaultLeads),
-        eventDrafts[index]?.reminderAtStart
-          ? { leadSource: "at_start" }
-          : { leadSource: eventDrafts[index]?.reminderMinutes !== undefined ? "explicit" : undefined },
-      ),
-    );
-    await input.store.addMany(jobs);
-  }
-}
-
-async function refreshWechatRemindersAfterUpdate(input: {
-  action: CalendarAction;
-  data: FeishuCalendarEvent | FeishuCalendarEvent[];
-  store: WechatReminderStore | undefined;
-  defaultLeads: number[];
-}) {
-  if (!input.store || input.action.type !== "update_event" || Array.isArray(input.data)) return;
-
-  const updatedEvent = input.data;
-  const existingJobs = (await input.store.list()).filter((job) => job.eventId === updatedEvent.id && job.status !== "sent");
-  const explicitReminder = input.action.patch.reminderMinutes !== undefined || input.action.patch.reminderAtStart === true;
-  if (!explicitReminder && existingJobs.length === 0) return;
-
-  await input.store.cancelForEvents([updatedEvent.id]);
-  const leadSource = resolveUpdatedReminderLeadSource(input.action.patch, existingJobs);
-  const leads =
-    leadSource === "at_start"
-      ? [0]
-      : explicitReminder
-        ? normalizeLeadMinutes(input.action.patch.reminderMinutes, input.defaultLeads)
-        : [...new Set(existingJobs.map((job) => job.leadMinutes))];
-
-  if (leads.length === 0 && leadSource !== "at_start") return;
-  await input.store.addMany(buildWechatReminderJobs(updatedEvent, leads, leadSource ? { leadSource } : {}));
-}
-
-function resolveUpdatedReminderLeadSource(
-  patch: UpdateEventPatch,
-  existingJobs: Awaited<ReturnType<WechatReminderStore["list"]>>,
-): "explicit" | "at_start" | undefined {
-  if (patch.reminderAtStart === true) return "at_start";
-  if (patch.reminderMinutes !== undefined) return "explicit";
-  if (existingJobs.some((job) => job.leadSource === "at_start")) return "at_start";
-  if (existingJobs.some((job) => job.leadSource === "explicit" || !DEFAULT_WECHAT_REMINDER_LEAD_MINUTES.includes(job.leadMinutes))) return "explicit";
-  return undefined;
-}
-
-async function completeCreatedSeedSources(action: CalendarAction, seedStore: SeedLiteStore | undefined, state: ShortTermStateStore) {
-  if (action.type === "create_event" || action.type === "create_recurring_event") {
-    await completeSeedLiteSources(action.event.sourceIds || [], seedStore, state);
-  } else if (action.type === "create_events") {
-    await completeSeedLiteSources(action.events.flatMap((event) => event.sourceIds || []), seedStore, state);
-  }
-}
-
-function validateStateBackedReminderEvidence(action: CalendarAction, state: ShortTermStateStore): { ok: true } | { ok: false; message: string } {
+// 待办首次补时使用本轮明确时刻；只有沿用状态时刻时才要求匹配存量提醒，不能把普通待办挡在外面。
+async function validateStateBackedReminderEvidence(action: CalendarAction, state: ShortTermStateStore, input:{sourceText:string;timeEvidenceText?:string;seedStore?:SeedLiteStore;now?:string}): Promise<{ ok: true } | { ok: false; message: string }> {
   const events =
     action.type === "create_event"
       ? [action.event]
@@ -1397,100 +911,38 @@ function validateStateBackedReminderEvidence(action: CalendarAction, state: Shor
         : action.type === "create_events"
           ? action.events
           : [];
-  if (events.length === 0) return { ok: true };
-  const seedItems = state.snapshot().seed_items || [];
+  if (!events.some(event=>event.reminderAtStart&&event.sourceIds?.length)) return { ok: true };
+  const snapshot=state.snapshot();
+  let seedItems:Awaited<ReturnType<SeedLiteStore['list']>>;
+  try{seedItems=input.seedStore?await input.seedStore.list():snapshot.seed_items||[];}
+  catch{return {ok:false,message:'这次未能核对待办来源，事项仍保留，尚未创建提醒。'};}
+  const activeItems=seedItems.filter(item=>item.status!=='shelved');
 
   for (const event of events) {
     if (!event.reminderAtStart || !event.sourceIds || event.sourceIds.length === 0) continue;
-    const source = seedItems.find((item) => event.sourceIds?.includes(item.seedId));
-    if (!source) {
-      return { ok: false, message: "没有找到对应的待推进提醒，先保留在收件箱里。" };
-    }
+    const seedIds=[...new Set(event.sourceIds.filter(id=>id.startsWith('seed_')))];
+    const timeText=input.timeEvidenceText||input.sourceText;
+    const explicitTime=hasStartTimeEvidence({startTime:event.startTime,startTimeEvidence:event.startTime},timeText)||hasStartTimeEvidence({startTime:event.startTime,startTimeEvidence:timeText},timeText);
+    // 其他排程来源不授予借用旧时间的资格，也不会被误当成待办编号移出收件箱。
+    if(!seedIds.length){if(!explicitTime)return {ok:false,message:'请给出本次提醒的具体时刻，来源编号不能代替时间证据。'};continue;}
+    const sources=seedIds.map(id=>activeItems.find(item=>item.seedId===id));
+    if(sources.some(item=>!item))return {ok:false,message:'对应待办已结束、已搁置或不存在，尚未创建提醒。'};
+    if(sources.length!==1)return {ok:false,message:'这条提醒对应多个待办，请分别指定事项和时刻，尚未创建提醒。'};
+    const source=sources[0]!;
+    const titleText=(value:string)=>value.normalize('NFKC').replace(/\s/g,'');
+    // 重复提醒可去掉原题中的时间包装，但必须明确选中完整原题并提供本轮时刻，不做相似名称替换。
+    const simplifiedRecurring=action.type==='create_recurring_event'&&explicitTime&&titleText(input.sourceText).includes(titleText(source.title))&&titleText(source.title).includes(titleText(event.title));
+    if(titleText(event.title)!==titleText(source.title)&&!simplifiedRecurring)return {ok:false,message:`这条提醒与待办“${source.title}”的名称不一致，请先核对事项；待办仍保留。`};
     if (action.type === "create_recurring_event") continue;
-    if (!source.reminderAt) {
-      return { ok: false, message: "没有找到对应的待推进提醒，先保留在收件箱里。" };
-    }
-    const [date, startTime] = source.reminderAt.trim().split(" ");
-    if (date !== event.date || startTime !== event.startTime) {
-      return { ok: false, message: "待推进提醒时间和要创建的提醒不一致，先保留在收件箱里。" };
-    }
+    const [date,startTime]=(source.reminderAt||'').trim().split(' ');
+    if(date===event.date&&startTime===event.startTime)continue;
+    if(!explicitTime)return {ok:false,message:'这次没有给出新的提醒时刻，不能改变待办原来的时间；事项仍保留。'};
+    const anchor=activeTodoForDecision({...snapshot,seed_items:activeItems},input.now);
+    const named=input.sourceText.normalize('NFKC').replace(/\s/g,'').includes(source.title.normalize('NFKC').replace(/\s/g,''));
+    if(anchor?.seedId!==source.seedId&&!named)return {ok:false,message:`请明确要设置提醒的待办：${activeItems.map(item=>`“${item.title}”`).join('、')}。我没有猜选或创建提醒。`};
   }
 
   return { ok: true };
-}
-
-function fillPatchDateFromLastEvent<T extends UpdateEventPatch>(patch: T, date: string | undefined): T {
-  if (!date || patch.date || (!patch.startTime && !patch.endTime)) return patch;
-  return { ...patch, date };
-}
-
-function changesTimeWithoutDate(patch: UpdateEventPatch, stateDate: string | undefined): boolean {
-  return !patch.date && !stateDate && Boolean(patch.startTime || patch.endTime);
-}
-
-async function fillUpdateEndTimeFromCalendar(input: {
-  patch: UpdateEventPatch;
-  eventId: string;
-  calendar: CalendarAdapter;
-}): Promise<UpdateEventPatch> {
-  if (!shouldFillEndTimeForMovedStart(input.patch)) return input.patch;
-  const date = input.patch.date;
-  if (!date) return input.patch;
-  const result = await input.calendar.listEvents({ date });
-  if (result.ok) {
-    const event = result.data.find((candidate) => candidate.id === input.eventId);
-    if (event) return fillUpdateEndTimeForMovedStart(input.patch, event);
-  }
-
-  return { ...input.patch, endTime: addMinutesToClockTime(date, input.patch.startTime, 60).time };
-}
-
-function fillUpdateEndTimeForMovedStart<T extends UpdateEventPatch>(patch: T, event: FeishuCalendarEvent): T {
-  if (!shouldFillEndTimeForMovedStart(patch)) return patch;
-  const date = patch.date;
-  const startTime = patch.startTime;
-  if (!date || !startTime) return patch;
-
-  const currentStart = parseEventStart(event.start);
-  const currentEnd = parseEventStart(event.end);
-  const durationMinutes = readPositiveDurationMinutes(currentStart.date, currentStart.startTime, currentEnd.date, currentEnd.startTime) || 60;
-  const nextEnd = addMinutesToClockTime(date, startTime, durationMinutes);
-
-  return { ...patch, endTime: nextEnd.time };
-}
-
-function shouldFillEndTimeForMovedStart(patch: UpdateEventPatch): patch is UpdateEventPatch & { date: string; startTime: string } {
-  return Boolean(patch.date && patch.startTime && !patch.endTime);
-}
-
-function readPositiveDurationMinutes(startDate?: string, startTime?: string, endDate?: string, endTime?: string): number | undefined {
-  if (!startDate || !startTime || !endTime) return undefined;
-  const startAt = Date.parse(`${startDate}T${normalizeClockTime(startTime)}+08:00`);
-  const endAt = Date.parse(`${endDate || startDate}T${normalizeClockTime(endTime)}+08:00`);
-  if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt <= startAt) return undefined;
-  return Math.round((endAt - startAt) / 60_000);
-}
-
-function addMinutesToClockTime(date: string, time: string, minutes: number): { date: string; time: string } {
-  const next = new Date(Date.parse(`${date}T${normalizeClockTime(time)}+08:00`) + minutes * 60_000);
-  const dateText = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(next);
-  const timeText = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Shanghai",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(next);
-
-  return { date: dateText, time: timeText };
-}
-
-function normalizeClockTime(time: string): string {
-  return time.length === 5 ? `${time}:00` : time;
 }
 
 // 默认日期只作为兜底；测试和定时日报应显式注入 today。

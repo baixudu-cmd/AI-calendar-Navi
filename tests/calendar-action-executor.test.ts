@@ -86,10 +86,11 @@ describe("executeCalendarAction", () => {
     expect(createdTitles).toEqual(["投委会", "客户电话"]);
   });
 
-  it("stops batch create on the first calendar failure", async () => {
+  it("retains partial success and remaining items without rollback or retry", async () => {
     let createCalls = 0;
+    const otherCalls: string[] = [];
     const adapter: CalendarAdapter = {
-      ...createRecordingAdapter(),
+      ...createRecordingAdapter(otherCalls),
       async createEvent(event) {
         createCalls += 1;
         if (createCalls === 2) return { ok: false, code: "api_error", message: "第二条写入失败。" };
@@ -109,8 +110,61 @@ describe("executeCalendarAction", () => {
         },
         adapter,
       ),
-    ).resolves.toEqual({ ok: false, code: "api_error", message: "第二条写入失败。" });
+    ).resolves.toEqual({
+      ok: false,
+      code: "api_error",
+      message: "第二条写入失败。",
+      partialData: [{ id: "evt_1", title: "投委会", start: "2026-05-12 09:00" }],
+      failedItem: {
+        itemNumber: 2,
+        event: { title: "客户电话", date: "2026-05-12", startTime: "14:00" },
+      },
+      unexecutedItems: [{
+        itemNumber: 3,
+        event: { title: "复盘", date: "2026-05-12", startTime: "20:00" },
+      }],
+    });
     expect(createCalls).toBe(2);
+    expect(otherCalls).toEqual([]);
+  });
+
+  it.each([0, 2])("preserves exact batch boundaries when item index %i fails", async (failedIndex) => {
+    const events = [
+      { title: "第一条", date: "2026-05-12", startTime: "09:00" },
+      { title: "第二条", date: "2026-05-12", startTime: "14:00" },
+      { title: "第三条", date: "2026-05-12", startTime: "20:00" },
+    ];
+    const returnedEvents = events.map((event, index) => ({
+      id: `evt_${index + 1}`,
+      title: `工具确认：${event.title}`,
+      start: `${event.date} ${event.startTime}`,
+      location: "工具返回的地点",
+    }));
+    const attempts: string[] = [];
+    const otherCalls: string[] = [];
+    const result = await executeCalendarAction({ type: "create_events", events }, {
+      ...createRecordingAdapter(otherCalls),
+      async createEvent(event) {
+        const index = attempts.length;
+        attempts.push(event.title);
+        if (index === failedIndex) return { ok: false, code: "network_error", message: "请求连接断开。" };
+        return { ok: true, data: returnedEvents[index] };
+      },
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      code: "network_error",
+      message: "请求连接断开。",
+      partialData: returnedEvents.slice(0, failedIndex),
+      failedItem: { itemNumber: failedIndex + 1, event: events[failedIndex] },
+      unexecutedItems: events.slice(failedIndex + 1).map((event, offset) => ({
+        itemNumber: failedIndex + offset + 2,
+        event,
+      })),
+    });
+    expect(attempts).toEqual(events.slice(0, failedIndex + 1).map((event) => event.title));
+    expect(otherCalls).toEqual([]);
   });
 
   it("skips clarify, schedule controls, and daily briefing without calling adapter", async () => {

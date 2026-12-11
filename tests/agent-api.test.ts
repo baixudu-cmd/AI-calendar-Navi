@@ -1,5 +1,6 @@
+// 日程入口回归：使用内存日历和状态验证工具调用及写入后的联动。
 import { describe, expect, it } from "vitest";
-import { handleCalendarAgentRequest } from "../src/agent-api/index.js";
+import { handleCalendarAgentRequest, type CalendarAgentRequest } from "../src/agent-api/index.js";
 import type { CalendarAdapter } from "../src/calendar/action-executor.js";
 import type { DecisionClient } from "../src/decision/index.js";
 import { createMemoryMemoryDreamStore } from "../src/memory-dream/index.js";
@@ -7,6 +8,7 @@ import { createMemorySeedLiteStore } from "../src/seed-lite/index.js";
 import { createShortTermStateStore } from "../src/state/index.js";
 import { DEFAULT_WECHAT_REMINDER_LEAD_MINUTES, buildWechatReminderJobs, createMemoryWechatReminderStore } from "../src/wechat-reminder/index.js";
 
+// 模拟飞书默认保存一小时时长，后续修改必须回读真实结束时间。
 function createFakeCalendar(): CalendarAdapter {
   const events: Array<{ id: string; title: string; start: string; end?: string }> = [];
   return {
@@ -15,7 +17,7 @@ function createFakeCalendar(): CalendarAdapter {
         id: `evt_${events.length + 1}`,
         title: event.title,
         start: `${event.date} ${event.startTime}`,
-        ...(event.endTime ? { end: `${event.date} ${event.endTime}` } : {}),
+        end: event.endTime ? `${event.endDate || event.date} ${event.endTime}` : new Date(Date.parse(`${event.date}T${event.startTime}Z`) + 60 * 60_000).toISOString().slice(0, 16).replace("T", " "),
       };
       events.push(created);
       return { ok: true, data: created };
@@ -28,7 +30,7 @@ function createFakeCalendar(): CalendarAdapter {
       if (!event) return { ok: false, code: "not_found", message: "没有找到日程。" };
       if (input.patch.title) event.title = input.patch.title;
       if (input.patch.date && input.patch.startTime) event.start = `${input.patch.date} ${input.patch.startTime}`;
-      if (input.patch.date && input.patch.endTime) event.end = `${input.patch.date} ${input.patch.endTime}`;
+      if (input.patch.date && input.patch.endTime) event.end = `${input.patch.endDate || input.patch.date} ${input.patch.endTime}`;
       return { ok: true, data: event };
     },
     async deleteEvent(input) {
@@ -39,6 +41,23 @@ function createFakeCalendar(): CalendarAdapter {
 
 function decisionClient(decision: unknown): DecisionClient {
   return { decide: async () => decision };
+}
+
+// 推荐轮必须保留待办且日历为空，确认轮才允许创建。
+async function confirmFirstSchedule(input: Pick<CalendarAgentRequest, "state" | "calendar" | "seedStore" | "now" | "wechatReminderStore">) {
+  const pending = input.state.snapshot().pending_schedule;
+  expect(pending).toBeDefined();
+  if (input.seedStore) expect((await input.seedStore.list()).length).toBeGreaterThan(0);
+  await expect(input.calendar.listEvents({ date: pending!.date })).resolves.toMatchObject({ ok: true, data: [] });
+  const result = await handleCalendarAgentRequest({
+    ...input,
+    text: "确认第一个推荐时间",
+    requestId: "req_confirm_first_schedule",
+    decisionClient: decisionClient({ type: "confirm_schedule", confirmed: true, optionNumber: 1 }),
+  });
+  expect(result.ok).toBe(true);
+  expect(input.state.snapshot().pending_schedule).toBeUndefined();
+  return result;
 }
 
 describe("handleCalendarAgentRequest", () => {
@@ -85,7 +104,7 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "status_overview", requestId: "req_status_overview" });
-    expect(result.reply).toContain("我现在帮你盯着 6 件事");
+    expect(result.reply).toContain("目前还有这些待处理事项");
     expect(result.reply).toContain("待补信息 1 件");
     expect(result.reply).toContain("待确认 2 件");
     expect(result.reply).toContain("待安排 1 件");
@@ -102,18 +121,59 @@ describe("handleCalendarAgentRequest", () => {
     expect(result.reply).toContain("订 1011 的 PS（2026-05-17）");
     expect(result.reply).toContain("待推进：");
     expect(result.reply).toContain("拿币");
-    expect(result.reply).toContain("待确认里的排程推荐可以说“确认第 1 个推荐位”");
-    expect(result.reply).toContain("待确认里的删除确认可以说“确认删除”或“取消删除”");
-    expect(result.reply).toContain("待推进里的第几个完成了");
-    expect(result.reply).toContain("待安排里的第几个今天下午");
-    expect(result.reply).toContain("待提醒里的第几个不用提醒");
-    expect(result.reply).toContain("待提醒里的第几个提前 2 小时");
-    expect(result.reply).toContain("待推进里的第几个先不管");
+    expect(result.reply).not.toContain("待确认里的排程推荐可以说");
+    expect(result.reply).not.toContain("待确认里的删除确认可以说");
+    expect(result.reply).not.toContain("待推进里的第几个完成了");
+    expect(result.reply).not.toContain("待安排里的第几个今天下午");
+    expect(result.reply).not.toContain("待提醒里的第几个不用提醒");
+    expect(result.reply).not.toContain("待提醒里的第几个提前 2 小时");
+    expect(result.reply).not.toContain("待推进里的第几个先不管");
     expect(result.reply).not.toContain("排程推荐可以回“选 1”确认");
     expect(result.reply).not.toContain("或“提醒提前 2 小时”");
     expect(result.reply).not.toContain("或“第二个先不管”");
     expect(state.snapshot().seed_items).toHaveLength(3);
     expect(listCalls).toBe(0);
+  });
+
+  it("keeps recurring reminders in the reminder watchlist instead of plain todos", async () => {
+    const seedStore = createMemorySeedLiteStore([
+      {
+        seedId: "seed_1",
+        title: "吃药",
+        targetDate: "2026-06-11",
+        startTime: "08:00",
+        recurrence: { frequency: "daily", interval: 1 },
+        reminderAtStart: true,
+      },
+    ]);
+    const state = createShortTermStateStore();
+
+    const result = await handleCalendarAgentRequest({
+      text: "你现在帮我盯着什么？",
+      requestId: "req_status_recurring_reminder",
+      state,
+      decisionClient: decisionClient({ type: "status_overview" }),
+      calendar: createFakeCalendar(),
+      seedStore,
+    });
+
+    expect(result).toMatchObject({ ok: true, actionType: "status_overview", requestId: "req_status_recurring_reminder" });
+    expect(result.reply).toContain("待提醒 1 件");
+    expect(result.reply).toContain("待提醒：");
+    expect(result.reply).toContain("吃药（每天 08:00）");
+    expect(result.reply).not.toContain("待推进 1 件");
+    expect(result.reply).not.toContain("待推进：");
+    expect(state.snapshot().pending_reminder_seed_items).toEqual([
+      {
+        seedId: "seed_1",
+        title: "吃药",
+        targetDate: "2026-06-11",
+        startTime: "08:00",
+        recurrence: { frequency: "daily", interval: 1 },
+        reminderAtStart: true,
+      },
+    ]);
+    expect(state.snapshot().pending_todo_seed_items).toBeUndefined();
   });
 
   it("dismisses current pending context without touching calendar or persistent inbox", async () => {
@@ -172,7 +232,9 @@ describe("handleCalendarAgentRequest", () => {
     expect(result).toMatchObject({ ok: true, actionType: "dismiss_context", requestId: "req_dismiss_context" });
     expect(result.reply).toContain("已清空当前待处理上下文");
     expect(calendarCalls).toBe(0);
-    expect(state.snapshot()).toEqual({
+    const { conversation_context, ...remainingState } = state.snapshot();
+    expect(conversation_context).toMatchObject({ version: 1, pending: [], turns: [{ id: "req_dismiss_context", text: "算了，先不管了", actionType: "dismiss_context", status: "complete", facts: [] }] });
+    expect(remainingState).toEqual({
       last_event: { eventId: "evt_last", title: "已创建日程", date: "2026-05-16", startTime: "09:00" },
       seed_items: [{ seedId: "seed_1", title: "整理路演材料", createdAt: "2026-05-15T09:00:00.000Z" }],
     });
@@ -199,12 +261,12 @@ describe("handleCalendarAgentRequest", () => {
     };
 
     const result = await handleCalendarAgentRequest({
-      text: "提醒时间和模型设置在哪里改？",
+      text: "默认提醒时间是多少？",
       requestId: "req_settings_summary",
       state: createShortTermStateStore(),
-      decisionClient: decisionClient({ type: "settings_summary", topic: "all" }),
+      decisionClient: decisionClient({ type: "settings_summary", topic: "reminder" }),
       calendar,
-      defaultWechatReminderLeadMinutes: [40],
+      defaultWechatReminderLeadMinutes: [45],
       settingsEnv: {
         MODEL_PROVIDER: "openai-compatible",
         MODEL_BASE_URL: "https://model.example/v1",
@@ -218,15 +280,12 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "settings_summary", requestId: "req_settings_summary" });
-    expect(result.reply).toContain("默认微信提醒：提前 40 分钟");
-    expect(result.reply).toContain("WECHAT_REMINDER_LEAD_MINUTES");
-    expect(result.reply).toContain("PROACTIVE_REMINDER_LEAD_MINUTES");
-    expect(result.reply).toContain("MODEL_PROVIDER：openai-compatible");
-    expect(result.reply).toContain("MODEL_API_KEY：[set]");
+    expect(result.reply).toContain("默认微信提醒：提前 45 分钟");
     expect(result.reply).not.toContain("secret-model-key");
-    expect(result.reply).toContain("FEISHU_MAIN_CALENDAR_ID：main-calendar-id");
+    expect(result.reply).not.toContain("MODEL_API_KEY");
+    expect(result.reply).not.toContain("main-calendar-id");
+    expect(result.reply).not.toContain(".env");
     expect(result.reply).not.toContain("第一个改到 11 点");
-    expect(result.reply).toContain("Mac mini 运行目录的 .env");
     expect(createCalls).toBe(0);
     expect(listCalls).toBe(0);
   });
@@ -239,7 +298,7 @@ describe("handleCalendarAgentRequest", () => {
     ]);
 
     const result = await handleCalendarAgentRequest({
-      text: "第二个先别提醒了",
+      text: "待提醒里的第一个先别提醒了",
       requestId: "req_seed_state_before_decision",
       state: createShortTermStateStore(),
       decisionClient: {
@@ -336,7 +395,7 @@ describe("handleCalendarAgentRequest", () => {
       decisionClient: decisionClient({
         type: "manage_todos",
         operation: "update",
-        target: { itemNumber: 2 },
+        target: { group: "pending_reminder", itemNumber: 1 },
         patch: { clearReminder: true },
       }),
       calendar: createFakeCalendar(),
@@ -373,7 +432,7 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(result).toMatchObject({ ok: true, actionType: "manage_todos", requestId: "req_todo_clear_one_pending_reminder_group_item" });
     expect(result.reply).toContain("已关闭提醒：体检");
-    expect(result.reply).toContain("事项还在待推进，可以说“看看待推进收件箱”继续处理。");
+    expect(result.reply).toContain("事项还在待推进。");
     await expect(seedStore.list()).resolves.toEqual([
       { seedId: "seed_1", title: "订票", reminderAt: "2026-05-18 09:00" },
       { seedId: "seed_2", title: "体检" },
@@ -388,21 +447,21 @@ describe("handleCalendarAgentRequest", () => {
     ]);
 
     const result = await handleCalendarAgentRequest({
-      text: "第一个先不管",
+      text: "待安排里的第一个先不管",
       requestId: "req_todo_shelve",
       state: createShortTermStateStore(),
       seedStore,
       decisionClient: decisionClient({
         type: "manage_todos",
         operation: "shelve",
-        target: { itemNumber: 1 },
+        target: { group: "pending_schedule", itemNumber: 1 },
       }),
       calendar: createFakeCalendar(),
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "manage_todos", requestId: "req_todo_shelve" });
     expect(result.reply).toContain("已搁置待推进：整理材料");
-    expect(result.reply).toContain("之后可以说“看看搁置区”或“搁置区第几个恢复”。");
+    expect(result.reply).not.toContain("之后可以说");
     await expect(seedStore.list()).resolves.toEqual([
       { seedId: "seed_1", title: "整理材料", targetDate: "2026-05-13", status: "shelved" },
       { seedId: "seed_2", title: "拿币" },
@@ -426,7 +485,7 @@ describe("handleCalendarAgentRequest", () => {
     expect(result.reply).toContain("待推进 1 件");
     expect(result.reply).toContain("拿币");
     expect(result.reply).not.toContain("整理材料（2026-05-13）");
-    expect(result.reply).toContain("搁置区还有 1 件，可以说“看看搁置区”或“搁置区第几个恢复”。");
+    expect(result.reply).toContain("搁置区还有 1 件。");
     expect(result.reply).not.toContain("搁置区还有 1 件，可以说“看看搁置区”。");
   });
 
@@ -517,7 +576,7 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(result).toMatchObject({ ok: true, actionType: "manage_todos", requestId: "req_todo_restore_shelved" });
     expect(result.reply).toContain("已恢复待推进：整理材料");
-    expect(result.reply).toContain("之后可以说“看看待推进收件箱”继续处理。");
+    expect(result.reply).not.toContain("之后可以说");
     expect(calendarCalls).toBe(0);
     await expect(seedStore.list()).resolves.toEqual([
       { seedId: "seed_1", title: "整理材料", targetDate: "2026-05-13" },
@@ -572,11 +631,11 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(result).toMatchObject({ ok: true, actionType: "manage_todos", requestId: "req_todo_far_future_reminder" });
     expect(result.reply).toContain("提醒：2026-12-31 23:59");
-    expect(result.reply).toContain("之后可以说“待提醒里的第几个不用提醒”或“待提醒里的第几个提前 2 小时”。");
+    expect(result.reply).not.toContain("之后可以说");
     await expect(seedStore.list()).resolves.toEqual([{ seedId: "seed_1", title: "整理 DCF", reminderAt: "2026-12-31 23:59" }]);
   });
 
-  it("offers scheduling follow up after setting a todo target date", async () => {
+  it("confirms the saved todo target date without a tutorial", async () => {
     const seedStore = createMemorySeedLiteStore([{ seedId: "seed_1", title: "整理材料" }]);
 
     const result = await handleCalendarAgentRequest({
@@ -595,7 +654,7 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(result).toMatchObject({ ok: true, actionType: "manage_todos", requestId: "req_todo_set_target_date_follow_up" });
     expect(result.reply).toContain("已更新待推进：整理材料（2026-05-25）");
-    expect(result.reply).toContain("之后可以说“待安排里的第几个安排一下”或“待安排的都给我推荐一下”。");
+    expect(result.reply).not.toContain("之后可以说");
     await expect(seedStore.list()).resolves.toEqual([{ seedId: "seed_1", title: "整理材料", targetDate: "2026-05-25" }]);
   });
 
@@ -605,22 +664,29 @@ describe("handleCalendarAgentRequest", () => {
       { seedId: "seed_2", title: "整理 DCF" },
     ]);
 
+    const state = createShortTermStateStore();
+    const calendar = createFakeCalendar();
+    const before = await seedStore.list();
     const result = await handleCalendarAgentRequest({
       text: "把第一个安排一下",
       requestId: "req_schedule_todo_target",
-      state: createShortTermStateStore(),
+      state,
       decisionClient: decisionClient({
         type: "propose_schedule",
         date: "2026-05-14",
         autoCreate: true,
         items: [{ target: { itemNumber: 1 }, durationMinutes: 45 }],
       }),
-      calendar: createFakeCalendar(),
+      calendar,
       seedStore,
     });
 
-    expect(result).toMatchObject({ ok: true, actionType: "create_event" });
+    expect(result).toMatchObject({ ok: true, actionType: "propose_schedule" });
     expect(result.reply).toContain("拿币");
+    await expect(seedStore.list()).resolves.toEqual(before);
+    const confirmed = await confirmFirstSchedule({ state, calendar, seedStore });
+    expect(confirmed.actionType).toBe("create_event");
+    await expect(calendar.listEvents({ date: "2026-05-14" })).resolves.toMatchObject({ ok: true, data: [{ title: "拿币" }] });
     await expect(seedStore.list()).resolves.toEqual([{ seedId: "seed_2", title: "整理 DCF" }]);
   });
 
@@ -631,12 +697,14 @@ describe("handleCalendarAgentRequest", () => {
       { seedId: "seed_3", title: "写邮件" },
     ]);
     const calendar = createFakeCalendar();
+    const state = createShortTermStateStore();
+    const before = await seedStore.list();
 
     const result = await handleCalendarAgentRequest({
       text: "把前两个安排一下",
       requestId: "req_schedule_batch_todo_targets",
       now: "2026-05-14T08:00:00+08:00",
-      state: createShortTermStateStore(),
+      state,
       decisionClient: decisionClient({
         type: "propose_schedule",
         date: "2026-05-14",
@@ -647,9 +715,12 @@ describe("handleCalendarAgentRequest", () => {
       seedStore,
     });
 
-    expect(result).toMatchObject({ ok: true, actionType: "create_events" });
+    expect(result).toMatchObject({ ok: true, actionType: "propose_schedule" });
     expect(result.reply).toContain("拿币");
     expect(result.reply).toContain("整理 DCF");
+    await expect(seedStore.list()).resolves.toEqual(before);
+    const confirmed = await confirmFirstSchedule({ state, calendar, seedStore, now: "2026-05-14T08:01:00+08:00" });
+    expect(confirmed.actionType).toBe("create_events");
     await expect(seedStore.list()).resolves.toEqual([{ seedId: "seed_3", title: "写邮件" }]);
     await expect(calendar.listEvents({ date: "2026-05-14" })).resolves.toMatchObject({
       ok: true,
@@ -685,57 +756,85 @@ describe("handleCalendarAgentRequest", () => {
 
   it("uses the todo target date when scheduling an inbox item without an explicit date", async () => {
     const seedStore = createMemorySeedLiteStore([{ seedId: "seed_1", title: "整理材料", targetDate: "2026-05-15" }]);
+    const state = createShortTermStateStore();
+    const calendar = createFakeCalendar();
+    const before = await seedStore.list();
 
     const result = await handleCalendarAgentRequest({
       text: "把第一个安排一下",
       requestId: "req_schedule_todo_target_date",
       now: "2026-05-14T10:00:00+08:00",
-      state: createShortTermStateStore(),
+      state,
       decisionClient: decisionClient({
         type: "propose_schedule",
         autoCreate: true,
         items: [{ target: { itemNumber: 1 } }],
       }),
-      calendar: createFakeCalendar(),
+      calendar,
       seedStore,
     });
 
-    expect(result).toMatchObject({ ok: true, actionType: "create_event" });
-    expect(result.reply).toContain("2026年5月15日");
+    expect(result).toMatchObject({ ok: true, actionType: "propose_schedule" });
+    expect(state.snapshot().pending_schedule?.date).toBe("2026-05-15");
     expect(result.reply).toContain("整理材料");
+    await expect(seedStore.list()).resolves.toEqual(before);
+    const confirmed = await confirmFirstSchedule({ state, calendar, seedStore, now: "2026-05-14T10:01:00+08:00" });
+    expect(confirmed.actionType).toBe("create_event");
+    expect(confirmed.reply).toContain("2026年5月15日");
+    await expect(seedStore.list()).resolves.toEqual([]);
+    await expect(calendar.listEvents({ date: "2026-05-15" })).resolves.toMatchObject({ ok: true, data: [{ title: "整理材料", start: "2026-05-15 10:30" }] });
   });
 
   it("uses the todo reminder time as the default schedule date and preferred start time", async () => {
     const seedStore = createMemorySeedLiteStore([{ seedId: "seed_1", title: "整理材料", reminderAt: "2026-05-15 14:00" }]);
+    const state = createShortTermStateStore();
+    const calendar = createFakeCalendar();
+    const before = await seedStore.list();
 
     const result = await handleCalendarAgentRequest({
       text: "把第一个安排一下",
       requestId: "req_schedule_todo_reminder_at",
       now: "2026-05-14T10:00:00+08:00",
-      state: createShortTermStateStore(),
+      state,
       decisionClient: decisionClient({
         type: "propose_schedule",
         autoCreate: true,
         items: [{ target: { itemNumber: 1 } }],
       }),
-      calendar: createFakeCalendar(),
+      calendar,
       seedStore,
     });
 
-    expect(result).toMatchObject({ ok: true, actionType: "create_event" });
-    expect(result.reply).toContain("2026年5月15日");
+    expect(result).toMatchObject({ ok: true, actionType: "propose_schedule" });
+    expect(state.snapshot().pending_schedule?.date).toBe("2026-05-15");
     expect(result.reply).toContain("14:00");
     expect(result.reply).toContain("整理材料");
+    await expect(seedStore.list()).resolves.toEqual(before);
+    const confirmed = await confirmFirstSchedule({ state, calendar, seedStore, now: "2026-05-14T10:01:00+08:00" });
+    expect(confirmed.actionType).toBe("create_event");
+    expect(confirmed.reply).toContain("2026年5月15日");
+    await expect(seedStore.list()).resolves.toEqual([]);
+    await expect(calendar.listEvents({ date: "2026-05-15" })).resolves.toMatchObject({ ok: true, data: [{ title: "整理材料", start: "2026-05-15 14:00" }] });
   });
 
-  it("keeps broad afternoon intent when auto-scheduling a remembered todo", async () => {
+  it("keeps broad afternoon intent through recommendation and confirmation of a remembered todo", async () => {
     const created: string[] = [];
+    const state = createShortTermStateStore();
+    const seedStore = createMemorySeedLiteStore();
+    const calendar: CalendarAdapter = {
+      ...createFakeCalendar(),
+      async createEvent(event) {
+        created.push(`${event.date} ${event.startTime}`);
+        return { ok: true, data: { id: "evt_afternoon_todo", title: event.title, start: `${event.date} ${event.startTime}` } };
+      },
+    };
 
     const result = await handleCalendarAgentRequest({
       text: "今天下午把杨院1011 model弄好",
       requestId: "req_auto_schedule_afternoon_todo",
       now: "2026-06-09T12:12:00+08:00",
-      state: createShortTermStateStore(),
+      state,
+      seedStore,
       decisionClient: decisionClient({
         type: "remember_todo",
         title: "把杨院1011 model弄好",
@@ -743,19 +842,17 @@ describe("handleCalendarAgentRequest", () => {
         date: "2026-06-09",
         preferredWindow: "afternoon",
       }),
-      calendar: {
-        ...createFakeCalendar(),
-        async createEvent(event) {
-          created.push(`${event.date} ${event.startTime}`);
-          return { ok: true, data: { id: "evt_afternoon_todo", title: event.title, start: `${event.date} ${event.startTime}` } };
-        },
-      },
+      calendar,
     });
 
-    expect(result).toMatchObject({ ok: true, actionType: "create_event" });
-    expect(created).toEqual(["2026-06-09 14:00"]);
+    expect(result).toMatchObject({ ok: true, actionType: "propose_schedule" });
+    expect(created).toEqual([]);
     expect(result.reply).toContain("14:00");
     expect(result.reply).not.toContain("09:00");
+    const confirmed = await confirmFirstSchedule({ state, calendar, seedStore, now: "2026-06-09T12:13:00+08:00" });
+    expect(confirmed.actionType).toBe("create_event");
+    expect(created).toEqual(["2026-06-09 14:00"]);
+    await expect(seedStore.list()).resolves.toEqual([]);
   });
 
   it("creates an event through the existing calendar action executor", async () => {
@@ -795,6 +892,7 @@ describe("handleCalendarAgentRequest", () => {
     const result = await handleCalendarAgentRequest({
       text: "每天上午9点站会",
       requestId: "req_create_recurring_event",
+      now: "2026-06-01T00:00:00+08:00",
       state,
       decisionClient: decisionClient({
         type: "create_recurring_event",
@@ -817,7 +915,12 @@ describe("handleCalendarAgentRequest", () => {
       date: "2026-06-01",
       startTime: "09:00",
     });
-    await expect(reminderStore.list()).resolves.toEqual([]);
+    const jobs = await reminderStore.list();
+    expect(jobs).toHaveLength(60);
+    expect(new Set(jobs.map(job => job.jobId)).size).toBe(60);
+    expect(jobs[0]).toMatchObject({ recurringSeriesId: "evt_recurring", start: "2026-06-01 09:00", leadMinutes: 45, status: "pending" });
+    expect(jobs.at(-1)?.start).toBe("2026-07-30 09:00");
+    await expect(reminderStore.listRecurringSeries!()).resolves.toMatchObject([{ eventId: "evt_recurring", event: { recurrence: { frequency: "daily", interval: 1 } } }]);
   });
 
   it("turns an inbox recurring reminder into a recurring calendar event and removes it after creation", async () => {
@@ -830,6 +933,7 @@ describe("handleCalendarAgentRequest", () => {
     const result = await handleCalendarAgentRequest({
       text: "把每天早上8点吃药转成日程提醒",
       requestId: "req_seed_recurring_reminder_to_calendar",
+      now: "2026-06-11T00:00:00+08:00",
       state: createShortTermStateStore(),
       decisionClient: decisionClient({
         type: "create_recurring_event",
@@ -875,7 +979,11 @@ describe("handleCalendarAgentRequest", () => {
       sourceIds: ["seed_1"],
     });
     await expect(seedStore.list()).resolves.toEqual([]);
-    await expect(reminderStore.list()).resolves.toEqual([]);
+    const jobs = await reminderStore.list();
+    expect(jobs).toHaveLength(60);
+    expect(jobs.every(job => job.recurringSeriesId === "evt_medicine_daily" && job.leadMinutes === 0 && job.status === "pending")).toBe(true);
+    expect(jobs[0].start).toBe("2026-06-11 08:00");
+    expect(jobs.at(-1)?.start).toBe("2026-08-09 08:00");
   });
 
   it("blocks recurring event creation when the first instance conflicts", async () => {
@@ -1068,12 +1176,12 @@ describe("handleCalendarAgentRequest", () => {
     expect(result).toMatchObject({ ok: true, actionType: "create_event", requestId: "req_create_wechat_reminder" });
     await expect(reminderStore.list()).resolves.toEqual([
       {
-        jobId: "wechat-reminder:evt_1:2026-05-09 15:00:40",
+        jobId: "wechat-reminder:evt_1:2026-05-09 15:00:45",
         eventId: "evt_1",
         title: "见张总",
         start: "2026-05-09 15:00",
-        leadMinutes: 40,
-        dueAt: "2026-05-09T06:20:00.000Z",
+        leadMinutes: 45,
+        dueAt: "2026-05-09T06:15:00.000Z",
         status: "pending",
       },
     ]);
@@ -1200,7 +1308,7 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(result).toMatchObject({ ok: true, actionType: "update_event" });
     await expect(reminderStore.list()).resolves.toMatchObject([
-      { eventId: "evt_1", start: "2026-05-09 16:00", leadMinutes: 40, status: "pending" },
+      { eventId: "evt_1", start: "2026-05-09 16:00", leadMinutes: 45, status: "pending" },
     ]);
   });
 
@@ -1285,25 +1393,36 @@ describe("handleCalendarAgentRequest", () => {
     ]);
   });
 
-  it("repairs duplicate remember_todo for an existing reminderAt inbox item into an executable reminder", async () => {
+  it("only recommends an existing reminderAt inbox item when legacy remember_todo permits scheduling", async () => {
     const seedStore = createMemorySeedLiteStore([{ seedId: "seed_1", title: "订1011的PS", reminderAt: "2026-05-16 08:00" }]);
     const reminderStore = createMemoryWechatReminderStore();
+    const state = createShortTermStateStore();
+    const calendar = createFakeCalendar();
+    const before = await seedStore.list();
 
     const result = await handleCalendarAgentRequest({
       text: "把第一个提醒转成日程，到时候提醒我",
       requestId: "req_repair_duplicate_todo_reminder",
-      state: createShortTermStateStore(),
-      decisionClient: decisionClient({ type: "remember_todo", title: "订1011的PS", autoSchedule: false }),
-      calendar: createFakeCalendar(),
+      now: "2026-05-14T10:10:00+08:00",
+      state,
+      decisionClient: decisionClient({ type: "remember_todo", title: "订1011的PS", autoSchedule: true }),
+      calendar,
       seedStore,
       wechatReminderStore: reminderStore,
     });
 
-    expect(result).toMatchObject({ ok: true, actionType: "create_event", requestId: "req_repair_duplicate_todo_reminder" });
+    expect(result).toMatchObject({ ok: true, actionType: "propose_schedule", requestId: "req_repair_duplicate_todo_reminder" });
+    await expect(seedStore.list()).resolves.toEqual(before);
+    await expect(reminderStore.list()).resolves.toEqual([]);
+    const slot = state.snapshot().pending_schedule!.options[0].items[0];
+    const confirmed = await confirmFirstSchedule({ state, calendar, seedStore, wechatReminderStore: reminderStore, now: "2026-05-14T10:11:00+08:00" });
+    expect(confirmed.actionType).toBe("create_event");
     await expect(seedStore.list()).resolves.toEqual([]);
+    await expect(calendar.listEvents({ date: slot.date })).resolves.toMatchObject({ ok: true, data: [{ title: "订1011的PS", start: `${slot.date} ${slot.startTime}` }] });
     await expect(reminderStore.list()).resolves.toMatchObject([
-      { title: "订1011的PS", start: "2026-05-16 08:00", leadMinutes: 0, leadSource: "at_start" },
+      { title: "订1011的PS", start: `${slot.date} ${slot.startTime}`, leadMinutes: DEFAULT_WECHAT_REMINDER_LEAD_MINUTES[0] },
     ]);
+    expect((await reminderStore.list())[0]).not.toHaveProperty("leadSource");
   });
 
   it("rejects inbox-backed reminders when the source reminder time does not match", async () => {
@@ -1429,7 +1548,7 @@ describe("handleCalendarAgentRequest", () => {
     expect(result).toMatchObject({ ok: true, actionType: "create_conflict", requestId: "req_create_conflict" });
     expect(result.reply).toContain("这个时间已有日程");
     expect(result.reply).toContain("已有电话会");
-    expect(result.reply).toContain("OK");
+    expect(result.reply).toContain("确认");
     expect(createCalls).toBe(0);
     expect(state.snapshot().pending_conflict).toEqual({
       action: { type: "create_event", event: { title: "见张总", date: "2026-05-09", startTime: "15:00" } },
@@ -1492,7 +1611,7 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     await expect(reminderStore.list()).resolves.toMatchObject([
-      { eventId: "evt_1", leadMinutes: 40 },
+      { eventId: "evt_1", leadMinutes: 45 },
     ]);
   });
 
@@ -1699,7 +1818,7 @@ describe("handleCalendarAgentRequest", () => {
       },
       clarifyEventDraftRepairer: async (input) => {
         expect(input.sourceText).toBe(sourceText);
-        expect(input.clarify.question).toBe("您想提醒自己什么事？");
+        expect(input.clarify.question).toBe("请告诉我要记录的事项。");
         return {
           ok: true,
           draft: {
@@ -1747,9 +1866,9 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "clarify", requestId: "req_repair_keeps_necessary_clarify" });
-    expect(result.reply).toBe("这个提醒是什么时间？");
+    expect(result.reply).toBe("这个日程是哪天几点？");
     expect(createCalls).toBe(0);
-    expect(state.snapshot().pending_clarification).toEqual({ question: "这个提醒是什么时间？", missing: ["date", "startTime"] });
+    expect(state.snapshot().pending_clarification).toEqual({ question: "这个日程是哪天几点？", missing: ["date", "startTime"] });
   });
 
   it("uses the repair layer's concise missing-time question and draft for continuation", async () => {
@@ -1796,6 +1915,20 @@ describe("handleCalendarAgentRequest", () => {
     });
   });
 
+  it.each(["eventType", "reminderKind"])("rejects unsupported clarification fields without calendar writes: %s", async missing => {
+    let writes = 0;
+    const state = createShortTermStateStore();
+    const result = await handleCalendarAgentRequest({
+      text: "明天10点确认材料",
+      state,
+      decisionClient: decisionClient({ type: "clarify", question: "任意正文", missing: [missing], createDraft: { title: "确认材料", date: "2026-05-15", startTime: "10:00" } }),
+      calendar: { ...createFakeCalendar(), createEvent: async () => { writes += 1; throw new Error("不应写入"); } },
+    });
+    expect(result).toMatchObject({ ok: true, actionType: "scope_decline", reply: "我只处理日程、待办、提醒和一天规划。你可以告诉我需要安排什么。" });
+    expect(writes).toBe(0);
+    expect(state.snapshot()).toEqual({});
+  });
+
   it("creates directly when a model clarification carries a complete event draft", async () => {
     const state = createShortTermStateStore();
     let createdEvent: unknown;
@@ -1807,7 +1940,7 @@ describe("handleCalendarAgentRequest", () => {
       decisionClient: decisionClient({
         type: "clarify",
         question: "请问这是什么类型的日程？比如会议、电话沟通、还是提醒？",
-        missing: ["eventType"],
+        missing: ["title"],
         createDraft: {
           title: "确认 TS 修改意见",
           date: "2026-05-15",
@@ -1835,7 +1968,7 @@ describe("handleCalendarAgentRequest", () => {
     expect(state.snapshot().pending_clarification).toBeUndefined();
   });
 
-  it("captures a no-date no-time create draft as Seed Lite without writing the calendar", async () => {
+  it("preserves the model todo decision without writing the calendar", async () => {
     const state = createShortTermStateStore();
     let createCalls = 0;
 
@@ -1845,8 +1978,7 @@ describe("handleCalendarAgentRequest", () => {
       now: "2026-05-11T14:10:00+08:00",
       state,
       decisionClient: decisionClient({
-        action: "create_event",
-        event: { title: "整理路演材料" },
+        type: "remember_todo", title: "整理路演材料", autoSchedule: false,
       }),
       calendar: {
         ...createFakeCalendar(),
@@ -1858,12 +1990,12 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "seed_lite", requestId: "req_seed_lite" });
-    expect(result.reply).toBe("已先记下：整理路演材料\n之后可以说“帮我安排这个”，也可以在早晚报里直接处理。");
+    expect(result.reply).toBe("已记下待办：整理路演材料。");
     expect(createCalls).toBe(0);
     expect(state.snapshot().pending_clarification).toBeUndefined();
     expect(state.snapshot().seed_items).toEqual([
       {
-        seedId: "seed_1",
+        seedId: expect.stringMatching(/^seed_[0-9a-f-]{36}$/),
         title: "整理路演材料",
         createdAt: "2026-05-11T14:10:00+08:00",
         sourceText: "回头整理路演材料",
@@ -1871,12 +2003,12 @@ describe("handleCalendarAgentRequest", () => {
     ]);
   });
 
-  it("auto-schedules a natural no-time todo and lets the user revise the created time later", async () => {
+  it("recommends a no-time todo, creates after confirmation, and allows a later time revision", async () => {
     const state = createShortTermStateStore();
     const seedStore = createMemorySeedLiteStore();
     const calendar = createFakeCalendar();
 
-    const created = await handleCalendarAgentRequest({
+    const proposed = await handleCalendarAgentRequest({
       text: "把拿币的事项弄完",
       requestId: "req_auto_schedule_todo",
       now: "2026-05-14T10:10:00+08:00",
@@ -1885,11 +2017,14 @@ describe("handleCalendarAgentRequest", () => {
       decisionClient: decisionClient({
         type: "remember_todo",
         title: "拿币",
+        autoSchedule: true,
       }),
       calendar,
     });
 
-    expect(created).toMatchObject({ ok: true, actionType: "create_event", requestId: "req_auto_schedule_todo" });
+    expect(proposed).toMatchObject({ ok: true, actionType: "propose_schedule", requestId: "req_auto_schedule_todo" });
+    const created = await confirmFirstSchedule({ state, calendar, seedStore, now: "2026-05-14T10:11:00+08:00" });
+    expect(created).toMatchObject({ ok: true, actionType: "create_event" });
     expect(created.reply).toContain("已新增日程");
     expect(created.reply).toContain("拿币");
     await expect(seedStore.list()).resolves.toEqual([]);
@@ -1945,9 +2080,9 @@ describe("handleCalendarAgentRequest", () => {
     expect(result).toMatchObject({ ok: true, actionType: "manage_todos", requestId: "req_todo_inbox_list" });
     expect(result.reply).toContain("待推进收件箱");
     expect(result.reply).toContain("1. 拿币");
-    expect(result.reply).toContain("2. 整理材料");
+    expect(result.reply).toContain("待安排：\n1. 整理材料");
     expect(result.reply).toContain("2026-05-18");
-    expect(result.reply).toContain("3. 订票（提醒：2026-05-18 09:00）");
+    expect(result.reply).toContain("待提醒：\n1. 订票（提醒：2026-05-18 09:00）");
     expect(result.reply).toContain("可以直接说");
     expect(result.reply).toContain("待推进里的第几个完成了");
     expect(result.reply).toContain("待安排里的第几个安排一下");
@@ -1978,7 +2113,7 @@ describe("handleCalendarAgentRequest", () => {
     expect(briefing.reply).toContain("待处理工作台");
     expect(briefing.reply).toContain("待推进");
     expect(briefing.reply).toContain("2. 整理材料");
-    expect(briefing.reply).toContain("第几个完成了");
+    expect(briefing.reply).not.toContain("第几个完成了");
 
     const completed = await handleCalendarAgentRequest({
       text: "第二个完成了",
@@ -2056,8 +2191,8 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "seed_lite", requestId: "req_seed_capture_natural_reply" });
-    expect(result.reply).toContain("已先记下：整理路演材料");
-    expect(result.reply).toContain("之后可以说“帮我安排这个”");
+    expect(result.reply).toContain("已记下待办：整理路演材料");
+    expect(result.reply).not.toContain("之后可以说");
   });
 
   it("completes, deletes, and updates pending todos through the API bridge", async () => {
@@ -2079,7 +2214,7 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(completed).toMatchObject({ ok: true, actionType: "manage_todos", requestId: "req_todo_complete" });
     expect(completed.reply).toContain("已完成待推进：拿币");
-    expect(completed.reply).toContain("还有 2 件待推进，可以说“看看待推进收件箱”继续处理。");
+    expect(completed.reply).toContain("还有 2 件待推进。");
     await expect(seedStore.list()).resolves.toEqual([
       { seedId: "seed_2", title: "整理材料" },
       { seedId: "seed_3", title: "写邮件" },
@@ -2096,7 +2231,7 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(deleted).toMatchObject({ ok: true, actionType: "manage_todos", requestId: "req_todo_delete" });
     expect(deleted.reply).toContain("已取消待推进：写邮件");
-    expect(deleted.reply).toContain("还有 1 件待推进，可以说“看看待推进收件箱”继续处理。");
+    expect(deleted.reply).toContain("还有 1 件待推进。");
     await expect(seedStore.list()).resolves.toEqual([{ seedId: "seed_2", title: "整理材料" }]);
 
     const updated = await handleCalendarAgentRequest({
@@ -2247,7 +2382,7 @@ describe("handleCalendarAgentRequest", () => {
     const state = createShortTermStateStore({
       pending_clarification: {
         question: "请问这是什么类型的日程？比如会议、电话沟通、还是提醒？",
-        missing: ["eventType"],
+        missing: ["title"],
         createDraft: { title: "确认 TS 修改意见", date: "2026-05-15", startTime: "10:00" },
       },
     });
@@ -2260,7 +2395,7 @@ describe("handleCalendarAgentRequest", () => {
       decisionClient: decisionClient({
         type: "clarify",
         question: "请问这是一个什么样的提醒？比如提醒自己做什么事？",
-        missing: ["reminderKind"],
+        missing: ["title"],
       }),
       calendar: {
         ...createFakeCalendar(),
@@ -2277,7 +2412,7 @@ describe("handleCalendarAgentRequest", () => {
     expect(state.snapshot().pending_clarification).toBeUndefined();
   });
 
-  it("clears a pending create draft when a new unrelated command is handled", async () => {
+  it("retains a pending create draft while handling a separate query", async () => {
     const state = createShortTermStateStore({
       pending_clarification: {
         question: "这个日程几点开始？",
@@ -2298,7 +2433,7 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(result).toMatchObject({ ok: true, actionType: "list_events", requestId: "req_clear_pending_create" });
     expect(result.reply).toContain("路演");
-    expect(state.snapshot().pending_clarification).toBeUndefined();
+    expect(state.snapshot().pending_clarification).toEqual({ question: "这个日程几点开始？", missing: ["startTime"], createDraft: { title: "约张总开会", date: "2026-05-09" } });
   });
 
   it("fills the missing date from last_event state for time-only updates", async () => {
@@ -2318,15 +2453,16 @@ describe("handleCalendarAgentRequest", () => {
       }),
       calendar: {
         ...createFakeCalendar(),
+        listEvents: async () => ({ ok: true, data: [{ id: "evt_1", title: "饭局", start: "2026-05-08 20:00", end: "2026-05-08 21:00" }] }),
         updateEvent: async (input) => {
           receivedPatch = input.patch;
-          return { ok: true, data: { id: input.eventId, title: "饭局", start: `${input.patch.date} ${input.patch.startTime}` } };
+          return { ok: true, data: { id: input.eventId, title: "饭局", start: `${input.patch.date} ${input.patch.startTime}`, end: `${input.patch.endDate} ${input.patch.endTime}` } };
         },
       },
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "update_event", requestId: "req_update_time" });
-    expect(receivedPatch).toEqual({ date: "2026-05-08", startTime: "21:00", endTime: "22:00" });
+    expect(receivedPatch).toEqual({ date: "2026-05-08", startTime: "21:00", endDate: "2026-05-08", endTime: "22:00" });
   });
 
   it("fails closed for time-only updates when last_event has no date", async () => {
@@ -2352,7 +2488,7 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: false, actionType: "update_event", requestId: "req_update_time_no_date" });
-    expect(result.reply).toBe("没有成功：这个日程是哪一天？");
+    expect(result.reply).toBe("没有成功：原日程是哪一天？请先查询该日程，再修改时间。");
     expect(updateCalls).toBe(0);
   });
 
@@ -2465,10 +2601,10 @@ describe("handleCalendarAgentRequest", () => {
   it("updates an existing meeting before creating another event from the same message", async () => {
     const state = createShortTermStateStore();
     const calendar = createFakeCalendar();
-    await calendar.createEvent({ title: "跃为-天启 极刻光核项目沟通", date: "2026-06-11", startTime: "14:00", endTime: "15:00" });
+    await calendar.createEvent({ title: "云杉-天启 极刻光核项目沟通", date: "2026-06-11", startTime: "14:00", endTime: "15:00" });
 
     const result = await handleCalendarAgentRequest({
-      text: "2026年6月11日 星期四 14:00 跃为-天启 极刻光核项目沟通 改成上午9:30，然后明天下午两点，互动游戏",
+      text: "2026年6月11日 星期四 14:00 云杉-天启 极刻光核项目沟通 改成上午9:30，然后明天下午两点，互动游戏",
       requestId: "req_update_meeting_then_create_game",
       now: "2026-06-10T12:07:00+08:00",
       timezone: "Asia/Shanghai",
@@ -2492,17 +2628,19 @@ describe("handleCalendarAgentRequest", () => {
     await expect(calendar.listEvents({ date: "2026-06-11" })).resolves.toMatchObject({
       ok: true,
       data: [
-        { id: "evt_1", title: "跃为-天启 极刻光核项目沟通", start: "2026-06-11 09:30", end: "2026-06-11 10:30" },
+        { id: "evt_1", title: "云杉-天启 极刻光核项目沟通", start: "2026-06-11 09:30", end: "2026-06-11 10:30" },
         { id: "evt_2", title: "互动游戏", start: "2026-06-11 14:00" },
       ],
     });
     expect(state.snapshot().last_event).toMatchObject({ eventId: "evt_2", title: "互动游戏", date: "2026-06-11", startTime: "14:00" });
   });
 
-  it("matches a structured delete target when the user says a short meeting alias", async () => {
+  it("shows similar delete candidates without locking them until the exact name is supplied", async () => {
     const state = createShortTermStateStore();
     const calendar = createFakeCalendar();
-    await calendar.createEvent({ title: "跃为-天启 极刻光核项目沟通", date: "2026-06-11", startTime: "14:00" });
+    const deletedIds: string[] = [];
+    calendar.deleteEvent = async input => { deletedIds.push(input.eventId); return { ok: true, data: { eventId: input.eventId } }; };
+    await calendar.createEvent({ title: "云杉-天启 极刻光核项目沟通", date: "2026-06-11", startTime: "14:00" });
     await calendar.createEvent({ title: "互动游戏", date: "2026-06-11", startTime: "14:00" });
 
     const result = await handleCalendarAgentRequest({
@@ -2511,22 +2649,37 @@ describe("handleCalendarAgentRequest", () => {
       now: "2026-06-10T12:30:00+08:00",
       timezone: "Asia/Shanghai",
       state,
-      decisionClient: decisionClient({
-        type: "request_delete_event",
-        target: { kind: "event_query", date: "2026-06-11", startTime: "14:00", title: "天启会议" },
-      }),
+      decisionClient: decisionClient({ type: "request_delete_event", target: { kind: "event_query", date: "2026-06-11", startTime: "14:00", title: "天启会议" } }),
       calendar,
     });
+    expect(result).toMatchObject({ ok: false, actionType: "request_delete_event", requestId: "req_delete_short_alias" });
+    expect(result.reply).toContain("相近候选");
+    expect(result.reply).toContain("云杉-天启 极刻光核项目沟通");
+    expect(result.reply).toContain("2026年6月11日");
+    expect(result.reply).toContain("14:00");
+    expect(result.reply).toContain("准确名称和日期");
+    expect(state.snapshot().pending_delete).toBeUndefined();
+    expect(deletedIds).toEqual([]);
 
-    expect(result).toMatchObject({ ok: true, actionType: "request_delete_event", requestId: "req_delete_short_alias" });
-    expect(result.reply).toContain("确认删除");
-    expect(result.reply).toContain("跃为-天启 极刻光核项目沟通");
-    expect(state.snapshot().pending_delete).toMatchObject({
-      eventId: "evt_1",
-      title: "跃为-天启 极刻光核项目沟通",
-      date: "2026-06-11",
-      startTime: "14:00",
+    const premature = await handleCalendarAgentRequest({ text: "确认", requestId: "req_unselected_alias_confirm", state, decisionClient: decisionClient({ type: "confirm_delete", confirmed: true }), calendar });
+    expect(premature.ok).toBe(false);
+    expect(deletedIds).toEqual([]);
+
+    const exact = await handleCalendarAgentRequest({
+      text: "我要删6月11日14:00的云杉-天启 极刻光核项目沟通",
+      requestId: "req_delete_exact_name",
+      state,
+      decisionClient: decisionClient({ type: "request_delete_event", target: { kind: "event_query", date: "2026-06-11", startTime: "14:00", title: "云杉-天启 极刻光核项目沟通" } }),
+      calendar,
     });
+    expect(exact.ok).toBe(true);
+    expect(exact.reply).toContain("确认删除");
+    expect(state.snapshot().pending_delete).toMatchObject({ eventId: "evt_1", title: "云杉-天启 极刻光核项目沟通", date: "2026-06-11", startTime: "14:00" });
+    expect(deletedIds).toEqual([]);
+    const confirmed = await handleCalendarAgentRequest({ text: "确认删除这场", requestId: "req_delete_exact_confirm", state, decisionClient: decisionClient({ type: "confirm_delete", confirmed: true }), calendar });
+    expect(confirmed.ok).toBe(true);
+    expect(deletedIds).toEqual(["evt_1"]);
+    expect(state.snapshot().pending_delete).toBeUndefined();
   });
 
   it("locks the third recently displayed created event for deletion", async () => {
@@ -2590,7 +2743,7 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "propose_schedule", requestId: "req_propose_schedule" });
-    expect(result.reply).toContain("1. 2026-05-12 10:00 看材料");
+    expect(result.reply).toContain("1. 2026-05-12 10:00–11:00 看材料");
     expect(result.reply).toContain("看材料");
     expect(state.snapshot().pending_schedule?.options[0]?.items[0]).toMatchObject({
       itemNumber: 1,
@@ -2645,16 +2798,19 @@ describe("handleCalendarAgentRequest", () => {
     expect(result).toMatchObject({ ok: true, actionType: "create_and_propose_schedule", requestId: "req_mixed_create_schedule" });
     expect(result.reply).toContain("已新增日程");
     expect(result.reply).toContain("澄澄游泳");
-    expect(result.reply).toContain("1. 2026-05-16 15:00 和 hanqi 吃饭以及去奥莱");
+    // 旧记忆没有用户确认凭据，不能据此把15点提升为首选。
+    expect(result.reply).toContain("1. 2026-05-16 14:00–16:00 和 hanqi 吃饭以及去奥莱");
     expect(result.reply).toContain("和 hanqi 吃饭以及去奥莱");
     await expect(calendar.listEvents({ date: "2026-05-16" })).resolves.toMatchObject({
       ok: true,
       data: [{ id: "evt_1", title: "澄澄游泳", start: "2026-05-16 10:00" }],
     });
+    expect(state.snapshot().pending_plan).toBeUndefined();
+    expect(state.snapshot().pending_schedule?.options.map(option => option.items[0]?.startTime)).toEqual(["14:00", "14:30", "15:00"]);
     expect(state.snapshot().pending_schedule?.options[0]?.items[0]).toMatchObject({
       title: "和 hanqi 吃饭以及去奥莱",
       date: "2026-05-16",
-      startTime: "15:00",
+      startTime: "14:00",
       durationMinutes: 120,
     });
   });
@@ -2678,6 +2834,7 @@ describe("handleCalendarAgentRequest", () => {
         },
         {
           id: "mem_preferred_11",
+          metadata:{reasonCodes:["user_confirmed_preference"]},
           kind: "preference_candidate",
           summary: "排程偏好：优先安排在 11:00",
           sourceIds: ["obs_11"],
@@ -2757,7 +2914,8 @@ describe("handleCalendarAgentRequest", () => {
     expect(result).toMatchObject({ ok: true, actionType: "create_and_propose_schedule", requestId: "req_mixed_create_conflict_schedule" });
     expect(result.reply).toContain("这个时间已有日程");
     expect(result.reply).toContain("湛湛游泳");
-    expect(result.reply).toContain("1. 2026-05-16 15:00 和 hanqi 吃饭以及去奥莱");
+    // 旧记忆没有用户确认凭据，不能据此把15点提升为首选。
+    expect(result.reply).toContain("1. 2026-05-16 14:00–16:00 和 hanqi 吃饭以及去奥莱");
     expect(result.reply).toContain("和 hanqi 吃饭以及去奥莱");
     await expect(calendar.listEvents({ date: "2026-05-16" })).resolves.toMatchObject({
       ok: true,
@@ -2767,10 +2925,12 @@ describe("handleCalendarAgentRequest", () => {
       action: { type: "create_event", event: { title: "湛湛游泳", date: "2026-05-16", startTime: "10:00" } },
       conflicts: [{ existingEventId: "evt_1", title: "湛湛游泳", start: "2026-05-16 10:00" }],
     });
+    expect(state.snapshot().pending_plan).toBeUndefined();
+    expect(state.snapshot().pending_schedule?.options.map(option => option.items[0]?.startTime)).toEqual(["14:00", "14:30", "15:00"]);
     expect(state.snapshot().pending_schedule?.options[0]?.items[0]).toMatchObject({
       title: "和 hanqi 吃饭以及去奥莱",
       date: "2026-05-16",
-      startTime: "15:00",
+      startTime: "14:00",
       durationMinutes: 120,
     });
   });
@@ -2831,6 +2991,7 @@ describe("handleCalendarAgentRequest", () => {
           firstSeenAt: "2026-05-12T01:00:00.000Z",
           lastSeenAt: "2026-05-13T01:00:00.000Z",
           updatedAt: "2026-05-13T01:00:00.000Z",
+          metadata: { reasonCodes: ["user_confirmed_preference"] },
         },
       ],
     });
@@ -2885,6 +3046,7 @@ describe("handleCalendarAgentRequest", () => {
       }),
       calendar: createFakeCalendar(),
       memoryDreamStore,
+      seedStore: createMemorySeedLiteStore([{ seedId: "seed_1", title: "看 DCF 模型" }]),
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "propose_schedule", requestId: "req_propose_schedule_from_memory_candidates" });
@@ -2930,6 +3092,7 @@ describe("handleCalendarAgentRequest", () => {
       }),
       calendar: createFakeCalendar(),
       memoryDreamStore,
+      seedStore: createMemorySeedLiteStore([{ seedId: "seed_1", title: "整理材料" }]),
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "propose_schedule", requestId: "req_propose_schedule_from_memory_metadata" });
@@ -2976,6 +3139,7 @@ describe("handleCalendarAgentRequest", () => {
       }),
       calendar: createFakeCalendar(),
       memoryDreamStore,
+      seedStore: createMemorySeedLiteStore([{ seedId: "seed_1", title: "整理材料" }]),
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "propose_schedule", requestId: "req_explicit_date_wins_memory_metadata" });
@@ -3100,7 +3264,7 @@ describe("handleCalendarAgentRequest", () => {
     await expect(seedStore.list()).resolves.toEqual([]);
   });
 
-  it("auto-creates the first remembered schedule candidate when the user asks for a suitable time", async () => {
+  it("only creates the remembered suitable-time candidate after a separate confirmation", async () => {
     const state = createShortTermStateStore();
     const seedStore = createMemorySeedLiteStore([
       { seedId: "seed_1", title: "看 DCF 模型", createdAt: "2026-05-12T01:00:00.000Z" },
@@ -3138,8 +3302,12 @@ describe("handleCalendarAgentRequest", () => {
       calendar,
     });
 
-    expect(result).toMatchObject({ ok: true, actionType: "create_event", requestId: "req_auto_create_memory_schedule" });
-    expect(state.snapshot().pending_schedule).toBeUndefined();
+    expect(result).toMatchObject({ ok: true, actionType: "propose_schedule", requestId: "req_auto_create_memory_schedule" });
+    await expect(seedStore.list()).resolves.toEqual([
+      { seedId: "seed_1", title: "看 DCF 模型", createdAt: "2026-05-12T01:00:00.000Z" },
+    ]);
+    const confirmed = await confirmFirstSchedule({ state, calendar, seedStore, now: "2026-05-14T10:11:00+08:00" });
+    expect(confirmed.actionType).toBe("create_event");
     await expect(seedStore.list()).resolves.toEqual([]);
     await expect(calendar.listEvents({ date: "2026-05-14" })).resolves.toMatchObject({
       ok: true,
@@ -3221,7 +3389,7 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(result).toMatchObject({ ok: true, actionType: "create_event", requestId: "req_confirm_schedule_default_reminder" });
     await expect(reminderStore.list()).resolves.toMatchObject([
-      { eventId: "evt_1", title: "看材料", leadMinutes: 40, status: "pending" },
+      { eventId: "evt_1", title: "看材料", leadMinutes: 45, status: "pending" },
     ]);
   });
 
@@ -3409,7 +3577,7 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "propose_schedule", requestId: "req_repropose_schedule_afternoon" });
-    expect(result.reply).toContain("1. 2026-05-12 14:00 看材料");
+    expect(result.reply).toContain("1. 2026-05-12 14:00–15:00 看材料");
     expect(state.snapshot().pending_schedule?.options[0]?.items[0]).toMatchObject({
       title: "看材料",
       date: "2026-05-12",
@@ -3477,7 +3645,7 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "propose_schedule", requestId: "req_schedule_stable_draft" });
-    expect(result.reply).toContain("1. 2026-05-12 10:00 看材料");
+    expect(result.reply).toContain("1. 2026-05-12 10:00–11:00 看材料");
     expect(listCalls).toBe(0);
   });
 
@@ -3727,8 +3895,8 @@ describe("handleCalendarAgentRequest", () => {
     await expect(calendar.listEvents({ date: "2026-05-12" })).resolves.toMatchObject({
       ok: true,
       data: expect.arrayContaining([
-        { id: "evt_2", title: "客户电话", start: "2026-05-12 10:00" },
-        { id: "evt_3", title: "复盘", start: "2026-05-12 15:00" },
+        { id: "evt_2", title: "客户电话", start: "2026-05-12 10:00",end:"2026-05-12 11:00" },
+        { id: "evt_3", title: "复盘", start: "2026-05-12 15:00",end:"2026-05-12 16:00" },
       ]),
     });
   });
@@ -3763,8 +3931,8 @@ describe("handleCalendarAgentRequest", () => {
       ],
     });
     const events = [
-      { id: "evt_today_1", title: "锐盟交流", start: "2026-05-26 09:00" },
-      { id: "evt_today_2", title: "国金", start: "2026-05-26 14:00" },
+      { id: "evt_today_1", title: "松帆交流", start: "2026-05-26 09:00", end: "2026-05-26 10:00" },
+      { id: "evt_today_2", title: "国金", start: "2026-05-26 14:00", end: "2026-05-26 15:00" },
     ];
     let updatedEventId = "";
     const calendar: CalendarAdapter = {
@@ -3775,6 +3943,7 @@ describe("handleCalendarAgentRequest", () => {
         const event = events.find((candidate) => candidate.id === input.eventId);
         if (!event) return { ok: false, code: "not_found", message: "没有找到日程。" };
         if (input.patch.date && input.patch.startTime) event.start = `${input.patch.date} ${input.patch.startTime}`;
+        if (input.patch.endDate && input.patch.endTime) event.end = `${input.patch.endDate} ${input.patch.endTime}`;
         return { ok: true, data: event };
       },
     };
@@ -3841,7 +4010,7 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: true, actionType: "update_event", requestId: "req_move_requires_end_time" });
-    expect(receivedPatch).toEqual({ date: "2026-05-26", startTime: "16:00", endTime: "17:00" });
+    expect(receivedPatch).toEqual({ date: "2026-05-26", startTime: "16:00", endDate: "2026-05-26", endTime: "17:00" });
     expect(result.reply).toContain("2026年5月26日 星期二 16:00 国金");
   });
 
@@ -3866,20 +4035,24 @@ describe("handleCalendarAgentRequest", () => {
 
   it("keeps the briefing target date for time-only event starts before follow-up updates", async () => {
     const state = createShortTermStateStore();
+    let listReads = 0;
     const calendar: CalendarAdapter = {
       ...createFakeCalendar(),
-      listEvents: async () => ({
-        ok: true,
-        data: [
-          { id: "evt_1", title: "上午会议", start: "09:30" },
-          { id: "evt_2", title: "沐曦-伊辛智能", start: "16:00" },
-        ],
-      }),
+      // 简报兼容只含时刻的旧展示，修改前的回读提供真实完整起止。
+      listEvents: async () => {
+        listReads += 1;
+        const date = listReads === 1 ? "" : "2026-05-19 ";
+        return { ok: true, data: [
+          { id: "evt_1", title: "上午会议", start: date + "09:30", end: date + "10:00" },
+          { id: "evt_2", title: "沐曦-霁光智能", start: date + "16:00", end: date + "17:00" },
+        ] };
+      },
       updateEvent: async (input) => ({
         ok: true,
         data: {
           id: input.eventId,
-          title: "沐曦-伊辛智能",
+          title: "沐曦-霁光智能",
+          end: `${input.patch.endDate} ${input.patch.endTime}`,
           start: input.patch.date && input.patch.startTime ? `${input.patch.date} ${input.patch.startTime}` : "2026-05-19 16:00",
         },
       }),
@@ -3906,9 +4079,10 @@ describe("handleCalendarAgentRequest", () => {
       calendar,
     });
 
+    expect(result.ok, result.reply).toBe(true);
     expect(result).toMatchObject({ ok: true, actionType: "update_event", requestId: "req_update_time_only_briefing_item" });
     expect(result.reply).toContain("10:00");
-    expect(result.reply).not.toContain("16:00 沐曦-伊辛智能");
+    expect(result.reply).not.toContain("16:00 沐曦-霁光智能");
   });
 
   it("updates a briefing item by resolving it to the real event id through the API bridge", async () => {
@@ -3991,8 +4165,8 @@ describe("handleCalendarAgentRequest", () => {
 
     expect(result).toMatchObject({ ok: true, actionType: "request_delete_event", requestId: "req_delete_request" });
     expect(result.reply).toContain("确认删除");
-    expect(result.reply).toContain("OK");
-    expect(result.reply).toContain("算了");
+    expect(result.reply).toContain("确认");
+    expect(result.reply).toContain("取消");
     expect(state.snapshot().pending_delete).toEqual({
       eventId: "evt_1",
       title: "电话会",
@@ -4149,23 +4323,28 @@ describe("handleCalendarAgentRequest", () => {
     expect(state.snapshot().pending_delete).toBeUndefined();
   });
 
-  it("clears stale pending delete before handling a new non-confirm request", async () => {
+  it("preserves pending delete while a read-only request lists the actual calendar", async () => {
     const state = createShortTermStateStore({
       pending_delete: { eventId: "evt_real", title: "电话会", source: "last_event" },
     });
     const calendar = createFakeCalendar();
+    let deleteCalls=0;
+    calendar.deleteEvent=async input=>{deleteCalls++;return {ok:true,data:{eventId:input.eventId}};};
     await calendar.createEvent({ title: "路演", date: "2026-05-09", startTime: "10:00" });
 
     const result = await handleCalendarAgentRequest({
       text: "查一下明天日程",
-      requestId: "req_new_query_clears_delete",
+      requestId: "req_new_query_preserves_delete",
       state,
       decisionClient: { decide: async () => ({ action: "list_events", date: "2026-05-09" }) },
       calendar,
     });
 
-    expect(result).toMatchObject({ ok: true, actionType: "list_events", requestId: "req_new_query_clears_delete" });
-    expect(state.snapshot().pending_delete).toBeUndefined();
+    expect(result).toMatchObject({ ok: true, actionType: "list_events", requestId: "req_new_query_preserves_delete" });
+    expect(result.reply).toContain('路演');
+    expect(result.calendarChanged).not.toBe(true);
+    expect(deleteCalls).toBe(0);
+    expect(state.snapshot().pending_delete).toEqual({eventId:'evt_real',title:'电话会',source:'last_event'});
   });
 
   it("keeps pending delete state when calendar delete fails", async () => {
@@ -4347,6 +4526,8 @@ describe("handleCalendarAgentRequest", () => {
       source: "event_query",
       date: "2026-05-17",
       startTime: "19:00",
+      endDate: "2026-05-17",
+      endTime: "20:00",
     });
   });
 
@@ -4444,6 +4625,7 @@ describe("handleCalendarAgentRequest", () => {
     let updateCalls = 0;
     const calendar: CalendarAdapter = {
       ...createFakeCalendar(),
+      listEvents: async () => ({ ok: true, data: [{ id: "evt_1", title: "国金", start: "2026-05-26 14:00", end: "2026-05-26 15:00" }] }),
       updateEvent: async (input) => {
         updateCalls += 1;
         return { ok: true, data: { id: input.eventId, title: "国金", start: "2026-05-26 14:00" } };
@@ -4463,7 +4645,9 @@ describe("handleCalendarAgentRequest", () => {
     });
 
     expect(result).toMatchObject({ ok: false, actionType: "update_event", requestId: "req_stale_update_response" });
-    expect(result.reply).toContain("没有成功");
+    expect(result.calendarChanged).toBe(true);
+    expect(result.reply).toContain("飞书已接受修改，但回读信息与要求不一致");
+    expect(result.reply).toContain("勿重复提交");
     expect(result.reply).toContain("没有体现修改后的时间");
     expect(updateCalls).toBe(1);
   });

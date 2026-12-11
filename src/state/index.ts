@@ -1,9 +1,20 @@
+import {normalizeTimeBounds} from '../scheduler/time-bounds.js';
+import {normalizeExcludedWindowFields,type ExcludedWindow} from '../scheduler/excluded-windows.js';
+import {normalizePendingMemory,normalizeMemoryList,type MemoryListItem,type PendingMemory} from '../confirmed-memory/contracts.js';
+import {normalizeActiveTodo,type ActiveTodo} from './active-todo.js';
 // 短期状态模块，只保存白名单上下文，避免发展成长期记忆。
+import {normalizePendingResolution,type PendingResolution} from "./business-resolution.js";
 
+import {validClarifyDuration,validUnqualifiedStartTime,validClarifyWindow} from "../contract/clarify-draft.js";
 import type { CalendarAction, EventDraft, RecurrenceRuleDraft, RecurrenceWeekday } from "../contract/index.js";
+import {normalizeRangePlan,type PendingRangePlan} from "./range-plan.js";
+import { normalizeConversation, type ConversationState } from "./conversation.js";
 import type { SeedLiteItem } from "../seed-lite/index.js";
+import {normalizeTodoNotes} from '../contract/todo-notes.js';
+import {normalizeTurnReceipts,type TurnReceipt} from './turn-receipts.js';
 
 export type LastEventState = {
+  recurringSeries?:boolean;
   eventId: string;
   title: string;
   date?: string;
@@ -12,17 +23,24 @@ export type LastEventState = {
 
 export type PendingClarificationState = {
   question: string;
+  responseMode?: import("../contract/clarification-mode.js").ClarificationMode;
   missing: string[];
   createDraft?: PendingCreateDraftState;
 };
 
 export type PendingCreateDraftState = {
+  preferredWindow?:'morning'|'afternoon'|'evening';
+  unqualifiedStartTime?:string;
+  startTimeEvidence?:string;
+  durationMinutes?: number;
   title?: string;
   date?: string;
   startTime?: string;
   endTime?: string;
+  endDate?: string;
   location?: string;
-  reminderMinutes?: number;
+  reminderMinutes?: number | number[];
+  reminderAtStart?: boolean;
   notes?: string;
 };
 
@@ -35,6 +53,10 @@ export type BriefingItemState = {
 };
 
 export type PendingDeleteItemState = {
+  location?:string;
+  endDate?:string;
+  endTime?:string;
+  recurringSeries?:boolean;
   eventId: string;
   title: string;
   date?: string;
@@ -59,6 +81,7 @@ export type PendingBatchDeleteState = {
 export type PendingDeleteState = PendingSingleDeleteState | PendingBatchDeleteState;
 
 export type PendingConflictState = {
+  continuationId?: string;
   action:
     | Extract<CalendarAction, { type: "create_event" }>
     | Extract<CalendarAction, { type: "create_recurring_event" }>
@@ -73,6 +96,10 @@ export type PendingConflictItemState = {
 };
 
 export type PendingScheduleItemState = {
+  preferredStartTime?:string;
+  preferredEndTime?:string;
+  excludedWindows?: ExcludedWindow[];
+  excludedWindowsEstimated?: boolean;
   itemNumber: number;
   title: string;
   sourceIds?: string[];
@@ -81,6 +108,7 @@ export type PendingScheduleItemState = {
   date: string;
   startTime: string;
   endTime?: string;
+  endDate?: string;
   durationMinutes: number;
   location?: string;
   reminderMinutes?: number | number[];
@@ -98,6 +126,13 @@ export type PendingScheduleState = {
 };
 
 export type ShortTermState = {
+  active_todo?:ActiveTodo;
+  pending_memory?:PendingMemory;
+  memory_items?:MemoryListItem[];
+  pending_resolution?: PendingResolution;
+  turn_receipts?:TurnReceipt[];
+  pending_plan?: PendingRangePlan;
+  conversation_context?: ConversationState;
   last_event?: LastEventState;
   pending_clarification?: PendingClarificationState;
   briefing_items?: BriefingItemState[];
@@ -159,8 +194,20 @@ export function createShortTermStateStore(initial: ShortTermState = {}): ShortTe
 
 function sanitizeState(value: Record<string, unknown>): ShortTermState {
   const next: ShortTermState = {};
+  const memoryItems=normalizeMemoryList(value.memory_items);if(memoryItems.length)next.memory_items=memoryItems;
+  const memory=normalizePendingMemory(value.pending_memory);if(memory)next.pending_memory=memory;
+  const resolution=normalizePendingResolution(value.pending_resolution);if(resolution)next.pending_resolution=resolution;
+  const plan=normalizeRangePlan(value.pending_plan);
+  if(plan)next.pending_plan=plan;
+  const conversation = normalizeConversation(value.conversation_context);
+  if (conversation) next.conversation_context = conversation;
+  const receipts=normalizeTurnReceipts(value.turn_receipts);
+  if(receipts.receipts.length)next.turn_receipts=receipts.receipts;
+  if(receipts.partial)next.conversation_context={...(next.conversation_context||{version:1,turns:[],pending:[]}),partial:true};
 
   const lastEvent = normalizeLastEvent(value.last_event);
+  const activeTodo=normalizeActiveTodo(value.active_todo);
+  if(activeTodo)next.active_todo=activeTodo;
   if (lastEvent) next.last_event = lastEvent;
   const pendingClarification = normalizePendingClarification(value.pending_clarification);
   if (pendingClarification) next.pending_clarification = pendingClarification;
@@ -209,6 +256,7 @@ function normalizeLastEvent(value: unknown): LastEventState | null {
 
   return {
     eventId: value.eventId,
+    ...(value.recurringSeries===true?{recurringSeries:true}:{}),
     title: value.title as string,
     ...(isNonEmptyString(value.date) ? { date: value.date } : {}),
     ...(isNonEmptyString(value.startTime) ? { startTime: value.startTime } : {}),
@@ -223,9 +271,10 @@ function isPendingClarification(value: unknown): value is PendingClarificationSt
 
 function normalizePendingClarification(value: unknown): PendingClarificationState | null {
   if (!isPendingClarification(value)) return null;
-  const createDraft = normalizeCreateDraft(value.createDraft);
+  const createDraft = normalizeCreateDraft(value.createDraft,value.missing);
   return {
     question: value.question,
+    ...(["ask","hold","review"].includes(String(value.responseMode))?{responseMode:value.responseMode as PendingClarificationState["responseMode"]}:{}),
     missing: value.missing,
     ...(createDraft ? { createDraft } : {}),
   };
@@ -262,7 +311,9 @@ function normalizePendingDelete(value: unknown): PendingDeleteState | null {
   }
 
   return {
+    ...pendingDeleteDisplayFields(value),
     eventId: value.eventId,
+    ...(value.recurringSeries===true?{recurringSeries:true}:{}),
     title: value.title,
     source: value.source,
     ...((value.source === "briefing_item" || value.source === "recent_event_item") &&
@@ -302,6 +353,7 @@ function normalizePendingBatchDelete(value: Record<string, unknown>): PendingBat
 function normalizePendingDeleteItem(value: unknown): PendingDeleteItemState | null {
   if (!isRecord(value) || !isNonEmptyString(value.eventId) || !isNonEmptyString(value.title)) return null;
   return {
+    ...pendingDeleteDisplayFields(value),
     eventId: value.eventId,
     title: value.title,
     ...(isNonEmptyString(value.date) && isValidDate(value.date) ? { date: value.date } : {}),
@@ -309,16 +361,26 @@ function normalizePendingDeleteItem(value: unknown): PendingDeleteItemState | nu
   };
 }
 
-function normalizeCreateDraft(value: unknown): PendingCreateDraftState | null {
+function normalizeCreateDraft(value: unknown,missing:string[]=[]): PendingCreateDraftState | null {
   if (!isRecord(value)) return null;
+  if(value.preferredWindow!==undefined&&!validClarifyWindow(value.preferredWindow))return null;
+  if(value.durationMinutes!==undefined&&!validClarifyDuration(value.durationMinutes))return null;
+  if (value.endDate !== undefined && (!isNonEmptyString(value.endDate) || !isValidDate(value.endDate))) return null;
+  if(value.unqualifiedStartTime!==undefined&&(!missing.includes('timePeriod')||!validUnqualifiedStartTime(value.unqualifiedStartTime)||value.startTime!==undefined||!isNonEmptyString(value.startTimeEvidence)||value.startTimeEvidence.length>300))return null;
   const draft: PendingCreateDraftState = {
+    ...(validClarifyWindow(value.preferredWindow)?{preferredWindow:value.preferredWindow}:{}),
+    ...(validUnqualifiedStartTime(value.unqualifiedStartTime)?{unqualifiedStartTime:value.unqualifiedStartTime}:{}),
+    ...(isNonEmptyString(value.startTimeEvidence)&&value.startTimeEvidence.length<=300?{startTimeEvidence:value.startTimeEvidence}:{}),
+    ...(validClarifyDuration(value.durationMinutes)?{durationMinutes:value.durationMinutes}:{}),
     ...(isNonEmptyString(value.title) ? { title: value.title } : {}),
     ...(isNonEmptyString(value.date) ? { date: value.date } : {}),
     ...(isNonEmptyString(value.startTime) ? { startTime: value.startTime } : {}),
     ...(isNonEmptyString(value.endTime) ? { endTime: value.endTime } : {}),
+    ...(isNonEmptyString(value.endDate) ? { endDate: value.endDate } : {}),
     ...(isNonEmptyString(value.location) ? { location: value.location } : {}),
-    ...(typeof value.reminderMinutes === "number" ? { reminderMinutes: value.reminderMinutes } : {}),
-    ...(isNonEmptyString(value.notes) ? { notes: value.notes } : {}),
+    ...((typeof value.reminderMinutes === "number" || isNumberArray(value.reminderMinutes)) ? { reminderMinutes: value.reminderMinutes } : {}),
+    ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
+    ...(typeof value.notes === "string" ? { notes: value.notes } : {}),
   };
   return Object.keys(draft).length > 0 ? draft : null;
 }
@@ -330,7 +392,7 @@ function normalizePendingConflict(value: unknown): PendingConflictState | null {
   const conflicts = value.conflicts.map(normalizePendingConflictItem).filter((item): item is PendingConflictItemState => Boolean(item));
   if (conflicts.length === 0) return null;
 
-  return { action, conflicts };
+  return { action, conflicts, ...(isNonEmptyString(value.continuationId) && /^ctx:[A-Za-z0-9_.:-]{1,200}$/.test(value.continuationId) ? { continuationId: value.continuationId } : {}) };
 }
 
 function normalizePendingSchedule(value: unknown): PendingScheduleState | null {
@@ -343,11 +405,12 @@ function normalizePendingSchedule(value: unknown): PendingScheduleState | null {
 function normalizePendingScheduleOption(value: unknown): PendingScheduleOptionState | null {
   if (!isRecord(value) || !Number.isInteger(value.optionNumber) || Number(value.optionNumber) <= 0 || !Array.isArray(value.items)) return null;
   const items = value.items.map(normalizePendingScheduleItem).filter((item): item is PendingScheduleItemState => Boolean(item));
-  if (items.length === 0) return null;
+  if (items.length === 0 || items.length !== value.items.length) return null;
   return { optionNumber: Number(value.optionNumber), items };
 }
 
 function normalizePendingScheduleItem(value: unknown): PendingScheduleItemState | null {
+  if (isRecord(value) && value.endDate !== undefined && (!isNonEmptyString(value.endDate) || !isValidDate(value.endDate))) return null;
   if (
     !isRecord(value) ||
     !Number.isInteger(value.itemNumber) ||
@@ -362,8 +425,12 @@ function normalizePendingScheduleItem(value: unknown): PendingScheduleItemState 
     return null;
   }
 
+  const excluded=normalizeExcludedWindowFields(value),bounds=normalizeTimeBounds(value);if(!excluded||!bounds)return null;
   const confidence = normalizeConfidence(value.confidence);
   const item: PendingScheduleItemState = {
+    ...excluded,
+    ...(bounds.preferredStartTime?{preferredStartTime:bounds.preferredStartTime}:{}),
+    ...(bounds.preferredEndTime?{preferredEndTime:bounds.preferredEndTime}:{}),
     itemNumber: Number(value.itemNumber),
     title: value.title,
     ...(Array.isArray(value.sourceIds) ? { sourceIds: uniqueNonEmptyStrings(value.sourceIds) } : {}),
@@ -373,11 +440,12 @@ function normalizePendingScheduleItem(value: unknown): PendingScheduleItemState 
     startTime: value.startTime,
     durationMinutes: Number(value.durationMinutes),
     ...(isNonEmptyString(value.endTime) ? { endTime: value.endTime } : {}),
+    ...(isNonEmptyString(value.endDate) ? { endDate: value.endDate } : {}),
     ...(isNonEmptyString(value.location) ? { location: value.location } : {}),
     ...(typeof value.reminderMinutes === "number" || Array.isArray(value.reminderMinutes)
       ? { reminderMinutes: value.reminderMinutes as number | number[] }
       : {}),
-    ...(isNonEmptyString(value.notes) ? { notes: value.notes } : {}),
+    ...(typeof value.notes === "string" ? { notes: value.notes } : {}),
   };
   return item;
 }
@@ -412,16 +480,21 @@ function normalizeRequiredEventDraft(value: unknown): EventDraft | null {
     return null;
   }
 
+  if (value.endDate !== undefined && (!isNonEmptyString(value.endDate) || !isValidDate(value.endDate))) return null;
+  const sourceIds = Array.isArray(value.sourceIds) ? uniqueNonEmptyStrings(value.sourceIds) : [];
   return {
     title: value.title,
     date: value.date,
     startTime: value.startTime,
+    ...(sourceIds.length > 0 ? { sourceIds } : {}),
+    ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
     ...(isNonEmptyString(value.endTime) ? { endTime: value.endTime } : {}),
+    ...(isNonEmptyString(value.endDate) ? { endDate: value.endDate } : {}),
     ...(isNonEmptyString(value.location) ? { location: value.location } : {}),
     ...(typeof value.reminderMinutes === "number" || isNumberArray(value.reminderMinutes)
       ? { reminderMinutes: value.reminderMinutes }
       : {}),
-    ...(isNonEmptyString(value.notes) ? { notes: value.notes } : {}),
+    ...(typeof value.notes === "string" ? { notes: value.notes } : {}),
   };
 }
 
@@ -469,16 +542,28 @@ function normalizePendingConflictItem(value: unknown): PendingConflictItemState 
 
 function normalizeSeedItem(value: unknown): SeedLiteItem | null {
   if (!isRecord(value) || !isNonEmptyString(value.seedId) || !isNonEmptyString(value.title)) return null;
+  const notes=normalizeTodoNotes(value);if(!notes)return null;
   return {
+    ...(notes.notes ? {notes:notes.notes}:{}),
     seedId: value.seedId,
     title: value.title,
     ...(isNonEmptyString(value.targetDate) && isValidDate(value.targetDate) ? { targetDate: value.targetDate } : {}),
+    ...(isNonEmptyString(value.startTime) && isValidTime(value.startTime) ? { startTime: value.startTime } : {}),
+    ...(isRecord(value.recurrence) && normalizeRecurrenceRule(value.recurrence) ? { recurrence: normalizeRecurrenceRule(value.recurrence)! } : {}),
     ...(isNonEmptyString(value.reminderAt) ? { reminderAt: value.reminderAt } : {}),
+    ...(value.reminderAtStart === true ? { reminderAtStart: true } : {}),
     ...(value.status === "shelved" ? { status: "shelved" as const } : {}),
     ...(Number.isInteger(value.pullbackCount) && Number(value.pullbackCount) >= 0 ? { pullbackCount: Number(value.pullbackCount) } : {}),
     ...(isNonEmptyString(value.lastPullbackAt) && isValidDate(value.lastPullbackAt) ? { lastPullbackAt: value.lastPullbackAt } : {}),
     ...(isNonEmptyString(value.createdAt) ? { createdAt: value.createdAt } : {}),
     ...(isNonEmptyString(value.sourceText) ? { sourceText: value.sourceText } : {}),
+    ...(Number.isSafeInteger(value.durationMinutes)&&Number(value.durationMinutes)>=1&&Number(value.durationMinutes)<=10080?{durationMinutes:Number(value.durationMinutes)}:{}),
+    ...(typeof value.durationEstimated==='boolean'?{durationEstimated:value.durationEstimated}:{}),
+    ...([1,2,3].includes(Number(value.priority))&&typeof value.priority==='number'?{priority:value.priority as 1|2|3}:{}),
+    ...(isNonEmptyString(value.deadline)&&isValidDate(value.deadline)?{deadline:value.deadline}:{}),
+    ...(['morning','afternoon','evening'].includes(String(value.preferredWindow))?{preferredWindow:value.preferredWindow as 'morning'|'afternoon'|'evening'}:{}),
+    ...(typeof value.splitAllowed==='boolean'?{splitAllowed:value.splitAllowed}:{}),
+    ...(Number.isSafeInteger(value.minBlockMinutes)&&Number(value.minBlockMinutes)>0&&Number.isSafeInteger(value.durationMinutes)&&Number(value.durationMinutes)>=1&&Number(value.durationMinutes)<=10080&&Number(value.minBlockMinutes)<=Number(value.durationMinutes)?{minBlockMinutes:Number(value.minBlockMinutes)}:{}),
   };
 }
 
@@ -512,6 +597,24 @@ function isValidDate(value: string): boolean {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
+function isValidTime(value: string): boolean {
+  const [hourText, minuteText, secondText] = value.split(":");
+  if (!hourText || !minuteText || hourText.length !== 2 || minuteText.length !== 2) return false;
+  if (secondText !== undefined && secondText.length !== 2) return false;
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = secondText === undefined ? 0 : Number(secondText);
+  return Number.isInteger(hour) && Number.isInteger(minute) && Number.isInteger(second) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59;
+}
+
 function isValidDateRange(value: Record<string, unknown>): value is { startDate: string; endDate: string } {
   return isNonEmptyString(value.startDate) && isNonEmptyString(value.endDate) && isValidDate(value.startDate) && isValidDate(value.endDate);
+}
+
+// 待删展示只保留实际读取的地点与完整结束字段，不根据开始时间补造结束。
+function pendingDeleteDisplayFields(value:Record<string,unknown>):Pick<PendingDeleteItemState,'location'|'endDate'|'endTime'>{
+ const result:Pick<PendingDeleteItemState,'location'|'endDate'|'endTime'>={};
+ if(typeof value.location==='string'&&value.location.length<=2000)result.location=value.location;
+ if(typeof value.endDate==='string'&&isValidDate(value.endDate)&&typeof value.endTime==='string'&&/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value.endTime)){result.endDate=value.endDate;result.endTime=value.endTime;}
+ return result;
 }

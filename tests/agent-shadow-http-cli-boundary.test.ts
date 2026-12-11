@@ -20,7 +20,8 @@ describe("shadow HTTP CLI boundary", () => {
     expect(content).toContain("fetch: modelFetch");
     expect(content).toContain("resolveShadowCalendarTarget");
     expect(content).toContain("createControlledShadowRoute");
-    expect(content).toContain("createShortTermStateStore");
+    expect(content).toContain("createFileInteractionState");
+    expect(content).toContain("saveInteractionState: interaction.save");
     expect(content).toContain("createFileWechatReminderStore");
     expect(content).toContain("loadAppSettings");
     expect(content).toContain("createImageDraftParserFromEnv");

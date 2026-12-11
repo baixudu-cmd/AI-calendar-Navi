@@ -59,7 +59,7 @@ describe("contract edge cases", () => {
     },
   );
 
-  it.each([{ date: "2026-05-09" }, { unknown: "value" }])("clarifies when update_event patch has no executable fields %#", (patch) => {
+  it.each([{ unknown: "value" }])("clarifies when update_event patch has no executable fields %#", (patch) => {
     expect(
       normalizeDecision({
         action: "update_event",
@@ -74,6 +74,12 @@ describe("contract edge cases", () => {
         missing: ["patch"],
       },
     });
+  });
+
+  it("accepts date-only moves for later real-duration resolution", () => {
+    const patch = { date: "2026-05-09" };
+    expect(normalizeDecision({ action: "update_event", target: { kind: "last_event", eventId: "event-1" }, patch }))
+      .toEqual({ ok: true, action: { type: "update_event", target: { kind: "last_event", eventId: "event-1" }, patch } });
   });
 
   it.each([

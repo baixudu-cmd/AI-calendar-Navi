@@ -1,0 +1,21 @@
+{
+  "agentName": "Navi",
+  "issuer": "https://auth.openai.com",
+  "resource": "https://api.openai.com/v1",
+  "callbackPath": "/auth/callback",
+  "requestedScope": "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+  "signInTimeoutMs": 600000,
+  "requestTimeoutMs": 25000,
+  "inferenceTimeoutMs": 120000,
+  "maxJsonBytes": 2097152,
+  "maxStreamBytes": 8388608,
+  "maxInputBytes": 1048576,
+  "catalogTtlMs": 300000,
+  "credentialStoreKey": "chatgpt-session",
+  "modelPreferenceStoreKey": "chatgpt-model-preferences",
+  "modelCatalogStoreKey": "chatgpt-model-catalog",
+  "fastCandidates": ["gpt-6-luna", "gpt-6.1-sol"],
+  "thinkingCandidates": ["gpt-6.1-sol", "gpt-6-luna"],
+  "fastReasoningEffort": "low",
+  "thinkingReasoningEffort": "low"
+}

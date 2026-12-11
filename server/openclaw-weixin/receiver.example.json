@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "pluginDirectory": "/srv/openclaw/extensions/openclaw-weixin",
+  "protectedOwnerStateDirectory": "/var/lib/openclaw",
+  "stateDirectory": "/var/lib/navi/weixin/member",
+  "bridgeModule": "/srv/navi/server/next/channels/direct-bridge.mjs",
+  "bridgeOptions": {
+    "legacyDirectory": "/srv/navi/server/next/legacy",
+    "endpoint": "http://127.0.0.1:38000/api",
+    "wechatSecretsFile": "/etc/navi/private/wechat-secrets.json",
+    "journalPath": "/var/lib/navi/weixin/member/bridge-journal.json"
+  }
+}

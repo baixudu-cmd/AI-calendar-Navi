@@ -1,0 +1,8 @@
+// 规划回执保留用户核对所需条件，不在普通对话中堆执行参数。
+import {it,expect} from 'vitest';
+import {formatRangePlan} from '../src/agent-api/range-planning.js';
+import type {PendingRangePlan} from '../src/state/range-plan.js';
+// 固定的合成方案不调用模型或日历。
+function plan():PendingRangePlan{return {id:'plan',status:'draft',createdAt:'2026-10-31T08:00:00+08:00',expiresAt:Date.parse('2026-11-01T08:00:00+08:00'),startDate:'2026-11-05',endDate:'2026-11-05',tasks:[{id:'one',title:'整理材料',durationMinutes:60,durationEstimated:true}],items:[{taskId:'one',title:'整理材料',date:'2026-11-05',startTime:'14:00',endTime:'15:00',durationMinutes:60,partNumber:1,partCount:1}],unscheduled:[],settings:{workStart:'09:00',workEnd:'18:00',bufferMinutes:15},assumptions:['内部步长15分钟','周日、周一、周二、周三、周四、周五、周六'],completedCount:0};}
+it.each(['材料','合同','报告'])('规划%s保留时间与估算，去掉执行参数',title=>{const p=plan();p.tasks[0].title=p.items[0].title=title;const text=formatRangePlan(p,{now:p.createdAt,timezone:'Asia/Shanghai'});for(const expected of [title,'14:00','15:00','60分钟估计','09:00–18:00','留15分钟','确认后再写入'])expect(text).toContain(expected);expect(text).not.toContain('步长');expect(text).not.toContain('周日、周一、周二');expect(p.assumptions).toHaveLength(2);});
+it('保留分段、地点、跨日结束和未排下的真实原因',()=>{const p=plan();p.items[0]={...p.items[0],date:'2026-11-05',startTime:'23:00',endDate:'2026-11-06',endTime:'00:30',partNumber:1,partCount:2,location:'B座'};p.unscheduled=[{taskId:'two',title:'复盘',reason:'截止前没有足够时间'}];const text=formatRangePlan(p,{now:p.createdAt,timezone:'Asia/Shanghai'});for(const expected of ['第1/2段','B座','11月6日','00:30','复盘','截止前没有足够时间'])expect(text).toContain(expected);});

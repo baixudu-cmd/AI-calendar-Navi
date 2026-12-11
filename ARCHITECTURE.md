@@ -1,6 +1,6 @@
 # Architecture
 
-Navi Calendar follows a model-first, tool-controlled architecture. The model interprets a request once and selects a structured tool; deterministic modules validate and execute the action.
+The standalone TypeScript application uses model-selected tools. The model interprets a request once and selects a structured tool; deterministic modules validate and execute the action.
 
 ```mermaid
 flowchart TD
@@ -30,6 +30,10 @@ flowchart TD
 - Local memory can provide schedule preferences, but it cannot write or move calendar events by itself.
 - Secrets stay in `.env`; non-secret defaults stay in `config/settings.local.json`.
 
+## WeChat server
+
+The self-hosted WeChat service lives under [server/](server/README.md). The signed channel hands messages to a per-account queue. The calendar service persists the conversation, checks the selected action against the calendar, and records the result before replying. The server package includes its own dependency lockfile and isolated checks. The TypeScript application in `src/` has a separate entry point.
+
 ## Main Modules
 
 - `src/entry`: operational request guards.
@@ -54,15 +58,8 @@ config/settings.local.json
   non-secret product defaults
 ```
 
-The public repository includes only `.env.example` and `config/settings.example.json`.
+The standalone examples are `.env.example` and `config/settings.example.json`. The server loads a separate operator-supplied configuration.
 
 ## Public Release Boundary
 
-Public releases should be generated with:
-
-```bash
-npm run public:export
-npm run public:audit
-```
-
-Publish the generated `dist/public/navi-calendar` directory, not a private development workspace with local history and deployment notes.
+Use [PUBLICATION.md](PUBLICATION.md) to separate distributable sources from private host configuration, account data, and deployment records.

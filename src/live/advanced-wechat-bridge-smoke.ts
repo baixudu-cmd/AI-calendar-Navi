@@ -83,6 +83,7 @@ export async function runAdvancedWechatBridgeSmoke(
           family: "bridge_output",
           message: `expected ${step.expectedAction}, got ${actionType}`,
         });
+        break;
       }
     } catch (error) {
       steps.push({ text: step.text, actionType: "dispatch_failed", ok: false });
@@ -90,14 +91,15 @@ export async function runAdvancedWechatBridgeSmoke(
         family: "bridge_dispatch",
         message: error instanceof Error ? error.message : "桥接脚本执行失败。",
       });
+      break;
     }
   }
 
   return {
     ok: failures.length === 0,
     summary: {
-      total: DEFAULT_STEPS.length,
-      passed: DEFAULT_STEPS.length - failures.length,
+      total: steps.length,
+      passed: steps.length - failures.length,
       failed: failures.length,
     },
     steps,

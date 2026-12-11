@@ -37,6 +37,8 @@ export type AdvancedShadowSmokeScenario = {
 };
 
 export type AdvancedShadowSmokeStep = {
+  decisionCalls?:number;
+  calendarCalls?:number;
   scenarioId: string;
   actionType: string;
   ok: boolean;
@@ -178,13 +180,14 @@ async function runScenario(input: {
   secret: string;
   steps: AdvancedShadowSmokeStep[];
 }): Promise<AdvancedShadowSmokeFailure | null> {
-  const calendar = createFakeCalendar(input.scenario.seedEvents);
+  let decisionCalls=0,calendarCalls=0;
+  const calendar = createFakeCalendar(input.scenario.seedEvents,()=>{calendarCalls++;});
   const state = createShortTermStateStore(createInitialState(input.scenario, calendar.snapshotRaw()));
   const route = createControlledShadowRoute({
     expectedSecret: input.secret,
     state,
     seenMessageIds: new Set<string>(),
-    decisionClient: createScriptedDecisionClient(input.scenario.decisions),
+    decisionClient: createScriptedDecisionClient(input.scenario.decisions,()=>{decisionCalls++;}),
     calendar,
     today: input.today,
     now: input.now,
@@ -210,6 +213,7 @@ async function runScenario(input: {
       });
       input.steps.push({
         scenarioId: input.scenario.id,
+        decisionCalls,calendarCalls,
         actionType: response.actionType,
         ok: response.ok,
         message: response.reply,
@@ -271,10 +275,11 @@ async function callShadowRouteAllowFailure(input: {
   return body;
 }
 
-function createScriptedDecisionClient(decisions: unknown[]): DecisionClient {
+function createScriptedDecisionClient(decisions: unknown[],onDecision:()=>void): DecisionClient {
   let index = 0;
   return {
     decide: async () => {
+      onDecision();
       const decision = decisions[index];
       index += 1;
       return decision || { action: "clarify", question: "没有可用动作。", missing: ["unknown"] };
@@ -284,7 +289,7 @@ function createScriptedDecisionClient(decisions: unknown[]): DecisionClient {
 
 type StoredEvent = { id: string; title: string; date: string; startTime: string };
 
-function createFakeCalendar(seedEvents: EventDraft[]): DeterministicCalendarAdapter & { snapshotRaw(): StoredEvent[] } {
+function createFakeCalendar(seedEvents: EventDraft[],onCall:()=>void): DeterministicCalendarAdapter & { snapshotRaw(): StoredEvent[] } {
   const events = seedEvents.map((event, index) => ({
     id: `evt_${index + 1}`,
     title: event.title,
@@ -294,6 +299,7 @@ function createFakeCalendar(seedEvents: EventDraft[]): DeterministicCalendarAdap
 
   return {
     async createEvent(event) {
+      onCall();
       const created = {
         id: `evt_${events.length + 1}`,
         title: event.title,
@@ -304,6 +310,7 @@ function createFakeCalendar(seedEvents: EventDraft[]): DeterministicCalendarAdap
       return { ok: true, data: toFeishuEvent(created) };
     },
     async listEvents(input) {
+      onCall();
       return {
         ok: true,
         data: events
@@ -316,6 +323,7 @@ function createFakeCalendar(seedEvents: EventDraft[]): DeterministicCalendarAdap
       };
     },
     async updateEvent(input) {
+      onCall();
       const event = events.find((candidate) => candidate.id === input.eventId);
       if (!event) return { ok: false, code: "not_found", message: "没有找到日程。" };
       if (input.patch.title) event.title = input.patch.title;
@@ -324,6 +332,7 @@ function createFakeCalendar(seedEvents: EventDraft[]): DeterministicCalendarAdap
       return { ok: true, data: toFeishuEvent(event) };
     },
     async deleteEvent(input) {
+      onCall();
       const index = events.findIndex((event) => event.id === input.eventId);
       if (index === -1) return { ok: false, code: "not_found", message: "没有找到日程。" };
       events.splice(index, 1);

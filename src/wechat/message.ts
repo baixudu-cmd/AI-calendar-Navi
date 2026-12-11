@@ -13,17 +13,8 @@ export function normalizeWeChatMessage(message: WeChatMessage): IncomingMessage 
 }
 
 // 只做低层文本卫生：统一全角/半角并压缩空白，不修正 ASR 猜错的词。
-function normalizeWeChatText(value: string): string {
-  let result = "";
-  let previousWasSpace = false;
-  for (const char of value.normalize("NFKC").trim()) {
-    if (char.trim().length === 0) {
-      if (!previousWasSpace) result += " ";
-      previousWasSpace = true;
-      continue;
-    }
-    result += char;
-    previousWasSpace = false;
-  }
-  return result;
+function normalizeWeChatText(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  // 行内空格可以压缩，事项之间的换行需要保留，不能把多项约定揉成一行。
+  return value.normalize('NFKC').split(/\r\n|[\r\n\u2028\u2029]/).map(line => line.trim().replace(/\s+/g, ' ')).filter(Boolean).join('\n');
 }

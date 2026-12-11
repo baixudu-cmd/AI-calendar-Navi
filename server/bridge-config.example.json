@@ -1,0 +1,10 @@
+{
+  "runtimeRoot": "/srv/navi",
+  "shadowUrl": "http://127.0.0.1:37891/calendar-agent/shadow",
+  "timeoutMs": 45000,
+  "moduleRoot": "dist/runtime",
+  "planKeyFile": "/var/lib/navi/desktop/plan-signing.key",
+  "planReceiptDirectory": "/var/lib/navi/desktop/receipts",
+  "planTtlMs": 1800000,
+  "planModelTimeoutMs": 18000
+}

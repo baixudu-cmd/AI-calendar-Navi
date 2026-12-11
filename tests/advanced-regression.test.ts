@@ -38,9 +38,13 @@ describe("advanced regression", () => {
       expect(advancedRegressionCategories).toContain(scenario.category);
       expect(scenario.steps.length).toBeGreaterThan(0);
       expect(scenario.expectedFinalEvents).toBeDefined();
-      for (const step of scenario.steps) {
+      for (const [stepIndex, step] of scenario.steps.entries()) {
         if (!step.expectedEventsAfterStep) continue;
-        expect(step.expectedEventsAfterStep.length).toBeGreaterThan(0);
+        if (scenario.category === "todo_auto_schedule" && stepIndex === 0) {
+          expect(step.expectedEventsAfterStep).toEqual([]);
+        } else {
+          expect(step.expectedEventsAfterStep.length).toBeGreaterThan(0);
+        }
       }
       for (const event of scenario.expectedFinalEvents) {
         expect(event).toEqual({
@@ -193,16 +197,20 @@ describe("advanced regression", () => {
     expect(result.failures).toEqual([]);
   });
 
-  it("runs a natural todo auto-schedule scenario through final creation", async () => {
-    const scenario = findScenario("advanced_todo_auto_schedule_001");
+  it.each(advancedRegressionScenarios.filter((scenario) => scenario.category === "todo_auto_schedule"))("runs $id through recommendation and confirmation", async (scenario) => {
+    expect(scenario.steps).toHaveLength(2);
+    expect(scenario.steps[0].expectedEventsAfterStep).toEqual([]);
+    expect(scenario.steps[1].expectedEventsAfterStep).toEqual(scenario.expectedFinalEvents);
+    expect(scenario.expectedFinalSeedItems).toEqual([]);
     const result = await runAdvancedRegression({
       scenarios: [scenario],
       decisionClient: createScriptedDecisionClient([
         {
           type: "remember_todo",
-          title: "拿币",
+          title: scenario.expectedFinalEvents[0].title,
           autoSchedule: true,
         },
+        { type: "confirm_schedule", confirmed: true, optionNumber: 1 },
       ]),
       now: "2026-05-08T09:00:00+08:00",
       timezone: "Asia/Shanghai",
@@ -284,7 +292,7 @@ describe("advanced regression", () => {
         {
           type: "propose_schedule",
           date: "2026-05-09",
-          items: [{ title: "看锐盟材料" }],
+          items: [{ title: "看松帆材料" }],
         },
         {
           type: "confirm_schedule",
@@ -407,7 +415,7 @@ describe("advanced regression", () => {
         {
           type: "manage_todos",
           operation: "update",
-          target: { itemNumber: 2 },
+          target: { group: "pending_reminder", itemNumber: 1 },
           patch: { clearReminder: true },
         },
       ]),

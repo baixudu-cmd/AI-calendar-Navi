@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { DeterministicCalendarAdapter } from "../src/calendar-api/index.js";
 import {
   createMemoryProactiveMessageStore,
@@ -81,10 +81,10 @@ describe("proactive briefing and reminder", () => {
     expect(result.message).toContain("早报｜2026年5月14日 星期四");
     expect(result.message).toContain("1. 2026年5月14日 星期四 09:00 投委会");
     expect(result.message).toContain("待处理工作台：");
-    expect(result.message).toContain("我现在帮你盯着 1 件事");
+    expect(result.message).toContain("目前还有这些待处理事项");
     expect(result.message).toContain("待推进：");
     expect(result.message).toContain("整理路演材料");
-    expect(result.message).toContain("第几个完成了");
+    expect(result.message).not.toContain("第几个完成了");
   });
 
   it("gently pulls back overdue watchlist items in proactive daily briefings", async () => {
@@ -100,8 +100,8 @@ describe("proactive briefing and reminder", () => {
     });
 
     if (!result.sent) throw new Error("expected briefing to be sent");
-    expect(result.message).toContain("温和拉回：整理材料 已过原定时间");
-    expect(result.message).toContain("可以在对应分组里说“待安排里的第几个今天下午”");
+    expect(result.message).toContain("原定日期已过：整理材料");
+    expect(result.message).not.toContain("可以在对应分组里说“待安排里的第几个今天下午”");
     expect(result.message).not.toContain("可以回“今天下午处理”“先不管”或“完成了”");
   });
 
@@ -121,8 +121,8 @@ describe("proactive briefing and reminder", () => {
     });
 
     if (!result.sent) throw new Error("expected briefing to be sent");
-    expect(result.message).toContain("温和拉回：整理材料 已过原定时间");
-    expect(result.message).not.toContain("温和拉回：复盘设置");
+    expect(result.message).toContain("原定日期已过：整理材料");
+    expect(result.message).not.toContain("原定日期已过：复盘设置");
     expect(result.message).toContain("搁置区还有 1 件");
     await expect(seedStore.list()).resolves.toMatchObject([
       { seedId: "seed_1", title: "整理材料", pullbackCount: 1, lastPullbackAt: "2026-05-16" },
@@ -146,7 +146,7 @@ describe("proactive briefing and reminder", () => {
       sent: true,
       key: "briefing:evening:2026-05-15",
       deliveryMode: undefined,
-      message: expect.stringContaining("晚报｜2026年5月15日 星期五\n待处理工作台：\n我现在帮你盯着 1 件事"),
+      message: expect.stringContaining("晚报｜2026年5月15日 星期五\n明天没有安排日程。\n待处理工作台：\n目前还有这些待处理事项"),
     });
     if (result.sent) {
       expect(result.message).toContain("待推进：");
@@ -188,32 +188,82 @@ describe("proactive briefing and reminder", () => {
       sent: true,
       key: "briefing:morning:2026-05-14",
       deliveryMode: undefined,
-      message: expect.stringContaining("早报｜2026年5月14日 星期四\n待处理工作台：\n我现在帮你盯着 1 件事"),
+      message: expect.stringContaining("早报｜2026年5月14日 星期四\n今天没有日程。\n待处理工作台：\n目前还有这些待处理事项"),
     });
     if (result.sent) {
       expect(result.message).toContain("待确认：");
-      expect(result.message).toContain("排程推荐：拿币（2026-05-14 15:00）");
-      expect(result.message).toContain("待确认里的排程推荐可以说“确认第 1 个推荐位”");
+      expect(result.message).toContain("拿币（2026-05-14 15:00");
+      expect(result.message).not.toContain("待确认里的排程推荐可以说“确认第 1 个推荐位”");
     }
   });
 
-  it("keeps empty proactive briefings silent", async () => {
-    const result = await runProactiveBriefing({
-      mode: "morning",
+  it("空日程早报照常发送且当天只发送一次", async () => {
+    const store = createMemoryProactiveMessageStore();
+    const deliver = vi.fn().mockResolvedValue({ ok: true, mode: "wechat", message: "sent" });
+    const input = {
+      mode: "morning" as const,
       today: "2026-05-14",
       now: "2026-05-14T08:30:00+08:00",
       calendar: createCalendar([]),
-      store: createMemoryProactiveMessageStore(),
+      store,
+      delivery: { deliver },
       commit: true,
-    });
+    };
+    const result = await runProactiveBriefing(input);
 
     expect(result).toEqual({
       ok: true,
       mode: "morning",
-      sent: false,
-      skippedReason: "no_events",
-      message: "没有需要主动发送的日程。",
+      sent: true,
+      key: "briefing:morning:2026-05-14",
+      deliveryMode: "wechat",
+      message: "早报｜2026年5月14日 星期四\n今天没有日程。",
     });
+    expect(deliver).toHaveBeenCalledWith({ key: "briefing:morning:2026-05-14", mode: "morning", message: result.message });
+    await expect(store.hasSent("briefing:morning:2026-05-14")).resolves.toBe(true);
+    await expect(runProactiveBriefing(input)).resolves.toMatchObject({ sent: false, skippedReason: "duplicate" });
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it("空日程早报发送失败不标记成功且允许重试", async () => {
+    const store = createMemoryProactiveMessageStore();
+    const deliver = vi.fn()
+      .mockResolvedValueOnce({ ok: false, mode: "wechat", message: "网络失败" })
+      .mockResolvedValueOnce({ ok: true, mode: "wechat", message: "sent" });
+    const input = {
+      mode: "morning" as const,
+      today: "2026-05-14",
+      now: "2026-05-14T08:30:00+08:00",
+      calendar: createCalendar([]),
+      store,
+      delivery: { deliver },
+      commit: true,
+    };
+    await expect(runProactiveBriefing(input)).resolves.toMatchObject({ ok: false, sent: false });
+    await expect(store.hasSent("briefing:morning:2026-05-14")).resolves.toBe(false);
+    await expect(runProactiveBriefing(input)).resolves.toMatchObject({ ok: true, sent: true });
+    await expect(store.hasSent("briefing:morning:2026-05-14")).resolves.toBe(true);
+    expect(deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it("日历读取失败时不误报今天没有日程", async () => {
+    const store = createMemoryProactiveMessageStore();
+    const deliver = vi.fn();
+    const calendar = createCalendar([]);
+    calendar.listEvents = async () => ({ ok: false, code: "network_error", message: "读取失败" });
+    const result = await runProactiveBriefing({
+      mode: "morning",
+      today: "2026-05-14",
+      now: "2026-05-14T08:30:00+08:00",
+      calendar,
+      store,
+      delivery: { deliver },
+      commit: true,
+    });
+    expect(result).toMatchObject({ ok: false, sent: false });
+    expect(result.message).not.toContain("今天没有日程");
+    expect(deliver).not.toHaveBeenCalled();
+    await expect(store.hasSent("briefing:morning:2026-05-14")).resolves.toBe(false);
   });
 
   it("sends an evening briefing when tomorrow has no schedule", async () => {

@@ -189,7 +189,7 @@ function expandedScheduleContextScenarios(): AdvancedRegressionScenario[] {
   ];
 }
 
-// 覆盖更多没有时间的自然事项自动接住并安排。
+// 覆盖没有时间的自然事项：推荐不写入，下一轮确认才创建。
 function expandedTodoAutoScheduleScenarios(): AdvancedRegressionScenario[] {
   return [
     todoAuto("003", "把财务口径弄完", "财务口径", ["财务口径", "把财务口径弄完", "财务口径弄完", "弄完财务口径", "财务口径这件事"]),
@@ -206,7 +206,7 @@ function expandedTodoInboxManagementScenarios(): AdvancedRegressionScenario[] {
     todoInbox("006", "第二个不用再记了", "delete", [seedItem("seed_1", "拿币"), seedItem("seed_2", "整理 DCF")], ["已取消待推进", "整理 DCF"], [seedExpectation("seed_1", "拿币")]),
     todoInbox("007", "第二个明天下午提醒我", "update", [seedItem("seed_1", "拿币"), seedItem("seed_2", "整理 DCF")], ["已更新待推进", "提醒"], [seedExpectation("seed_1", "拿币"), seedExpectation("seed_2", "整理 DCF", undefined, "2026-05-09 14:00")]),
     todoInbox("008", "今天只看最重要的3个", "list", [seedItem("seed_1", "拿币"), seedItem("seed_2", "整理 DCF"), seedItem("seed_3", "写邮件"), seedItem("seed_4", "看材料")], ["待推进", "1. 拿币", "3. 写邮件"], [seedExpectation("seed_1", "拿币"), seedExpectation("seed_2", "整理 DCF"), seedExpectation("seed_3", "写邮件"), seedExpectation("seed_4", "看材料")]),
-    todoInbox("009", "把第一个改名成整理锐盟 DCF", "update", [seedItem("seed_1", "整理 DCF")], ["已更新待推进", "整理锐盟 DCF"], [seedExpectation("seed_1", "整理锐盟 DCF")]),
+    todoInbox("009", "把第一个改名成整理松帆 DCF", "update", [seedItem("seed_1", "整理 DCF")], ["已更新待推进", "整理松帆 DCF"], [seedExpectation("seed_1", "整理松帆 DCF")]),
     todoInbox("010", "前两个都完成了", "complete", [seedItem("seed_1", "拿币"), seedItem("seed_2", "整理 DCF"), seedItem("seed_3", "写邮件")], ["已完成待推进", "拿币", "整理 DCF"], [seedExpectation("seed_3", "写邮件")]),
     todoInbox("011", "整理 DCF 先取消", "delete", [seedItem("seed_1", "拿币"), seedItem("seed_2", "整理 DCF")], ["已取消待推进", "整理 DCF"], [seedExpectation("seed_1", "拿币")]),
     todoInbox("012", "第一条明天处理", "update", [seedItem("seed_1", "拿币")], ["已更新待推进", "拿币"], [seedExpectation("seed_1", "拿币", TOMORROW)]),
@@ -294,13 +294,17 @@ function scheduleReproposal(id: string, firstText: string, title: string, second
   };
 }
 
-// 构造自然待办自动排程场景。
+// 保留旧场景编号，改为推荐和确认两轮，并检查每轮日历副作用。
 function todoAuto(id: string, text: string, title: string, titles?: string[]): AdvancedRegressionScenario {
   return {
     id: `advanced_todo_auto_schedule_${id}`,
     category: "todo_auto_schedule",
-    steps: [{ text, expected: { actionType: "create_event", replyIncludes: ["已新增"] } }],
+    steps: [
+      { text: `${text}，给我推荐一个合适时间`, expected: { actionType: "propose_schedule", replyIncludes: ["可选时间"] }, expectedEventsAfterStep: [] },
+      { text: "确认第一个推荐时间", expected: { actionType: "create_event", replyIncludes: ["已新增"] }, expectedEventsAfterStep: [event("evt_1", title, TODAY, "09:30", titles)], expectedSeedItemsAfterStep: [] },
+    ],
     expectedFinalEvents: [event("evt_1", title, TODAY, "09:30", titles)],
+    expectedFinalSeedItems: [],
   };
 }
 

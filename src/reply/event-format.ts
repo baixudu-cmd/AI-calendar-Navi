@@ -6,10 +6,17 @@ export type CalendarEventForReply = {
   id: string;
   title: string;
   start?: string;
+  end?: string;
+  location?: string;
+  busy?: boolean;
 };
 
 export type CalendarEventFormatOptions = {
   fallbackDate?: string;
+  details?: boolean;
+  natural?: boolean;
+  now?: string;
+  timezone?: string;
 };
 
 // 格式化只有日期的标题标签，供早晚报标题复用。
@@ -22,6 +29,7 @@ export function formatCalendarDateLabel(dateText: string): string {
 
 // 格式化单条日程详情；只接受稳定日期时间或 fallback 日期加时间。
 export function formatCalendarEventDetail(event: CalendarEventForReply, options: CalendarEventFormatOptions = {}): string {
+  if (options.details || options.natural) return formatDetailedEvent(event, options);
   const stableStart = formatStableStart(event.start, options.fallbackDate);
   if (!stableStart) return event.title;
 
@@ -68,4 +76,70 @@ function formatDateLabel(yearText: string, monthText: string, dayText: string): 
   const weekday = WEEKDAYS[new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
 
   return `${year}年${month}月${day}日 ${weekday}`;
+}
+
+// 根据本轮时区计算日期标签，不根据服务器本机日期解释“明天”。
+export function localToday(now: string | undefined, timezone = "Asia/Shanghai"): string | undefined {
+  if (!now || !Number.isFinite(Date.parse(now))) return undefined;
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(now));
+    return ["year", "month", "day"].map(type => parts.find(item => item.type === type)?.value).join("-");
+  } catch { return undefined; }
+}
+
+// 日期校验使用真实日历，防止二月三十日等文本进入自然标签。
+function dateMinute(value: string): number | undefined {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
+  const parsed = Date.parse(value + "T00:00:00Z");
+  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === value ? parsed / 60000 : undefined;
+}
+
+// 相对标签始终附具体日期，方便用户核对跨周和跨年安排。
+export function naturalDateLabel(date: string, options: CalendarEventFormatOptions = {}): string {
+  const day = dateMinute(date); if (day === undefined) return date;
+  const current = localToday(options.now, options.timezone), today = current ? dateMinute(current) : undefined;
+  const value = new Date(day * 60000), monthDay = `${value.getUTCMonth() + 1}月${value.getUTCDate()}日`;
+  const weekday = ["日", "一", "二", "三", "四", "五", "六"][value.getUTCDay()];
+  if (today !== undefined) {
+    const difference = (day - today) / 1440;
+    if (difference >= 0 && difference <= 2) return ["今天", "明天", "后天"][difference] + `（${monthDay}）`;
+    const monday = today - (new Date(today * 60000).getUTCDay() + 6) % 7 * 1440;
+    if (day >= monday + 7 * 1440 && day < monday + 14 * 1440) return `下周${weekday}（${monthDay}）`;
+  }
+  return `${current && current.slice(0, 4) === date.slice(0, 4) ? "" : value.getUTCFullYear() + "年"}${monthDay}（周${weekday}）`;
+}
+
+// 日期范围从实际查询参数生成，不能把空结果解释为整周都有空。
+export function formatCalendarQueryLabel(query: { date?: string; range?: { startDate: string; endDate: string } }, options: CalendarEventFormatOptions = {}): string {
+  if (query.date) return options.natural ? naturalDateLabel(query.date, options) : formatCalendarDateLabel(query.date);
+  if (!query.range) return "这段时间";
+  const { startDate, endDate } = query.range;
+  if (startDate === endDate) return options.natural ? naturalDateLabel(startDate, options) : formatCalendarDateLabel(startDate);
+  if (!options.natural) return `${formatCalendarDateLabel(startDate)}至${formatCalendarDateLabel(endDate)}`;
+  const start = dateMinute(startDate), end = dateMinute(endDate), current = localToday(options.now, options.timezone), today = current ? dateMinute(current) : undefined;
+  if (start !== undefined && end !== undefined && today !== undefined) {
+    const monday = today - (new Date(today * 60000).getUTCDay() + 6) % 7 * 1440;
+    if (start === monday + 7 * 1440 && end === monday + 13 * 1440) {
+      const first = new Date(start * 60000), last = new Date(end * 60000);
+      const endLabel = first.getUTCMonth() === last.getUTCMonth() ? `${last.getUTCDate()}日` : `${last.getUTCMonth() + 1}月${last.getUTCDate()}日`;
+      return `下周（${first.getUTCMonth() + 1}月${first.getUTCDate()}日至${endLabel}）`;
+    }
+  }
+  return `${naturalDateLabel(startDate, options)}至${naturalDateLabel(endDate, options)}`;
+}
+
+// 新回复按实际返回的起止和地点展示；缺少结束时间时不补默认时长。
+function formatDetailedEvent(event: CalendarEventForReply, options: CalendarEventFormatOptions): string {
+  const start = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::\d{2})?$/.exec(event.start || "");
+  const end = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::\d{2})?$/.exec(event.end || "");
+  let when = start ? `${options.natural ? naturalDateLabel(start[1], options) : formatCalendarDateLabel(start[1])} ${start[2]}` : formatStableStart(event.start, options.fallbackDate);
+  if (start && end) when += start[1] === end[1] ? `—${end[2]}` : `至${options.natural ? naturalDateLabel(end[1], options) : formatCalendarDateLabel(end[1])} ${end[2]}`;
+  if (!when && event.start && dateMinute(event.start) !== undefined) {
+    when = (options.natural ? naturalDateLabel(event.start, options) : formatCalendarDateLabel(event.start)) + " 全天";
+    if (event.end && dateMinute(event.end) !== undefined && dateMinute(event.end)! - dateMinute(event.start)! > 1440) {
+      const lastDay = new Date((dateMinute(event.end)! - 1440) * 60000).toISOString().slice(0, 10);
+      when = `${options.natural ? naturalDateLabel(event.start, options) : formatCalendarDateLabel(event.start)}至${options.natural ? naturalDateLabel(lastDay, options) : formatCalendarDateLabel(lastDay)} 全天`;
+    }
+  }
+  return `${when ? when + " " : ""}${event.title}${event.location ? "（" + event.location + "）" : ""}${event.busy === false ? "（不占用时间）" : ""}`;
 }

@@ -1,9 +1,14 @@
 // 待推进收件箱执行模块：集中处理 Seed Lite、待推进目标解析和排程 target 展开。
 
+import {formatTodoUpdateReply} from './todo-update-reply.js';
 import type { CalendarAction, ScheduleItemDraft, TodoPatch, TodoTarget } from "../contract/index.js";
 import type { ScheduleProposalItemInput } from "../scheduler/index.js";
-import { createSeedLiteItem, type SeedLiteItem, type SeedLitePatch, type SeedLiteStore } from "../seed-lite/index.js";
+import { createSeedLiteItem, applySeedPlanningPatch, normalizeSeedPlanningFields, formatSeedLiteReminderTime, isSeedLiteReminder, type SeedPlanningFields, type SeedLiteItem, type SeedLitePatch, type SeedLiteStore } from "../seed-lite/index.js";
 import type { ShortTermStateStore } from "../state/index.js";
+import { filterWatchlistGroup, WATCHLIST_GROUPS } from "../watchlist-pullback/groups.js";
+import {seedScheduleItem,inheritScheduleConstraints} from './todo-schedule-constraints.js';
+import {createActiveTodo,reconcileActiveTodo} from '../state/active-todo.js';
+export {formatSeedCaptureReply} from './todo-receipt.js';
 
 export type ScheduleTodoTargetResolution =
   | { ok: true; action: Extract<CalendarAction, { type: "propose_schedule" }>; defaultDate?: string; defaultStartTime?: string }
@@ -35,24 +40,18 @@ export async function executeTodoInboxAction(
 
   if (action.operation === "update") {
     const nextItems = await updateSeedLiteItems(seedStore, state, seedIds, action.patch);
-    const updated = resolved.items.map((item) => nextItems.find((candidate) => candidate.seedId === item.seedId) || { ...item, ...action.patch });
-    if (action.patch.clearReminder && !action.patch.title && !action.patch.targetDate && !action.patch.reminderAt) {
-      return { ok: true, reply: `已关闭提醒：${updated.map((item) => item.title).join("、")}\n事项还在待推进，可以说“看看待推进收件箱”继续处理。` };
-    }
-    const reply = `已更新待推进：${updated.map(formatTodoInboxItem).join("、")}`;
-    if (action.patch.reminderAt) return { ok: true, reply: `${reply}\n之后可以说“待提醒里的第几个不用提醒”或“待提醒里的第几个提前 2 小时”。` };
-    if (action.patch.targetDate) return { ok: true, reply: `${reply}\n之后可以说“待安排里的第几个安排一下”或“待安排的都给我推荐一下”。` };
+    const reply = formatTodoUpdateReply(resolved.items,nextItems,action.patch);
     return { ok: true, reply };
   }
 
   if (action.operation === "shelve") {
     await updateSeedLiteItems(seedStore, state, seedIds, { status: "shelved" });
-    return { ok: true, reply: `已搁置待推进：${resolved.items.map((item) => item.title).join("、")}\n之后可以说“看看搁置区”或“搁置区第几个恢复”。` };
+    return { ok: true, reply: `已搁置待推进：${resolved.items.map((item) => item.title).join("、")}` };
   }
 
   if (action.operation === "restore") {
     await updateSeedLiteItems(seedStore, state, seedIds, { status: "active" });
-    return { ok: true, reply: `已恢复待推进：${resolved.items.map((item) => item.title).join("、")}\n之后可以说“看看待推进收件箱”继续处理。` };
+    return { ok: true, reply: `已恢复待推进：${resolved.items.map((item) => item.title).join("、")}` };
   }
 
   const nextItems = await removeSeedLiteItems(seedStore, state, seedIds);
@@ -61,32 +60,53 @@ export async function executeTodoInboxAction(
 }
 
 // 把一条自然待办写入 Seed Lite，并同步短期状态。
-export async function captureSeedLite(input: {
+export async function captureSeedLite(input: SeedPlanningFields & {
   title: string;
+  notes?: string;
   sourceText: string;
   createdAt: string | undefined;
+  targetDate?: string;
+  startTime?: string;
+  recurrence?: SeedLiteItem["recurrence"];
+  reminderAtStart?: boolean;
   state: ShortTermStateStore;
   seedStore: SeedLiteStore | undefined;
 }) {
   if (input.seedStore) {
     const item = await input.seedStore.add({
+      ...normalizeSeedPlanningFields(input),
       title: input.title,
+      notes: input.notes,
+      targetDate: input.targetDate,
+      startTime: input.startTime,
+      recurrence: input.recurrence,
+      reminderAtStart: input.reminderAtStart,
       createdAt: input.createdAt,
       sourceText: input.sourceText,
     });
-    syncSeedLiteState(input.state, await input.seedStore.list(), { pending_clarification: undefined });
+    syncSeedLiteState(input.state, await input.seedStore.list(), { pending_clarification: undefined,active_todo:createActiveTodo(item,input.state.snapshot(),input.createdAt) });
     return item;
   }
 
   const current = readSeedItemsFromState(input.state);
   const existing = current.find((item) => item.title === input.title.trim());
   const item =
-    existing ||
+    (existing ? applySeedPlanningPatch(existing, { notes: input.notes }) : undefined) ||
     createSeedLiteItem(
-      { title: input.title, createdAt: input.createdAt, sourceText: input.sourceText },
+      {
+        ...normalizeSeedPlanningFields(input),
+        title: input.title,
+        notes: input.notes,
+        targetDate: input.targetDate,
+        startTime: input.startTime,
+        recurrence: input.recurrence,
+        reminderAtStart: input.reminderAtStart,
+        createdAt: input.createdAt,
+        sourceText: input.sourceText,
+      },
       current.length + 1,
     );
-  syncSeedLiteState(input.state, existing ? current : [...current, item].slice(-20), { pending_clarification: undefined });
+  syncSeedLiteState(input.state, existing ? current.map(candidate => candidate.seedId === existing.seedId ? item : candidate) : [...current, item].slice(-20), { pending_clarification: undefined,active_todo:createActiveTodo(item,input.state.snapshot(),input.createdAt) });
   return item;
 }
 
@@ -95,10 +115,7 @@ export async function scheduleFallbackItemsFromSeedLite(
   seedStore: SeedLiteStore | undefined,
   state: ShortTermStateStore,
 ): Promise<ScheduleProposalItemInput[]> {
-  return filterActiveSeedItems(await readCurrentSeedLiteItems(seedStore, state)).map((item) => ({
-    title: item.title,
-    sourceIds: [item.seedId],
-  }));
+  return filterActiveSeedItems(await readCurrentSeedLiteItems(seedStore, state)).map(seedScheduleItem);
 }
 
 // 将排程工具里的待推进 target 解析成明确标题和 Seed 来源。
@@ -127,11 +144,13 @@ export async function resolveScheduleTodoTargets(
       if (resolvedItem.targetDate) targetDates.push(resolvedItem.targetDate);
       else if (reminder.date) targetDates.push(reminder.date);
       if (reminder.startTime) reminderStartTimes.push(reminder.startTime);
-      resolvedItems.push({
+      const inherited=inheritScheduleConstraints([{
         ...rest,
         title: resolved.items.length === 1 ? item.title?.trim() || resolvedItem.title : resolvedItem.title,
         sourceIds: uniqueStrings([...(item.sourceIds || []), resolvedItem.seedId]),
-      });
+      }],items,'explicit');
+      if(!inherited.ok)return {ok:false,message:inherited.message+' 待办仍保留，尚未排期。',items};
+      resolvedItems.push(inherited.items[0]);
     }
   }
 
@@ -159,22 +178,17 @@ export function buildSeedLiteStatePatch(items: SeedLiteItem[], extra: Record<str
   return {
     ...extra,
     seed_items: activeItems,
-    pending_reminder_seed_items: activeItems.filter((item) => item.reminderAt),
-    pending_schedule_seed_items: activeItems.filter((item) => !item.reminderAt && item.targetDate),
-    pending_todo_seed_items: activeItems.filter((item) => !item.reminderAt && !item.targetDate),
+    pending_reminder_seed_items: activeItems.filter(isSeedLiteReminder),
+    pending_schedule_seed_items: activeItems.filter((item) => !isSeedLiteReminder(item) && item.targetDate),
+    pending_todo_seed_items: activeItems.filter((item) => !isSeedLiteReminder(item) && !item.targetDate),
     shelved_seed_items: filterShelvedSeedItems(items),
   };
-}
-
-// 生成“先记下”的用户回执。
-export function formatSeedCaptureReply(title: string): string {
-  return `已先记下：${title}\n之后可以说“帮我安排这个”，也可以在早晚报里直接处理。`;
 }
 
 // 生成待推进失败回执，并附上当前可选项。
 export function formatTodoInboxFailureReply(message: string, items: SeedLiteItem[]): string {
   if (items.length === 0) return `没有成功：${message}`;
-  return [`没有成功：${message}`, "当前待推进收件箱：", ...items.map((item, index) => `${index + 1}. ${formatTodoInboxItem(item)}`), formatTodoInboxNextStep(items)].join("\n");
+  return [`没有成功：${message}`, "当前待推进收件箱：", ...formatGroupedInboxItems(items), formatTodoInboxNextStep(items)].join("\n");
 }
 
 // 生成搁置区恢复失败回执，并附上当前搁置区可选项。
@@ -187,7 +201,7 @@ function formatTodoRemovalSuccessReply(verb: string, removedItems: SeedLiteItem[
   const base = `${verb}：${removedItems.map((item) => item.title).join("、")}`;
   const remaining = filterActiveSeedItems(nextItems).length;
   if (remaining === 0) return base;
-  return `${base}\n还有 ${remaining} 件待推进，可以说“看看待推进收件箱”继续处理。`;
+  return `${base}\n还有 ${remaining} 件待推进。`;
 }
 
 async function readCurrentSeedLiteItems(seedStore: SeedLiteStore | undefined, state: ShortTermStateStore): Promise<SeedLiteItem[]> {
@@ -231,7 +245,7 @@ function readSeedItemsFromState(state: ShortTermStateStore): SeedLiteItem[] {
 }
 
 function syncSeedLiteState(state: ShortTermStateStore, items: SeedLiteItem[], extra: Record<string, unknown> = {}) {
-  state.update(buildSeedLiteStatePatch(items, extra));
+  state.update(buildSeedLiteStatePatch(items, {active_todo:reconcileActiveTodo(state.snapshot().active_todo,items),...extra}));
 }
 
 function applySeedLitePatch(item: SeedLiteItem, patch: SeedLitePatch): SeedLiteItem {
@@ -239,14 +253,22 @@ function applySeedLitePatch(item: SeedLiteItem, patch: SeedLitePatch): SeedLiteI
     ...item,
     ...(patch.title?.trim() ? { title: patch.title.trim() } : {}),
     ...(patch.targetDate ? { targetDate: patch.targetDate } : {}),
+    ...(patch.startTime ? { startTime: patch.startTime } : {}),
+    ...(patch.recurrence ? { recurrence: patch.recurrence } : {}),
   };
-  if (patch.clearReminder) delete next.reminderAt;
+  if (patch.clearReminder) {
+    delete next.reminderAt;
+    delete next.startTime;
+    delete next.recurrence;
+    delete next.reminderAtStart;
+  }
   if (!patch.clearReminder && patch.reminderAt) next.reminderAt = patch.reminderAt;
+  if (!patch.clearReminder && patch.reminderAtStart === true) next.reminderAtStart = true;
   if (patch.status === "shelved") next.status = "shelved";
   if (patch.status === "active") delete next.status;
   if (Number.isInteger(patch.pullbackCount) && Number(patch.pullbackCount) >= 0) next.pullbackCount = Number(patch.pullbackCount);
   if (patch.lastPullbackAt) next.lastPullbackAt = patch.lastPullbackAt;
-  return next;
+  return applySeedPlanningPatch(next, patch);
 }
 
 function filterActiveSeedItems(items: SeedLiteItem[]): SeedLiteItem[] {
@@ -264,6 +286,11 @@ function resolveTodoTargets(items: SeedLiteItem[], target: TodoTarget, itemLabel
     const scopedTarget = withoutTodoTargetGroup(target);
     if (hasConcreteTodoTarget(scopedTarget)) return resolveTodoTargets(grouped, scopedTarget, itemLabel);
     return { ok: true, items: grouped };
+  }
+
+  // 混合分组不存在唯一的“第几个”，先让用户说明分组，不猜测待完成事项。
+  if (itemLabel !== "搁置项" && (target.itemNumber || target.itemNumbers?.length) && WATCHLIST_GROUPS.filter(group => filterWatchlistGroup(items, group.id).length).length > 1) {
+    return { ok: false, message: "这里有不同分组，请说“待推进第几个”“待安排第几个”或“待提醒第几个”。" };
   }
 
   if (target.itemNumbers) {
@@ -290,10 +317,7 @@ function hasConcreteTodoTarget(target: TodoTarget): boolean {
 }
 
 function filterTodoTargetGroup(items: SeedLiteItem[], group: NonNullable<TodoTarget["group"]>): SeedLiteItem[] {
-  if (group === "all") return items;
-  if (group === "pending_schedule") return items.filter((item) => Boolean(item.targetDate) && !item.reminderAt);
-  if (group === "pending_reminder") return items.filter((item) => Boolean(item.reminderAt));
-  return items.filter((item) => !item.targetDate && !item.reminderAt);
+  return filterWatchlistGroup(items, group);
 }
 
 function formatEmptyGroupMessage(group: NonNullable<TodoTarget["group"]>): string {
@@ -331,7 +355,15 @@ function formatTodoInboxReply(items: SeedLiteItem[], shelvedCount = 0): string {
     if (shelvedCount > 0) return `现在没有待推进。\n${formatShelvedTodoHint(shelvedCount)}`;
     return "现在没有待推进。";
   }
-  return ["待推进收件箱：", ...items.map((item, index) => `${index + 1}. ${formatTodoInboxItem(item)}`), formatTodoInboxNextStep(items)].join("\n");
+  return ["待推进收件箱：", ...formatGroupedInboxItems(items), shelvedCount > 0 ? formatShelvedTodoHint(shelvedCount) : "", formatTodoInboxNextStep(items)].filter(Boolean).join("\n");
+}
+
+// 组内编号与目标解析一致；普通单组也展示组名，保持后续短回复的含义。
+function formatGroupedInboxItems(items: SeedLiteItem[]): string[] {
+  return WATCHLIST_GROUPS.flatMap(group => {
+    const grouped = filterWatchlistGroup(items, group.id);
+    return grouped.length ? [group.label + "：", ...grouped.map((item, index) => `${index + 1}. ${formatTodoInboxItem(item)}`)] : [];
+  });
 }
 
 function formatShelvedTodoHint(count: number): string {
@@ -340,9 +372,9 @@ function formatShelvedTodoHint(count: number): string {
 
 function formatTodoInboxNextStep(items: SeedLiteItem[]): string {
   const actions: string[] = [];
-  if (items.some((item) => !item.reminderAt && !item.targetDate)) actions.push("待推进里的第几个完成了");
-  if (items.some((item) => !item.reminderAt && item.targetDate)) actions.push("待安排里的第几个安排一下");
-  if (items.some((item) => item.reminderAt)) actions.push("待提醒里的第几个不用提醒");
+  if (items.some((item) => !isSeedLiteReminder(item) && !item.targetDate)) actions.push("待推进里的第几个完成了");
+  if (items.some((item) => !isSeedLiteReminder(item) && item.targetDate)) actions.push("待安排里的第几个安排一下");
+  if (items.some(isSeedLiteReminder)) actions.push("待提醒里的第几个不用提醒");
   return `可以直接说${formatQuotedList(actions)}。`;
 }
 
@@ -365,7 +397,8 @@ function formatActiveTodoHint(count: number): string {
 }
 
 function formatTodoInboxItem(item: SeedLiteItem): string {
-  const meta = [item.targetDate, item.reminderAt ? `提醒：${item.reminderAt}` : ""].filter(Boolean);
+  const reminder = formatSeedLiteReminderTime(item);
+  const meta = [item.targetDate, reminder ? `提醒：${reminder}` : ""].filter(Boolean);
   return meta.length > 0 ? `${item.title}（${meta.join("，")}）` : item.title;
 }
 

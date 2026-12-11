@@ -23,6 +23,13 @@ export function evaluateLiveConfigGate(config: AppConfig): LiveConfigGateReport 
     failures.push("live bring-up 只能使用 FEISHU_TEST_CALENDAR_ID 指定的专用测试日历。");
   }
 
+  const mainCalendarId = config.feishuMainCalendarId?.trim();
+  if (mainCalendarId && (
+    config.feishuCalendarId.trim() === mainCalendarId || config.feishuTestCalendarId?.trim() === mainCalendarId
+  )) {
+    failures.push("live bring-up 不能使用 FEISHU_MAIN_CALENDAR_ID 指定的主日历。");
+  }
+
   return { ok: failures.length === 0, failures, diagnostics };
 }
 

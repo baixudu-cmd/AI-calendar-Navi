@@ -1,5 +1,6 @@
 // P4 自用观察模拟：用脚本化模型和假日历跑微信入口形状，不触碰真实飞书。
 
+import {calendarEventInterval} from "../calendar/time-interval.js";
 import { handleCalendarAgentRequest, type CalendarAgentResponse } from "../agent-api/index.js";
 import type { CalendarAdapter } from "../calendar/action-executor.js";
 import type { DeleteEventResult, FeishuCalendarEvent, FeishuResult, ListEventsInput, UpdateEventInput } from "../calendar/feishu/types.js";
@@ -264,11 +265,14 @@ function createScriptedDecisionClient(decisions: ScriptedDecision[]): DecisionCl
 }
 
 function createObservationCalendar(): CalendarAdapter {
-  const events: Array<{ id: string; title: string; date: string; startTime: string }> = [];
+  const events: Array<EventDraft & {id:string}> = [];
 
   return {
     async createEvent(event) {
-      const created = { id: `evt_${events.length + 1}`, title: event.title, date: event.date, startTime: event.startTime };
+      const interval=calendarEventInterval({start:event.date+" "+event.startTime,end:event.endTime?(event.endDate||event.date)+" "+event.endTime:undefined});
+      if(!interval)throw new Error("合成日程时间无效");
+      const end=new Date(interval.endMinute*60000).toISOString();
+      const created = { id: `evt_${events.length + 1}`, ...event,endDate:end.slice(0,10),endTime:end.slice(11,16) };
       events.push(created);
       return { ok: true, data: toFeishuEvent(created) };
     },
@@ -281,6 +285,8 @@ function createObservationCalendar(): CalendarAdapter {
       if (input.patch.title) event.title = input.patch.title;
       if (input.patch.date) event.date = input.patch.date;
       if (input.patch.startTime) event.startTime = input.patch.startTime;
+      if(input.patch.endDate)event.endDate=input.patch.endDate;
+      if(input.patch.endTime)event.endTime=input.patch.endTime;
       return { ok: true, data: toFeishuEvent(event) };
     },
     async deleteEvent(input) {
@@ -298,8 +304,8 @@ function matchesListInput(event: { date: string }, input: ListEventsInput): bool
   return true;
 }
 
-function toFeishuEvent(event: { id: string; title: string; date: string; startTime: string }): FeishuCalendarEvent {
-  return { id: event.id, title: event.title, start: `${event.date} ${event.startTime}` };
+function toFeishuEvent(event: EventDraft & {id:string}): FeishuCalendarEvent {
+  return { id: event.id, title: event.title, start: `${event.date} ${event.startTime}`,end:`${event.endDate||event.date} ${event.endTime}` };
 }
 
 function notFound<T extends FeishuCalendarEvent | DeleteEventResult>(message: string): FeishuResult<T> {

@@ -42,6 +42,21 @@ describe("calendar tool call structured output", () => {
 
     expect(schema.properties.toolName.enum).toEqual(TOOL_NAMES);
   });
+
+  it("can disable response_format for providers that mishandle nested arguments", () => {
+    const previousValue = process.env.NAVI_DISABLE_MODEL_RESPONSE_FORMAT;
+    process.env.NAVI_DISABLE_MODEL_RESPONSE_FORMAT = "1";
+
+    try {
+      expect(createCalendarToolCallRequestOptions()).toEqual({});
+    } finally {
+      if (previousValue === undefined) {
+        delete process.env.NAVI_DISABLE_MODEL_RESPONSE_FORMAT;
+      } else {
+        process.env.NAVI_DISABLE_MODEL_RESPONSE_FORMAT = previousValue;
+      }
+    }
+  });
 });
 
 function getCalendarToolCallSchema(): any {
