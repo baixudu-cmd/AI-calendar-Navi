@@ -1,11 +1,37 @@
 // 外部连接器修改合同：只改已支持的日程字段，保留当前用时和未改信息，拒绝整系列隐式操作。
 import {ConnectorError} from './contracts.mjs';
-import {localTime} from './events.mjs';
+import {connectorClock,localTime} from './events.mjs';
 import {instant,eventTimes} from '../../calendar-connectors/time.mjs';
 
 const FIELDS=new Set(['title','date','startTime','endDate','endTime','location','notes','busy','reminderMinutes','reminderAtStart']);
 // 字段补丁与身份和来源分离，不接受用户直接改循环规则、参会人或资源地址。
-export function mutationPatch(patch){if(!patch||typeof patch!=='object'||Array.isArray(patch)||!Object.keys(patch).length||Object.keys(patch).some(k=>!FIELDS.has(k)))throw new ConnectorError('UNSUPPORTED_PATCH','修改只支持标题、时间、地点、备注、忙闲和提醒；整系列及参会人需单独处理。');for(const k of ['title','location','notes'])if(patch[k]!==undefined&&(typeof patch[k]!=='string'||patch[k].length>40960||k==='title'&&!patch[k].trim()))throw new ConnectorError('INVALID_EVENT','修改字段格式无效。');for(const k of ['date','endDate'])if(patch[k]!==undefined&&!/^\d{4}-\d{2}-\d{2}$/.test(patch[k]))throw new ConnectorError('INVALID_EVENT','修改日期无效。');for(const k of ['startTime','endTime'])if(patch[k]!==undefined&&!/^\d{2}:\d{2}$/.test(patch[k]))throw new ConnectorError('INVALID_EVENT','修改时刻无效。');if(patch.busy!==undefined&&typeof patch.busy!=='boolean'||patch.reminderAtStart!==undefined&&typeof patch.reminderAtStart!=='boolean')throw new ConnectorError('INVALID_EVENT','忙闲或提醒设置无效。');return structuredClone(patch);}
+export function mutationPatch(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch) ||
+      !Object.keys(patch).length || Object.keys(patch).some(key => !FIELDS.has(key))) {
+    throw new ConnectorError('UNSUPPORTED_PATCH', '只能修改标题、时间、地点、备注、忙闲和提醒。整系列及参会人需要单独处理。');
+  }
+  for (const key of ['title', 'location', 'notes']) {
+    const value = patch[key];
+    if (value !== undefined && (typeof value !== 'string' || value.length > 40960 || key === 'title' && !value.trim())) {
+      throw new ConnectorError('INVALID_EVENT', '修改字段格式无效。');
+    }
+  }
+  for (const key of ['date', 'endDate']) {
+    if (patch[key] !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(patch[key])) {
+      throw new ConnectorError('INVALID_EVENT', '修改日期无效。');
+    }
+  }
+  for (const key of ['busy', 'reminderAtStart']) {
+    if (patch[key] !== undefined && typeof patch[key] !== 'boolean') {
+      throw new ConnectorError('INVALID_EVENT', '忙闲或提醒设置无效。');
+    }
+  }
+  const normalized = structuredClone(patch);
+  for (const key of ['startTime', 'endTime']) {
+    if (normalized[key] !== undefined) normalized[key] = connectorClock(normalized[key]);
+  }
+  return normalized;
+}
 // 标量 0 清空提醒。其余情况只修改用户给出的类型，另一种沿用当前日程的设置。
 export function reminderValues(patch,current){
  const saved=current.reminderMinutes||[];
