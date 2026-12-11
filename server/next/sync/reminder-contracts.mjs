@@ -27,6 +27,7 @@ export function deliveryProblem(job, deliveries) {
 export async function jobProblem(job, series, modules) {
   if (!job || typeof job.jobId !== 'string' || typeof job.eventId !== 'string' || typeof job.title !== 'string' || typeof job.start !== 'string' || !Number.isFinite(Date.parse(job.dueAt)) || !Number.isInteger(job.leadMinutes)) return 'INVALID_REMINDER';
   if (!['pending', 'failed'].includes(job.status) || job.deliveryUncertain) return 'REMINDER_NOT_PENDING';
+  if (job.snooze) return 'SNOOZE_FOLLOWS_ORIGINAL';
   if (job.recurringSeriesId || job.parentSeriesId || job.occurrenceStart || job.occurrenceExpired || series.some(item => item.eventId === job.eventId || item.event?.id === job.eventId)) return 'RECURRING_REMINDER';
   try {
     const normalized = await modules.reminders.createMemoryWechatReminderStore([job], []).list();

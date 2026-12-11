@@ -7,11 +7,11 @@ import { pathToFileURL } from 'node:url';
 import { parse } from 'dotenv';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const READ_FAILED = '图片文字没有读出来。请换一张清晰截图，或把日程内容发成文字；这次没有修改日历。';
-const PATH_FAILED = '我无法读取这张图片。请重新发送图片，或把日程内容发成文字；这次没有修改日历。';
-const TOO_LONG = '图片和附带文字超过2000字，请分成几条发送；这次没有修改日历。';
-const VOICE_FAILED = '我没有收到这条语音的转写文字。请重发语音或改发文字；这次没有安排日程。';
-const UNSUPPORTED = '我暂时无法读取这条附件。请把要安排的内容发成文字；这次没有新增或修改日程。';
+const READ_FAILED = '这张图里的字没读清。换张清楚点的截图，或把时间和事项发成文字。';
+const PATH_FAILED = '我没能打开这张图。可以重发图片，或直接发文字。';
+const TOO_LONG = '这次收到的内容超过 2000 字。分几条发给我就行。';
+const VOICE_FAILED = '这条语音没转成文字。你可以重发一遍，或直接发文字。';
+const UNSUPPORTED = '我打不开这个附件。把要安排的事发成文字就行。';
 
 // 这里仅识别通道类型和占位符，不判断用户的日程意图。
 function mediaKind(type) {

@@ -21,6 +21,7 @@ export type CalendarAgentRequest = {
   secretaryProfileSource?:SecretaryProfileSource;
   secretaryContext?:SecretaryContext;
   saveInteractionState?: () => Promise<void>;
+  snoozeReminder?: (minutes: number, evidence: string) => Promise<{ ok: boolean; reply: string }>;
   media?: CalendarAgentMedia;
   state: ShortTermStateStore;
   decisionClient: DecisionClient;

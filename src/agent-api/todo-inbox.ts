@@ -8,6 +8,8 @@ import type { ShortTermStateStore } from "../state/index.js";
 import { filterWatchlistGroup, WATCHLIST_GROUPS } from "../watchlist-pullback/groups.js";
 import {seedScheduleItem,inheritScheduleConstraints} from './todo-schedule-constraints.js';
 import {createActiveTodo,reconcileActiveTodo} from '../state/active-todo.js';
+import { formatMobileTodoList } from '../watchlist-pullback/mobile-list.js';
+import type { CalendarEventFormatOptions } from '../reply/event-format.js';
 export {formatSeedCaptureReply} from './todo-receipt.js';
 
 export type ScheduleTodoTargetResolution =
@@ -19,12 +21,16 @@ export async function executeTodoInboxAction(
   action: Extract<CalendarAction, { type: "manage_todos" }>,
   seedStore: SeedLiteStore | undefined,
   state: ShortTermStateStore,
+  options: CalendarEventFormatOptions = {},
 ): Promise<{ ok: boolean; reply: string }> {
   const items = await readCurrentSeedLiteItems(seedStore, state);
   const activeItems = filterActiveSeedItems(items);
   if (action.operation === "list") {
     const limit = action.limit && action.limit > 0 ? Math.min(action.limit, 20) : undefined;
-    return { ok: true, reply: formatTodoInboxReply(limit ? activeItems.slice(0, limit) : activeItems, filterShelvedSeedItems(items).length) };
+    const visible = limit ? activeItems.slice(0, limit) : activeItems;
+    return { ok: true, reply: options.presentation === 'wechat'
+      ? formatMobileTodoList(visible, options) || '手头没有待办。'
+      : formatTodoInboxReply(visible, filterShelvedSeedItems(items).length) };
   }
   if (action.operation === "list_shelved") {
     const shelvedItems = filterShelvedSeedItems(items);
@@ -34,8 +40,10 @@ export async function executeTodoInboxAction(
 
   const isRestore = action.operation === "restore";
   const targetItems = isRestore ? filterShelvedSeedItems(items) : activeItems;
-  const resolved = resolveTodoTargets(targetItems, action.target, isRestore ? "搁置项" : "待推进");
-  if (!resolved.ok) return { ok: false, reply: isRestore ? formatShelvedTodoInboxFailureReply(resolved.message, targetItems) : formatTodoInboxFailureReply(resolved.message, targetItems) };
+  const globalNumbers = options.presentation === 'wechat';
+  const resolved = resolveTodoTargets(targetItems, action.target, isRestore ? "搁置项" : "待推进", globalNumbers);
+  if (!resolved.ok) return { ok: false, reply: isRestore ? formatShelvedTodoInboxFailureReply(resolved.message, targetItems)
+    : formatTodoInboxFailureReply(resolved.message, targetItems, options) };
   const seedIds = resolved.items.map((item) => item.seedId);
 
   if (action.operation === "update") {
@@ -123,6 +131,7 @@ export async function resolveScheduleTodoTargets(
   action: Extract<CalendarAction, { type: "propose_schedule" }>,
   seedStore: SeedLiteStore | undefined,
   state: ShortTermStateStore,
+  globalNumbers = false,
 ): Promise<ScheduleTodoTargetResolution> {
   if (!action.items.some((item) => item.target)) return { ok: true, action };
   const items = filterActiveSeedItems(await readCurrentSeedLiteItems(seedStore, state));
@@ -136,7 +145,7 @@ export async function resolveScheduleTodoTargets(
       continue;
     }
 
-    const resolved = resolveTodoTargets(items, item.target);
+    const resolved = resolveTodoTargets(items, item.target, '待推进', globalNumbers);
     if (!resolved.ok) return { ok: false, message: resolved.message, items };
     const { target, ...rest } = item;
     for (const resolvedItem of resolved.items) {
@@ -186,7 +195,8 @@ export function buildSeedLiteStatePatch(items: SeedLiteItem[], extra: Record<str
 }
 
 // 生成待推进失败回执，并附上当前可选项。
-export function formatTodoInboxFailureReply(message: string, items: SeedLiteItem[]): string {
+export function formatTodoInboxFailureReply(message: string, items: SeedLiteItem[], options: CalendarEventFormatOptions = {}): string {
+  if (options.presentation === 'wechat') return [message, formatMobileTodoList(items, options)].filter(Boolean).join('\n');
   if (items.length === 0) return `没有成功：${message}`;
   return [`没有成功：${message}`, "当前待推进收件箱：", ...formatGroupedInboxItems(items), formatTodoInboxNextStep(items)].join("\n");
 }
@@ -279,17 +289,17 @@ function filterShelvedSeedItems(items: SeedLiteItem[]): SeedLiteItem[] {
   return items.filter((item) => item.status === "shelved");
 }
 
-function resolveTodoTargets(items: SeedLiteItem[], target: TodoTarget, itemLabel = "待推进"): { ok: true; items: SeedLiteItem[] } | { ok: false; message: string } {
+function resolveTodoTargets(items: SeedLiteItem[], target: TodoTarget, itemLabel = "待推进", globalNumbers = false): { ok: true; items: SeedLiteItem[] } | { ok: false; message: string } {
   if (target.group) {
     const grouped = filterTodoTargetGroup(items, target.group);
     if (grouped.length === 0) return { ok: false, message: formatEmptyGroupMessage(target.group) };
     const scopedTarget = withoutTodoTargetGroup(target);
-    if (hasConcreteTodoTarget(scopedTarget)) return resolveTodoTargets(grouped, scopedTarget, itemLabel);
+    if (hasConcreteTodoTarget(scopedTarget)) return resolveTodoTargets(grouped, scopedTarget, itemLabel, globalNumbers);
     return { ok: true, items: grouped };
   }
 
-  // 混合分组不存在唯一的“第几个”，先让用户说明分组，不猜测待完成事项。
-  if (itemLabel !== "搁置项" && (target.itemNumber || target.itemNumbers?.length) && WATCHLIST_GROUPS.filter(group => filterWatchlistGroup(items, group.id).length).length > 1) {
+  // 其他入口展示分组编号，微信完整列表可以直接使用全局序号。
+  if (!globalNumbers && itemLabel !== "搁置项" && (target.itemNumber || target.itemNumbers?.length) && WATCHLIST_GROUPS.filter(group => filterWatchlistGroup(items, group.id).length).length > 1) {
     return { ok: false, message: "这里有不同分组，请说“待推进第几个”“待安排第几个”或“待提醒第几个”。" };
   }
 

@@ -1,9 +1,10 @@
 // P5 主动消息 runner：只读日历事实并生成可发送文本，不判断自然语言、不写日历。
 
 import { buildSeedLiteStatePatch } from "../agent-api/todo-inbox.js";
-import type { DeterministicCalendarAdapter } from "../calendar-api/index.js";
+import { listEvents, type DeterministicCalendarAdapter } from "../calendar-api/index.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
-import { formatBriefingEventLine, formatCalendarDateLabel } from "../reply/event-format.js";
+import { hasCompleteCalendarList } from "../calendar/read-completeness.js";
+import { formatBriefingEventLine, formatCalendarDateLabel, formatWechatBriefingAgenda } from "../reply/event-format.js";
 import type { SeedLiteItem, SeedLiteStore } from "../seed-lite/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import type { ShortTermState } from "../state/index.js";
@@ -102,28 +103,18 @@ async function runDailyBriefing(input: ProactiveBriefingInput): Promise<Proactiv
     return { ok: true, mode: input.mode, sent: false, skippedReason: "duplicate", key, message: "这条主动消息已经发送过。" };
   }
 
-  const listed = await input.calendar.listEvents({ date: targetDate });
+  const query = { date: targetDate };
+  const listed = input.presentation === 'wechat' ? await listEvents(input.calendar, query) : await input.calendar.listEvents(query);
   if (!listed.ok) return { ok: false, mode: input.mode, sent: false, message: `没有发送成功：${listed.message}` };
-  const events = sortEventsByStart(listed.data);
+  const events = input.presentation === 'wechat' ? listed.data : sortEventsByStart(listed.data);
   const listedSeedItems = input.seedStore ? await input.seedStore.list() : [];
   const seedItems = await advanceWatchlistPullback({ seedStore: input.seedStore, seedItems: listedSeedItems, today: input.today });
   const watchlistSection = formatWatchlistSection(input, seedItems);
-  if (events.length === 0 && seedItems.length === 0 && !watchlistSection) {
-    const message = input.mode === "morning"
-      ? `早报｜${formatCalendarDateLabel(targetDate)}\n今天没有日程。`
-      : `晚报｜${formatCalendarDateLabel(targetDate)}\n明天没有安排日程。`;
-    const delivery = await deliverProactiveMessage(input, { key, message, mode: input.mode });
-    if (!delivery.ok) return { ok: false, mode: input.mode, sent: false, deliveryMode: delivery.mode, message: `没有发送成功：${delivery.message}` };
-
-    if (input.commit) await input.store.markSent(key);
-    return { ok: true, mode: input.mode, sent: true, key, message, deliveryMode: delivery.mode };
-  }
-
   const title = `${input.mode === "morning" ? "早报" : "晚报"}｜${formatCalendarDateLabel(targetDate)}`;
-  const eventLines = events.length
-    ? events.map((event, index) => formatBriefingEventLine(event, index + 1, targetDate, input))
-    : [input.mode === "morning" ? "今天没有日程。" : "明天没有安排日程。"];
-  const message = [[title, ...eventLines].join("\n"), watchlistSection].filter(Boolean)
+  const agenda = input.presentation === 'wechat' ? formatWechatBriefingAgenda(events, targetDate, input.today, { ...input, completeCalendar: hasCompleteCalendarList(listed) })
+    : events.length ? events.map((event, index) => formatBriefingEventLine(event, index + 1, targetDate, input)).join('\n')
+    : input.mode === 'morning' ? '今天没有日程。' : '明天没有安排日程。';
+  const message = [`${title}\n${agenda}`, watchlistSection].filter(Boolean)
     .join(input.presentation === 'wechat' ? '\n\n' : '\n');
   const delivery = await deliverProactiveMessage(input, { key, message, mode: input.mode });
   if (!delivery.ok) return { ok: false, mode: input.mode, sent: false, deliveryMode: delivery.mode, message: `没有发送成功：${delivery.message}` };

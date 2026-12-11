@@ -1,6 +1,7 @@
 // 提醒任务与投递回执分开保存；只有完成接管的个人才会领取，未知发送不会自动重发。
 import { createHash } from 'node:crypto';
 import { createDeliveryService } from './index.mjs';
+import { rememberSentReminder, verifyReminderEvent } from '../core/reminder-follow-up.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 // 任务状态不改变发送内容身份，修改时间、提前量或对象才会生成另一份投递。
@@ -9,7 +10,7 @@ function facts(job) { return { jobId: job.jobId, eventId: job.eventId, title: jo
 function due(job, now) { return ['pending', 'failed'].includes(job.status) && !job.deliveryUncertain && !job.occurrenceExpired && Date.parse(job.dueAt) <= now; }
 
 // 真实发送由宿主注入，本模块不会自行读取微信账号或启动旧提醒循环。
-export function createReminderWorker({ repository, modules, identity, send, clock = Date.now, workerId, maxPerTick = 50, isActive = async () => true, checkSource = async () => ({ allow: true }) }) {
+export function createReminderWorker({ repository, modules, identity, calendarDirectory, send, clock = Date.now, workerId, maxPerTick = 50, isActive = async () => true, checkSource = async () => ({ allow: true }) }) {
   if (!workerId || typeof send !== 'function' || !Number.isInteger(maxPerTick) || maxPerTick < 1 || maxPerTick > 200) throw Error('提醒执行配置无效');
   // 在发送前核对个人权限、接管代际、微信绑定和任务当前内容。
   const delivery = createDeliveryService({ repository, clock, onSettled: reconcile, authorize: async ({ scope, delivery: row }) => {
@@ -20,6 +21,10 @@ export function createReminderWorker({ repository, modules, identity, send, cloc
     const document = await repository.read(scope, 'core_user', 'reminders');
     const job = document?.data.jobs.find(item => item.jobId === row.payload.jobId);
     if (!job || !due(job, clock()) || digest(facts(job)) !== row.payload.jobDigest) return false;
+    if (job.snooze) {
+      if (job.snooze.bindingId !== owner.route.bindingId || job.snooze.epoch !== owner.epoch) return false;
+      return await verifyReminderEvent(calendarDirectory, scope, { ...job, calendarId: job.snooze.calendarId }) ? true : { deferred: true };
+    }
     if ((await checkSource(scope, job)).allow !== true) return { deferred: true };
     return true;
   } });
@@ -37,6 +42,7 @@ export function createReminderWorker({ repository, modules, identity, send, cloc
     else { job.status = 'failed'; job.lastAttemptAt = new Date(row.data.startedAt || row.data.updatedAt).toISOString(); job.lastError = row.data.status === 'uncertain' ? '发送结果待核对，已暂停自动重发' : '发送方确认本次没有发送'; if (row.data.status === 'uncertain') job.deliveryUncertain = true; }
     if (JSON.stringify(document) === JSON.stringify(record.data)) return;
     await tx.put('core_user', 'reminders', document, { expectedRevision: record.revision });
+    if (row.data.status === 'sent') await rememberSentReminder(tx, row, job);
   }
 
   // 每次只准备有限条任务，重复模板继续使用原算法，暂停的迁移任务不进入此处。
@@ -57,9 +63,10 @@ export function createReminderWorker({ repository, modules, identity, send, cloc
     });
     let sent = 0, uncertain = 0, deferred = 0;
     for (const job of jobs) {
-      if ((await checkSource(scope, job)).allow !== true) { deferred++; continue; }
+      if (!job.snooze && (await checkSource(scope, job)).allow !== true) { deferred++; continue; }
       const jobDigest = digest(facts(job)), id = 'reminder_' + digest([owner.epoch, owner.route.bindingId, jobDigest]);
-      let row = await delivery.enqueue(scope, { id, channel: 'wechat', target: { ...owner.route, epoch: owner.epoch }, payload: { jobId: job.jobId, jobDigest, message: modules.reminders.formatWechatReminderMessage(job, job.dueAt) }, dueAt: job.dueAt });
+      // 已有投递沿用原编号及回执。发送阶段重新计算正文，允许只升级文案。
+      let row = await repository.read(scope, 'deliveries', id) ?? await delivery.enqueue(scope, { id, channel: 'wechat', target: { ...owner.route, epoch: owner.epoch }, payload: { jobId: job.jobId, jobDigest, message: modules.reminders.formatWechatReminderMessage(job, job.dueAt) }, dueAt: job.dueAt });
       if (row.data.status === 'failed' && clock() - row.data.startedAt >= 60000) await delivery.retryNotSent(scope, id, { retryAt: clock(), maxAttempts: 3 });
       const claim = await delivery.claim(scope, { id, workerId });
       if (claim) row = await delivery.dispatch(scope, claim, request => send({ ...request, payload: { ...request.payload, message: modules.reminders.formatWechatReminderMessage(job, new Date(clock()).toISOString()) } }));

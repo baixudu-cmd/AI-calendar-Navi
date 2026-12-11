@@ -50,6 +50,7 @@ export async function completeDialogueTurn(input: CalendarAgentRequest, result: 
     const operations = trace.operations || [{id:input.requestId||'current',type:result.actionType==='clarify'?'clarify':action.type,ok:result.ok,calendarChanged:result.calendarChanged===true,reply:result.reply,...(result.postWriteWarning?{warnings:[result.postWriteWarning]}:{})}];
     const metadata=()=>({operations:operations.map(({id,type,ok,calendarChanged})=>({id,type,ok,calendarChanged})),queries:observed.queries()});
     if(!result.ok||operations.some(op=>!op.ok))return {...result,dialogue:metadata()};
+    if(action.type==='snooze_reminder')return {...result,dialogue:metadata()};
     if(action.type==='confirm_schedule'&&result.calendarChanged){const actual=observed.writes().filter(write=>write.ok&&write.kind==='create'&&write.event).map(write=>write.event!);if(actual.length)return {...result,reply:formatConfirmedPlan(actual,[],{now:input.now,timezone:input.timezone})+(result.postWriteWarning||''),dialogue:metadata()};}
     if(action.type==='analyze_schedule')return {...result,dialogue:metadata()};
     if(action.type==='conversation_reply'&&action.kind==='acknowledge')return {...result,reply:'好。',dialogue:metadata()};

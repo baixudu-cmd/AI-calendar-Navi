@@ -1,10 +1,11 @@
 // 日报模块：生成早晚日报，并把日报序号映射回真实日程 ID。
 
 import type { CalendarAdapter } from "../calendar/action-executor.js";
+import { hasCompleteCalendarList } from "../calendar/read-completeness.js";
 import { listEvents } from "../calendar-api/index.js";
 import type { CalendarAction } from "../contract/index.js";
 import { buildSeedLiteStatePatch } from "../agent-api/todo-inbox.js";
-import { formatBriefingEventLine, formatCalendarDateLabel } from "../reply/event-format.js";
+import { formatBriefingEventLine, formatCalendarDateLabel, formatWechatBriefingAgenda } from "../reply/event-format.js";
 import type { SeedLiteStore } from "../seed-lite/index.js";
 import { buildStatusOverview } from "../status-overview/index.js";
 import { briefingItemStateFromCalendarEvent } from "../state/calendar-event.js";
@@ -44,15 +45,15 @@ export async function executeDailyBriefing(input: ExecuteDailyBriefingInput): Pr
 
   const title = `${input.briefingType === "morning" ? "早报" : "晚报"}｜${formatCalendarDateLabel(targetDate)}`;
   const watchlistSection = formatWatchlistSection(input.state.snapshot(), seedItems, input);
+  if (input.presentation === 'wechat') {
+    const agenda = formatWechatBriefingAgenda(listResult.data, targetDate, input.today, { ...input, completeCalendar: hasCompleteCalendarList(listResult) });
+    return { ok: true, reply: [`${title}\n${agenda}`, watchlistSection].filter(Boolean).join('\n\n') };
+  }
   if (listResult.data.length === 0 && !watchlistSection) {
     return { ok: true, reply: `${title}\n这一天没有日程。` };
   }
 
   const lines = listResult.data.map((event, index) => formatBriefingEventLine(event, index + 1, targetDate, input));
-  if (input.presentation === 'wechat') {
-    const calendarSection = lines.length ? lines.join('\n') : '这一天没有日程。';
-    return { ok: true, reply: [[title, calendarSection].join('\n'), watchlistSection].filter(Boolean).join('\n\n') };
-  }
   const sectionTitle = input.date ? "日程：" : input.briefingType === "morning" ? "今日日程：" : "明日日程：";
   const calendarSection = lines.length > 0 ? [sectionTitle, ...lines].join("\n") : "";
   return { ok: true, reply: [title, calendarSection, watchlistSection].filter(Boolean).join("\n") };

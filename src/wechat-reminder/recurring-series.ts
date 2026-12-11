@@ -14,7 +14,7 @@ export type InstanceReminderOverride = InstanceReminderSettings & { instanceId: 
 export type RecurringReminderSeries = InstanceReminderSettings & { eventId: string; event: RecurringEvent; timezone?:string; registeredAt: string; excludedOccurrences?: string[]; reminderOverrides?: InstanceReminderOverride[] };
 export type EventReminderSettings = InstanceReminderSettings & {eventId:string};
 export type ReminderDocument = { jobs: WechatReminderJob[]; recurringSeries: RecurringReminderSeries[]; eventSettings?:EventReminderSettings[] };
-export type BuildJobs = (event: { id: string; title: string; start: string }, leads: number[], options: { leadSource?: "explicit" | "at_start"; includeAtStart?:boolean; timezone?:string }) => WechatReminderJob[];
+export type BuildJobs = (event: { id: string; title: string; start: string; location?: string; notes?: string }, leads: number[], options: { leadSource?: "explicit" | "at_start"; includeAtStart?:boolean; timezone?:string }) => WechatReminderJob[];
 const DAY_MS = 86_400_000;
 
 // 新模板字段损坏时拒绝操作；不能把不可读模板当成空数组覆盖。
@@ -114,7 +114,7 @@ export function materializeSeries(document: ReminderDocument, nowText: string, b
     const instances = expandRecurringDraft(series.event, { startDate:reminderLocalDate(now,series.timezone),endDate:reminderLocalDate(horizon,series.timezone) });
     for (const event of instances) {
       const start = event.date + " " + event.startTime;
-      for(const job of build({id:series.eventId,title:event.title,start},series.leadMinutes,{
+      for(const job of build({id:series.eventId,title:event.title,start,location:event.location,notes:event.notes},series.leadMinutes,{
         leadSource:series.leadSource,includeAtStart:series.includeAtStart,timezone:series.timezone,
       })){
         const startAt = reminderJobStartAt(job);

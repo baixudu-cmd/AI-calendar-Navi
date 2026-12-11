@@ -17,6 +17,7 @@ import {reconcilePendingContext} from './pending-context.js';
 
 export type LastEventState = {
   recurringSeries?:boolean;
+  reminderContext?:true;
   eventId: string;
   title: string;
   date?: string;
@@ -278,6 +279,7 @@ function normalizeLastEvent(value: unknown): LastEventState | null {
   return {
     eventId: value.eventId,
     ...(value.recurringSeries===true?{recurringSeries:true}:{}),
+    ...(value.reminderContext===true?{reminderContext:true}:{}),
     title: value.title as string,
     ...(isNonEmptyString(value.date) ? { date: value.date } : {}),
     ...(isNonEmptyString(value.startTime) ? { startTime: value.startTime } : {}),

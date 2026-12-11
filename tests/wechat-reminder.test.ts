@@ -11,10 +11,18 @@ import {
   buildWechatReminderJobs,
   createMemoryWechatReminderStore,
   dispatchDueWechatReminders,
+  formatWechatReminderMessage,
   inspectWechatReminderStatus,
 } from "../src/wechat-reminder/index.js";
 
 describe("WeChat reminder queue", () => {
+  it("只给出还剩多久、钟点、会议名和有用的地点或会议号", () => {
+    const date = "2026-05-09 14:00";
+    const [early] = buildWechatReminderJobs({ id:"room", title:"某某会议", start:date, location:"排练室" }, [15]);
+    const [live] = buildWechatReminderJobs({ id:"online", title:"某某会议", start:date, notes:"准备演练资料\n腾讯会议 会议号：123 456" }, [], { leadSource:"at_start" });
+    expect(formatWechatReminderMessage(early, early.dueAt)).toBe("15 分钟后，14:00「某某会议」，在排练室");
+    expect(formatWechatReminderMessage(live, live.dueAt)).toBe("「某某会议」要开始了，腾讯会议 123 456");
+  });
   it("uses one 45-minute default reminder to avoid repeated reminders", () => {
     expect(DEFAULT_WECHAT_REMINDER_LEAD_MINUTES).toEqual([45]);
     expect(buildWechatReminderJobs({ id: "evt_default", title: "投委会", start: "2026-05-09 15:00" }, DEFAULT_WECHAT_REMINDER_LEAD_MINUTES)).toEqual([
@@ -146,7 +154,7 @@ describe("WeChat reminder queue", () => {
     });
 
     expect(result).toEqual({ ok: true, sent: 1, failed: 0 });
-    expect(delivered).toEqual(["微信提醒｜还有 25 分钟\n2026年5月9日 星期六 15:00 投委会"]);
+    expect(delivered).toEqual(["25 分钟后，15:00「投委会」"]);
     await expect(store.list()).resolves.toMatchObject([
       { jobId: "wechat-reminder:evt_1:2026-05-09 15:00:45", status: "sent" },
       { jobId: "wechat-reminder:evt_2:2026-05-09 16:00:45", status: "pending" },
@@ -170,7 +178,7 @@ describe("WeChat reminder queue", () => {
     });
 
     expect(result).toEqual({ ok: true, sent: 1, failed: 0 });
-    expect(delivered).toEqual(["微信提醒｜还有 34 分钟\n2026年5月26日 星期二 09:00 松帆交流"]);
+    expect(delivered).toEqual(["34 分钟后，09:00「松帆交流」"]);
   });
 
   it("keeps failed due jobs visible and unsent after WeChat delivery fails", async () => {
@@ -244,7 +252,7 @@ describe("WeChat reminder queue", () => {
     });
 
     expect(result).toEqual({ ok: true, sent: 1, failed: 0 });
-    expect(delivered).toEqual(["微信提醒｜还有 30 分钟\n2026年5月17日 星期日 14:00 取快递"]);
+    expect(delivered).toEqual(["30 分钟后，14:00「取快递」"]);
     await expect(store.list()).resolves.toMatchObject([{ eventId: "evt_new", status: "sent" }]);
   });
 

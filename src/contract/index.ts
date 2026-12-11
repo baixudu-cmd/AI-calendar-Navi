@@ -183,6 +183,7 @@ export type CalendarAction =
   | { type: "manage_todos"; operation: "update"; target: TodoTarget; patch: TodoPatch }
   | { type: "request_delete_event"; target: EventReference; confirmed?:boolean }
   | { type: "request_delete_events"; query: EventQuery }
+  | { type: "snooze_reminder"; minutes: number; evidence: string }
   | { type: "confirm_delete"; confirmed: boolean; itemNumbers?: number[] }
   | { type: "confirm_create"; confirmed: boolean }
   | { type: "daily_briefing"; briefingType: "morning" | "evening"; date?: string }
@@ -331,6 +332,11 @@ function normalizeInternalCalendarAction(value: Record<string, unknown>): Contra
       return normalizeInternalDeleteRequest(value);
     case "request_delete_events":
       return normalizeInternalDeleteEventsRequest(value);
+    case "snooze_reminder":
+      return Object.keys(value).every(key => ['type','minutes','evidence'].includes(key)) &&
+        typeof value.minutes === 'number' && Number.isSafeInteger(value.minutes) && typeof value.evidence === 'string'
+        ? { ok: true, action: { type: 'snooze_reminder', minutes: value.minutes, evidence: value.evidence } }
+        : { ok: false, reason: 'malformed_decision', message: '我还没核实隔多久再提醒。' };
     case "confirm_delete":
       return normalizeInternalDeleteConfirmation(value);
     case "confirm_create":

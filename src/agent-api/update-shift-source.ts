@@ -34,6 +34,24 @@ function durationMinutes(text: string): number {
     return value * (zh[2].includes('小时') ? 60 : 1);
 }
 
+export const MAX_SNOOZE_MINUTES = 120;
+
+// 复用原有完整相对改期证据，避免模型把已经说清楚的会议平移当成再提醒。
+export function hasStandaloneShift(source: string): boolean {
+    return shiftFromSource(source.normalize('NFKC').trim().toLowerCase().replace(/[。!?！？.]+$/u, '')) !== undefined;
+}
+
+// 回看模型抄录的数量和单位，确认整段来自原话且分钟数一致。
+export function validatesSnoozeDuration(source: string, evidence: unknown, minutes: unknown): boolean {
+    if (typeof evidence !== 'string' || evidence.length > 40 || typeof minutes !== 'number' ||
+        !Number.isInteger(minutes) || minutes < 1 || minutes > MAX_SNOOZE_MINUTES || hasStandaloneShift(source)) return false;
+    const literal = evidence.normalize('NFKC').trim().toLowerCase();
+    const text = source.normalize('NFKC').toLowerCase();
+    const index = text.indexOf(literal);
+    return index >= 0 && !/[\d零一二两三四五六七八九十]/u.test(text[index - 1] || '') &&
+        durationMinutes(literal) === minutes;
+}
+
 // 命名场次与相对场次共用同一套方向及分钟判定。
 export function shiftFromSource(text: string, verb?: string): number | undefined {
     const en = enQuantity.exec(text);

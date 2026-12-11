@@ -1,4 +1,4 @@
-// 从合成日历和待办生成微信早晚报，并验证展开指令只读。
+// 从合成日历和待办生成微信早晚报，核对列表和操作使用同一套序号。
 import { describe, expect, it, vi } from 'vitest';
 import { handleCalendarAgentRequest } from '../src/agent-api/index.js';
 import { executeDailyBriefing } from '../src/briefing/index.js';
@@ -32,38 +32,60 @@ function fixture() {
 }
 
 describe('微信手机端待办和日报', () => {
-  it('总览先显示高优与临期事项，只展示三项', () => {
+  it('总览按收件箱顺序列出全部活跃待办', () => {
     const reply = buildStatusOverview({ state: {}, seedItems: seeds, today, now, presentation });
-    expect(reply.indexOf('对接场地')).toBeLessThan(reply.indexOf('核对预算'));
-    expect(reply.indexOf('核对预算')).toBeLessThan(reply.indexOf('补交协议'));
-    expect(reply).toContain('核对预算（今天截止）');
-    expect(reply).toContain('另有 2 项待办，回“查看待办”展开。');
-    expect(reply).not.toMatch(/归档图纸|整理照片|搁置项目|分钟|可拆分/);
+    expect(reply.match(/^\d+\. .+$/gm)).toEqual([
+      '1. 归档图纸（下周日）', '2. 核对预算（今天截止）', '3. 整理照片',
+      '4. 对接场地（下周五截止）', '5. 补交协议（明天）',
+    ]);
+    expect(reply).not.toMatch(/另有|搁置项目|分钟|可拆分/);
   });
 
-  it('查看待办展开全部活跃项目，未调用模型、日历或提醒', async () => {
+  it('查看待办列出全部活跃项目，未调用模型、日历或提醒', async () => {
     const input = fixture();
     const decide = vi.fn(async () => { throw new Error('不应调用模型'); });
     const actual = await handleCalendarAgentRequest({
       ...input, now, presentation, text: '查看待办', decisionClient: { decide },
     });
     expect(actual.ok).toBe(true);
-    for (const item of seeds.filter(item => !item.status)) expect(actual.reply).toContain(item.title);
+    for (const [index, item] of seeds.filter(item => !item.status).entries()) {
+      expect(actual.reply).toContain(`${index + 1}. ${item.title}`);
+    }
+    expect(input.state.snapshot().seed_items?.map(item => item.seedId)).toEqual(['later', 'soon', 'low', 'high', 'next']);
     expect(actual.reply).not.toMatch(/另有|搁置项目/);
     expect(await input.seedStore.list()).toHaveLength(seeds.length);
     expect(decide).not.toHaveBeenCalled();
     for (const operation of Object.values(input.calendar)) expect(operation).not.toHaveBeenCalled();
   });
 
-  it('手动日报和主动早报共享短行与同样的待办上限', async () => {
+  it('一份混合待办列表的编号可以直接用来调整和完成待办', async () => {
+    const input = fixture();
+    const decide = vi.fn()
+      .mockResolvedValueOnce({ type: 'manage_todos', operation: 'update', target: { itemNumber: 3 }, patch: { targetDate: '2027-04-16' } })
+      .mockResolvedValueOnce({ type: 'manage_todos', operation: 'complete', target: { itemNumber: 2 } });
+    const request = { ...input, now, presentation, decisionClient: { decide } };
+    const list = await handleCalendarAgentRequest({ ...request, text: '查看待办' });
+    expect(list.reply).toContain('3. 整理照片');
+    const edit = await handleCalendarAgentRequest({ ...request, text: '把第 3 个挪到周五' });
+    expect(edit.ok).toBe(true);
+    expect((await input.seedStore.list())[2]).toMatchObject({ seedId: 'low', targetDate: '2027-04-16' });
+    const done = await handleCalendarAgentRequest({ ...request, text: '第 2 个完成了' });
+    expect(done.ok).toBe(true);
+    expect((await input.seedStore.list()).map(item => item.seedId)).toEqual(['later', 'low', 'high', 'next', 'shelved']);
+    for (const operation of Object.values(input.calendar)) expect(operation).not.toHaveBeenCalled();
+  });
+
+  it('手动日报和主动早报都显示完整的待办编号', async () => {
     const manual = fixture();
     const result = await executeDailyBriefing({ ...manual, briefingType: 'morning', now, today, presentation });
     const proactive = await runProactiveBriefing({
       ...fixture(), mode: 'morning', today, now, presentation, store: createMemoryProactiveMessageStore(),
     });
     for (const reply of [result.reply, proactive.message]) {
-      expect(reply).toContain('1. 09:00 看图纸\n\n待办');
-      expect(reply).toContain('另有 2 项待办，回“查看待办”展开。');
+      expect(reply).toContain('1. 09:00—09:30 看图纸');
+      expect(reply).toContain('3. 整理照片');
+      expect(reply).toContain('5. 补交协议');
+      expect(reply).not.toMatch(/另有|搁置项目/);
       expect(reply).not.toContain('2027年4月11日 星期日 09:00');
     }
     expect(manual.state.snapshot().briefing_items?.[0]).toMatchObject({ itemNumber: 1, eventId: 'e1' });

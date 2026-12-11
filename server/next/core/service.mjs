@@ -10,6 +10,8 @@ import { completeWechatFollowers, silentWechatResult, wechatBurst, wechatBurstBi
 import { createTurnTiming } from './timing.mjs';
 import {assertPersonalOpenInTransaction} from '../product/personal-contracts.mjs';
 import {focusCommand,focusRecordId,readFocus,applyFocusCommand,focusAllowsAction,focusRestrictionReply,assertFocusCalendarWrite} from './focus.mjs';
+import { isReminderTarget, recentSentReminder, REMINDER_SOURCE_UNAVAILABLE, scheduleSnooze, stateWithReminder, verifyReminderEvent } from './reminder-follow-up.mjs';
+import { validatesSnoozeDuration } from '../legacy/agent-api/update-shift-source.js';
 
 const json = value => JSON.parse(JSON.stringify(value));
 const key = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -149,17 +151,19 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       if (session?.data.migration?.requiresReview) throw Object.assign(Error('历史事项还需要核对，暂未恢复执行'), { code: 'MIGRATION_REVIEW_REQUIRED' });
       state = modules.state.createShortTermStateStore(effectiveSessionState(modules, session?.data, now));
       const originalState = state.snapshot(), bindings = restoreBindings(session?.data, originalState);
+      const reminder = await recentSentReminder(repository, scope, input, originalState, reserved.acceptedAt);
+      const conversationState = stateWithReminder(state, reminder);
       target = await calendarDirectory.getDefaultTarget(scope);
       if (!target) throw Object.assign(Error('先连接日历，选一下新日程要记到哪里。'), { code: 'CALENDAR_REQUIRED' });
       const defaultTarget = target, recovery = recoveryTarget(originalState, bindings), adapters = new Map();
-      let deciding = false;
+      let deciding = false, reminderTarget = false, reminderBlocked = false, reminderRead;
       if (recovery.target) target = recovery.target;
       const beforeWrite = () => timing.measure('state.guard', () => assertLease(scope, generation, input.authorization, true));
       const adapter = async () => {
         const recoveryRead = !deciding && recovery.active;
         if (recoveryRead && recovery.blocked) throw Error('上次写入缺少唯一日历出处，保留未知结果');
-        const id = key([target, recoveryRead]);
-        if (!adapters.has(id)) adapters.set(id, await timing.measure('calendar.bind', () => calendarDirectory.bindAdapter(scope, { target, ...(recoveryRead ? { readTargets: [target] } : {}), beforeWrite })));
+        const id = key([target, recoveryRead, reminderTarget]);
+        if (!adapters.has(id)) adapters.set(id, await timing.measure('calendar.bind', () => calendarDirectory.bindAdapter(scope, { target, ...(recoveryRead || reminderTarget ? { readTargets: [target] } : {}), beforeWrite })));
         const bound = adapters.get(id); return bound.adapter || bound;
       };
       let mutationIndex = 0;
@@ -172,6 +176,15 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         return timing.measure(method === 'listEvents' ? 'calendar.read' : 'calendar.write', () => raw[method](...args));
       }]));
       const guardTransaction = tx => assertLeaseTx(tx, generation);
+      // 只核实本轮选中的提醒目标，普通聊天不增加日历请求。
+      const verifyReminder = async () => {
+        if (!reminder) return undefined;
+        await beforeWrite();
+        return reminderRead ??= timing.measure('calendar.reminder_source', () => verifyReminderEvent(calendarDirectory, scope, reminder));
+      };
+      const snoozeReminder = async (minutes, evidence) => validatesSnoozeDuration(input.text, evidence, minutes)
+        ? scheduleSnooze({ repository, scope, reminder, minutes, clock, guardTransaction, verify: verifyReminder })
+        : { ok: false, reply: '我还没核实隔多久再提醒。你可以再发一次具体的间隔。' };
       const stores = createCoreStores({ modules, repository, scope, guardTransaction, measure: timing.measure }), memoryStore = createCoreMemoryStore({ modules, repository, scope, guardTransaction });
       const save = async () => {
         return timing.measure('state.save', () => repository.transaction(scope, async tx => {
@@ -209,16 +222,38 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       const decide = typeof client.decide === 'function' ? client.decide.bind(client) : undefined;
       if (decide) client.decide = async request => {
         // 前置核对限定原来源，新的模型交代再恢复个人当前默认日历。
-        deciding = true; target = defaultTarget;
+        deciding = true; target = defaultTarget; reminderTarget = false;
         const action = await timing.measure('decision', () => decide(request)), metadata = modules.metadata?.getPreparedToolMetadata?.(action);
         if (action?.failureKind === 'unavailable') modelUnavailable = true;
         if(!focusAllowsAction(focus,action)){focusBlocked=true;return {type:'scope_decline'};}
         if(focusSelectionRejected){focusBlocked=true;return {type:'scope_decline'};}
-        target = targetForAction({ action, metadata, bindings, defaultTarget, state: request.state });
+        const singleReminderAction = ['request_delete_event', 'update_event'].includes(action?.type) && isReminderTarget(action.target, request.state, reminder, now);
+        const combinedReminderAction = action?.type === 'update_and_create_events' && action.updates?.some(update => isReminderTarget(update.target, request.state, reminder, now));
+        if ((singleReminderAction || combinedReminderAction) && !await verifyReminder()) {
+          reminderBlocked = true;
+          return { type: 'scope_decline' };
+        }
+        if (singleReminderAction) {
+          target = reminder.calendarId;
+          // 改期继续检查用户所有日历的冲突；删除预览只需要核对原日历。
+          reminderTarget = action.type === 'request_delete_event';
+          if (action.type === 'request_delete_event') action.confirmed = false;
+        } else {
+          target = targetForAction({ action, metadata, bindings, defaultTarget, state: request.state });
+          reminderTarget = action?.type === 'confirm_delete' && typeof target === 'string' && target === bindings.pending_delete;
+          const pending = request.state.pending_delete;
+          if (reminderTarget && action.confirmed === true && pending && !('items' in pending)) {
+            await beforeWrite();
+            const actual = await verifyReminderEvent(calendarDirectory, scope, {
+              calendarId: target, eventId: pending.eventId, title: pending.title, start: pending.date + ' ' + pending.startTime,
+            });
+            if (!actual) { reminderBlocked = true; return { type: 'scope_decline' }; }
+          }
+        }
         return action;
       };
       businessStarted = true;
-      result = await timing.measure('business', () => modules.api.handleCalendarAgentRequest({ presentation: 'wechat', text: input.text, messageId: input.messageId, requestId: turnKey, state, calendar, decisionClient: client, seedStore: stores.seedStore, wechatReminderStore: stores.reminderStore, memoryDreamStore: stores.dreamStore, confirmedMemoryStore: memoryStore, secretaryProfileSource: profileSource?.(scope), businessVocabularySource: vocabularySource?.(scope), saveInteractionState: save, now, timezone: target.timezone || 'Asia/Shanghai' }));
+      result = await timing.measure('business', () => modules.api.handleCalendarAgentRequest({ presentation: 'wechat', text: input.text, messageId: input.messageId, requestId: turnKey, state: conversationState, calendar, decisionClient: client, seedStore: stores.seedStore, wechatReminderStore: stores.reminderStore, snoozeReminder, memoryDreamStore: stores.dreamStore, confirmedMemoryStore: memoryStore, secretaryProfileSource: profileSource?.(scope), businessVocabularySource: vocabularySource?.(scope), saveInteractionState: save, now, timezone: target.timezone || 'Asia/Shanghai' }));
       // 服务连接失败不意味着用户少说了条件，避免错误地要求用户重报安排。
       if (modelUnavailable && !result.ok && !result.calendarChanged && result.actionType === 'rejected') {
         result = { ...result, reply: '这会儿没连上日程服务。刚才这条我留着了，稍后可以接着说。' };
@@ -231,8 +266,8 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
           state.update({ conversation_context: modules.conversation.normalizeConversation({ ...current, turns: [...current.turns, failed] }) });
         }
       }
-      if(focusBlocked){
-        result={...result,ok:false,reply:focusRestrictionReply(focus,focusBlockedOperation)};
+      if(focusBlocked || reminderBlocked){
+        result={...result,ok:false,reply:reminderBlocked ? REMINDER_SOURCE_UNAVAILABLE : focusRestrictionReply(focus,focusBlockedOperation)};
         const context=state.snapshot().conversation_context,last=context?.turns.at(-1);
         if(last?.id===input.messageId)state.update({conversation_context:{...context,turns:[...context.turns.slice(0,-1),{...last,assistantText:result.reply}]}});
       }

@@ -9,7 +9,7 @@ import { signWechatEnvelope } from './wechat.mjs';
 import { createTrustedMediaResolver, resolveExistingVoiceTranscript } from './media.mjs';
 import { WECHAT_CHECK_CALENDAR_REPLY } from '../legacy/reply/index.js';
 
-const MEDIA_REPLY = '我暂时无法读取这条附件。请把要安排的内容发成文字；这次没有新增或修改日程。';
+const MEDIA_REPLY = '我打不开这个附件。把要安排的事发成文字就行。';
 const TEXT_REPLY = '请把要安排的内容发成文字，每条控制在2000字以内。';
 
 // 只净化失败中的内部诊断，成功事项与业务追问、冲突和未知说明保持原话。

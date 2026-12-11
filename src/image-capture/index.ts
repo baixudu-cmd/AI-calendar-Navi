@@ -132,7 +132,7 @@ export async function parseOcrCalendarDraftWithModel(
     if (!parsed.ok) return { ok: false, message: "图片内容没有识别清楚，请换一张更清晰的截图。", sourceText: text };
     if (readTrimmedString(parsed.value.error)) return { ok: false, message: "图片内容没有识别清楚，请补充标题、日期和开始时间。", sourceText: text };
     const result = normalizeImageCalendarDraft(parsed.value);
-    if (result.ok && !hasImageStartEvidence(result.draft, text)) return { ok: false, message: '图片原文没有可核对的开始时刻，请补充；本次没有写入日历。', sourceText: text };
+    if (result.ok && !hasImageStartEvidence(result.draft, text)) return { ok: false, message: '我没从图片里看清开始时间。你发一下几点开始？', sourceText: text };
     return { ...result, sourceText: text };
   } catch { return { ok: false, message: '图片内容暂时未能整理，请补充文字，本次没有写入日历。', sourceText: text }; }
 }

@@ -1,7 +1,7 @@
 // 日程展示格式器：把日历 adapter 返回的稳定日期、时间和标题转成用户可读文本。
 
 import type { ReplyPresentation } from '../dialogue/reply-types.js';
-import { calendarDayInterval, calendarEventInterval } from '../calendar/time-interval.js';
+import { calendarDayInterval, calendarEventInterval, calendarIntervalsOverlap, type CalendarTimeInterval } from '../calendar/time-interval.js';
 
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
 
@@ -79,19 +79,141 @@ export function formatCalendarEventLine(
   return `${index}. ${formatCalendarEventDetail(event, options)}`;
 }
 
-// 日报标题已有日期，同一天的日程只显示开始钟点。跨日项目保留明确日期。
+// 微信日报每项只占一行，同一天省去重复日期，跨日仍显示起止日期。
 export function formatBriefingEventLine(event: CalendarEventForReply, index: number, day: string, options: CalendarEventFormatOptions): string {
   if (options.presentation !== 'wechat') return formatCalendarEventLine(event, index, { fallbackDate: day });
-  const start = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::00)?$/u.exec(event.start || '');
-  if (start?.[1] === day && (!event.end || event.end.startsWith(day + ' ') || event.end.startsWith(day + 'T'))) {
-    return `${index}. ${start[2]} ${event.title}`;
-  }
+  const start = readBriefingClock(event.start, day);
+  const interval = briefingInterval(event, day);
+  const end = interval ? readBriefingClock(event.end, day) : undefined;
+  const title = singleLine(event.title);
+  const place = briefingPlace(event);
+  const suffix = place ? ` · ${place}` : '';
+  if (start?.day === day && (!end || end.day === day)) return `${index}. ${start.clock}${end ? `—${end.clock}` : ''} ${title}${suffix}`;
   if (event.start === day) {
     const dayInterval = calendarDayInterval(day);
-    const eventInterval = calendarEventInterval({ start: day, end: event.end });
-    if (dayInterval && (!event.end || eventInterval?.endMinute === dayInterval.endMinute)) return `${index}. 全天 ${event.title}`;
+    if (dayInterval && (!event.end || interval?.endMinute === dayInterval.endMinute)) return `${index}. 全天 ${title}${suffix}`;
   }
-  return formatCalendarEventLine(event, index, { ...options, fallbackDate: day, natural: true });
+  const detail = formatCalendarEventDetail({
+    id: event.id, title,
+    start: start ? `${start.day} ${start.clock}` : dateMinute(event.start || '') !== undefined ? event.start : undefined,
+    end: end ? `${end.day} ${end.clock}` : interval ? event.end : undefined,
+  }, {
+    ...options, fallbackDate: day, natural: true,
+  });
+  return `${index}. ${detail}${suffix}`;
+}
+
+// 早晚报共用短行和风险提示，避免主动推送和用户主动查询说法不一致。
+export function formatWechatBriefingAgenda(
+  events: readonly CalendarEventForReply[], day: string, today: string,
+  options: CalendarEventFormatOptions & { completeCalendar?: boolean },
+): string {
+  const label = day === today ? '今天' : dateMinute(day) === (dateMinute(today) ?? -Infinity) + 1440 ? '明天' : '当天';
+  const complete = options.completeCalendar !== false;
+  if (!events.length) return complete ? `${label}没有日程。` : '这次没能读全日历。过会儿可以再查一次。';
+  const starts = events.flatMap(event => {
+    const start = readBriefingClock(event.start, day);
+    return start?.day === day ? [start.clock] : [];
+  });
+  const first = starts.length > 1 && starts.length === events.length ? starts.reduce((left, right) => left < right ? left : right) : undefined;
+  const rhythm = !first ? '' : first >= '12:00' ? `，上午空着，${first} 开始` : `，最早 ${first} 开始`;
+  const summary = complete ? `${label}有 ${events.length} 项安排${rhythm}。` : `这次只读到 ${events.length} 项日程。`;
+  const lines = events.map((event, index) => formatBriefingEventLine(event, index + 1, day, { ...options, presentation: 'wechat' }));
+  const warnings = findAgendaWarnings(events, { day }).map(formatAgendaWarning);
+  return [[summary, ...lines].join('\n'), warnings.join('\n')].filter(Boolean).join('\n\n');
+}
+
+export type AgendaWarning = {
+  kind: 'overlap' | 'no_travel_gap';
+  first: CalendarEventForReply;
+  second: CalendarEventForReply;
+};
+
+// 只比较实际起止，少了结束时间就不推断冲突。写入回执可只看与新日程有关的风险。
+export function findAgendaWarnings(
+  events: readonly CalendarEventForReply[],
+  { day, focusEventId, limit = 2 }: { day?: string; focusEventId?: string; limit?: number } = {},
+): AgendaWarning[] {
+  if (limit <= 0) return [];
+  const range = day ? calendarDayInterval(day) : undefined;
+  const entries = events.flatMap(event => {
+    if (event.busy === false) return [];
+    const timed = Boolean(readBriefingClock(event.start, day) && readBriefingClock(event.end, day));
+    const busyAllDay = event.busy === true && dateMinute(event.start || '') !== undefined && dateMinute(event.end || '') !== undefined;
+    const interval = timed || busyAllDay ? briefingInterval(event, day) : null;
+    return interval ? [{ event, interval, timed }] : [];
+  }).sort((left, right) => left.interval.startMinute - right.interval.startMinute);
+  const relevant = (first: CalendarEventForReply, second: CalendarEventForReply) =>
+    first.id !== second.id && (!focusEventId || first.id === focusEventId || second.id === focusEventId);
+  const warnings: AgendaWarning[] = [];
+  for (const [index, first] of entries.entries()) {
+    for (let next = index + 1; next < entries.length; next += 1) {
+      const second = entries[next];
+      if (second.interval.startMinute >= first.interval.endMinute) break;
+      if (!relevant(first.event, second.event)) continue;
+      const overlap = { startMinute: second.interval.startMinute, endMinute: Math.min(first.interval.endMinute, second.interval.endMinute) };
+      if (range && !calendarIntervalsOverlap(overlap, range)) continue;
+      warnings.push({ kind: 'overlap', first: first.event, second: second.event });
+      if (warnings.length >= limit) return warnings;
+    }
+  }
+  const timed = entries.filter(entry => entry.timed);
+  for (let index = 1; index < timed.length; index += 1) {
+    const first = timed[index - 1], second = timed[index], change = second.interval.startMinute;
+    if (first.interval.endMinute !== change || !relevant(first.event, second.event)) continue;
+    if (range && (change < range.startMinute || change >= range.endMinute)) continue;
+    const from = offlinePlace(first.event), to = offlinePlace(second.event);
+    if (!from || !to || from.includes(to) || to.includes(from)) continue;
+    warnings.push({ kind: 'no_travel_gap', first: first.event, second: second.event });
+    if (warnings.length >= limit) return warnings;
+  }
+  return warnings;
+}
+
+// 两条风险各用一行，只说明日历中可核对的情况。
+export function formatAgendaWarning({ kind, first, second }: AgendaWarning): string {
+  const titles = `“${singleLine(first.title)}”和“${singleLine(second.title)}”`;
+  return kind === 'overlap' ? `${titles}的时间重叠。` : `${titles}在不同地点，中间没留赶路时间。`;
+}
+
+// 统一时刻格式，只读取日期及钟点，不从标题或备注推断。
+function readBriefingClock(value: string | undefined, day?: string): { day: string; clock: string } | undefined {
+  const start = /^(?:(\d{4}-\d{2}-\d{2})[ T])?((?:[01]\d|2[0-3]):[0-5]\d)(?::[0-5]\d)?$/u.exec(value || '');
+  const date = start?.[1] || day;
+  return start && date && dateMinute(date) !== undefined ? { day: date, clock: start[2] } : undefined;
+}
+
+// 区间计算需要两个实际端点，不使用排程模块的默认时长。
+function briefingInterval(event: CalendarEventForReply, day?: string): CalendarTimeInterval | null {
+  if (!event.start || !event.end) return null;
+  return calendarEventInterval({ start: event.start.replace('T', ' '), end: event.end.replace('T', ' ') }, day);
+}
+
+// 日历字段可包含换行，微信日报把每项压成一行。
+function singleLine(value: string): string { return value.replace(/\s+/gu, ' ').trim(); }
+
+// 会议号只取有明确标签的元数据，避免把手机号、门牌或时间当成会议号。
+function labeledMeetingNumber(value: string): string | undefined {
+  return /(?:会议(?:号| ?ID)|\bmeeting id)[ \t]*[:：]?[ \t]*([0-9]{3}(?:[ -][0-9]{3,4}){1,3}|[0-9]{5,18})(?![0-9])/iu.exec(value)?.[1];
+}
+
+// 优先显示日历地点，确有会议号时补上，已在标题或地点里的编号不再重复。
+function briefingPlace(event: CalendarEventForReply): string {
+  const place = singleLine(event.location || '');
+  const meetingId = labeledMeetingNumber(event.notes || '');
+  const visible = place && !singleLine(event.title).includes(place) ? place : '';
+  if (!meetingId) return visible;
+  const digits = meetingId.replace(/\D/gu, '');
+  if ([place, event.title].some(value => value.replace(/\D/gu, '').includes(digits))) return visible;
+  return [visible, `会议号 ${meetingId}`].filter(Boolean).join(' · ');
+}
+
+// 只有明确的线下地点才提示赶场。线上地点、链接和待定值不参与比较。
+function offlinePlace(event: CalendarEventForReply): string | undefined {
+  const place = singleLine(event.location || '');
+  if (!place || /https?:\/\/|线上|在线|视频会议|腾讯会议|飞书会议|\b(?:zoom|teams|webex|google meet)\b/iu.test(place)) return undefined;
+  if (/^(?:待定|未定|待确认|暂无|无|未知|TBD|TBC|N\/A|-+)$/iu.test(place)) return undefined;
+  return place.replace(/[\s\p{P}]/gu, '').toLowerCase();
 }
 
 // 只把 adapter 的结构化日期时间转成中文日期；不从自然语言里猜时间。

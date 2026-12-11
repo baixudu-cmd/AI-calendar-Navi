@@ -176,7 +176,7 @@ export async function createRuntime(configuration, ports = {}) {
       const reminders = mirrorReminders ? await mirrorReminders.reconcile(scope, pairId) : undefined;
       return {...result,...(reminders ? {reminderReconciliation:reminders} : {})};
     }
-    const reminders = roles.notify && config.reminders?.enabled ? createReminderWorker({ repository, modules, identity, isActive: async scope => await isActive(scope) && (!product?.notifications || await product.notifications.remindersAllowed(scope)), checkSource: checkReminderSource, send: ports.sendReminder, clock: now, workerId: config.reminders.workerId, maxPerTick: config.reminders.maxPerTick }) : undefined;
+    const reminders = roles.notify && config.reminders?.enabled ? createReminderWorker({ repository, modules, identity, calendarDirectory: guardedCalendars, isActive: async scope => await isActive(scope) && (!product?.notifications || await product.notifications.remindersAllowed(scope)), checkSource: checkReminderSource, send: ports.sendReminder, clock: now, workerId: config.reminders.workerId, maxPerTick: config.reminders.maxPerTick }) : undefined;
     const briefings = roles.notify && config.briefings?.enabled ? createBriefingWorker({ repository, modules, calendars, identity, isActive, send: ports.sendReminder, clock: now, workerId: config.briefings.workerId }) : undefined;
     // 手动核对与通知扫描共用同一入口，先整理有来源证明的旧提醒再尝试发送。
     const lastDirectChecks=new Map();
