@@ -12,10 +12,11 @@ import { prepareCloudImage, MAX_IMAGE_UPLOAD_BYTES } from './image-upload.mjs';
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 const IMAGE_FORMAT_REPLY = '可以发一张小一点的 JPG 或 PNG 截图，或者把日程文字发给我。';
-const VISION_TIMEOUT_MS = 35_000;
+const VISION_TIMEOUT_MS = 45_000;
 const SPEECH_TIMEOUT_MS = 15_000;
 const MAX_MEDIA_WAITING = 2;
-const MEDIA_WAIT_TIMEOUT_MS = 2 * VISION_TIMEOUT_MS;
+// 微信直连还要等日程处理，在识图前最多排队一分钟。
+const MEDIA_WAIT_TIMEOUT_MS = 60_000;
 const READ_FAILED = '这张图里的字没读清。换张清楚点的截图，或把时间和事项发成文字。';
 const VISION_TIMEOUT_REPLY = '识图服务刚才没及时回我。可以稍后重发截图，或者把时间和事项发成文字。';
 const PATH_FAILED = '我没能打开这张图。可以重发图片，或直接发文字。';

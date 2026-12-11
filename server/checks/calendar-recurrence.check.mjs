@@ -6,7 +6,7 @@ import { caldavConnector } from '../calendar-connectors/caldav.mjs';
 import { parseICalendar } from '../calendar-connectors/ical.mjs';
 import { instant } from '../calendar-connectors/time.mjs';
 import { createApplication } from '../next/api/application.mjs';
-import { eligibleFastCreate } from '../next/agent/fast-create.mjs';
+import { createAgentDecisionClient } from '../next/agent/runner.mjs';
 import { createWechatVerifier, signWechatEnvelope } from '../next/channels/wechat.mjs';
 import { createCalendarDirectory } from '../next/connectors/index.mjs';
 import { connectorDraft } from '../next/connectors/events.mjs';
@@ -92,7 +92,7 @@ test('第2次月度发生日撞会时，微信流程保留确认并且没有写�
   const result = await turn();
   assert.equal(result.actionType, 'create_conflict', JSON.stringify(result));
   assert.match(result.reply, /已有培训/);
-  assert.match(result.reply, /确认/);
+  assert.match(result.reply, /要照这个时间加进去吗？/);
   assert.equal(writes.length, 0);
 });
 
@@ -132,11 +132,25 @@ test('CalDAV 生成年度 RRULE，公共订阅和导入展开都跳过非闰年'
 });
 
 
-test('快捷创建遇到每月、每年或隔期的交代留给完整模型', () => {
-  const context = { currentDate: '2027-01-30', state: {}, text: '请记录明天九点盘点' };
-  const origin = { type: 'text' }, focus = { mode: 'all' };
-  assert.ok(eligibleFastCreate(context, origin, focus));
-  for (const schedule of ['每月一次', '每年同一天', '隔两个月一次']) {
-    assert.equal(eligibleFastCreate({ ...context, text: context.text + '，' + schedule }, origin, focus), undefined);
+test('单轮快档保留模型选中的月度和年度重复参数', async () => {
+  for (const [frequency, interval, wording] of [['monthly', 1, '每月一次'], ['yearly', 1, '每年同一天'], ['monthly', 2, '每两个月一次']]) {
+    let calls = 0;
+    const client = createAgentDecisionClient({
+      modules, calendar: {},
+      async complete(payload) {
+        assert.equal(payload.model, 'navi-fast');
+        calls++;
+        const args = { date: '2027-01-31', title: '盘点', startTime: '09:00', startTimeEvidence: '上午九点', recurrence: {frequency, interval} };
+        return { id: 'fixture', object: 'chat.completion', model: 'fixture', choices: [{ index: 0, finish_reason: 'tool_calls',
+          message: { role: 'assistant', content: null, tool_calls: [{ id: 'recurrence', type: 'function',
+            function: { name: 'select_calendar_create_recurring_event', arguments: JSON.stringify(args) } }] } }] };
+      },
+    });
+    const action = await client.decide({
+      state: {}, text: '记一下明天上午九点盘点，' + wording, now: '2027-01-30T10:00:00+08:00', timezone,
+    });
+    assert.equal(action.type, 'create_recurring_event');
+    assert.deepEqual(action.event.recurrence, {frequency, interval});
+    assert.equal(calls, 1);
   }
 });

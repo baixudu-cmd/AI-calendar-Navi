@@ -76,10 +76,23 @@ test('微信约时间话术使用真实空档、对应联系人习惯和线下�
   const response = await f.turn('copy-draft', '看周三周四下午我什么时候有空跟丁宁聊半小时，给我一段能转发的话。');
   assert.equal(response.ok, true, JSON.stringify(response));
   assert.equal(response.actionType, 'draft_availability_message');
-  assert.match(response.reply, /^我.+15:15–16:30.+15:00–16:30有空，你看哪个时间方便？$/u);
+  assert.equal(response.reply, '我 12/16（周三）15:15–16:30、12/17（周四）15:00–16:30 有空，你看哪个时间方便？');
   assert.doesNotMatch(response.reply, /私人事项|线上事项|展馆|Zoom|丁宁/u);
   assert.deepEqual(f.reads, [{ range: { startDate: '2026-12-16', endDate: '2026-12-17' } }]);
   assert.deepEqual(f.events, events);
+});
+
+test('约时间默认避开午休，明确给十二点仍按原话查', async () => {
+  const date = '2026-12-12';
+  const f = await fixture({ choices: [
+    ['calendar.draft_availability_message', { dates: [date], preferredWindow: 'afternoon' }],
+    ['calendar.draft_availability_message', { dates: [date], preferredWindow: 'afternoon', startTime: '12:00', endTime: '13:00' }],
+  ] });
+  const afternoon = await f.turn('afternoon-copy', '看看周六下午什么时候空，给我一句能发过去的话。');
+  assert.equal(afternoon.reply, '我 12/12（周六）13:30–18:00 有空，这个时间方便吗？');
+  const noon = await f.turn('noon-copy', '再看看周六12点到13点有空吗，写一句给对方。');
+  assert.equal(noon.reply, '我 12/12（周六）12:00–13:00 有空，这个时间方便吗？');
+  assert.deepEqual(f.events, []);
 });
 
 test('日历只读到一部分时不编造空档，也不写日程', async () => {

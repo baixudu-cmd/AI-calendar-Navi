@@ -198,20 +198,23 @@ export function resolveScheduleConfirmation(input: {
         if (pendingSchedule.suggestedForClarification && !canAcceptSuggestedSlot(input.sourceText, pendingSchedule))
             return { ok: false as const, message: "你想用刚才那个空档，还是定别的时间？" };
         if (pendingSchedule.options.length > 1) {
-            optionNumber = resolveScheduleOption((input.sourceText || ''), pendingSchedule);
-            if (optionNumber === undefined)
+            const selectedNumber = resolveScheduleOption(input.sourceText, pendingSchedule);
+            if (selectedNumber === undefined || optionNumber !== undefined && optionNumber !== selectedNumber)
                 return { ok: false as const, message: "你想选哪个？告诉我编号或开始时间就行。" };
-            if (input.action.optionNumber !== optionNumber && input.action.itemChanges?.length) {
-                return { ok: false as const, message: "我没核对清楚你要改的是哪个方案，先告诉我选第几个吧。" };
-            }
+            optionNumber = selectedNumber;
         }
         const changes = input.action.itemChanges || [];
-        if (changes.length && !/改|调|换|挪|移|备注|地点|提醒|加上|改成/.test(input.sourceText || '')) {
-            return { ok: false as const, message: "我还没核对清楚方案要改哪里，先保留原来的选项。" };
-        }
+        // 保留既有的提醒及硬约束修改门禁，口语同意只提交已展示方案。
+        const adjustsSettings = changes.some(change => change.reminderMinutes !== undefined || change.preferredStartTime !== undefined ||
+            change.preferredEndTime !== undefined || change.excludedWindows !== undefined || change.excludedWindowsEstimated !== undefined);
+        if (adjustsSettings && !/改|调|换|挪|移|备注|地点|提醒|加上|改成/.test(input.sourceText))
+            return { ok: false as const, message: "你想怎么改？我先保留原方案。" };
         const option = pendingSchedule.options.find(candidate => candidate.optionNumber === (optionNumber ?? pendingSchedule.options[0]?.optionNumber));
         for (const change of changes) {
             const item = option?.items.find(candidate => candidate.itemNumber === (change.itemNumber ?? 1));
+            if (item && (['title', 'location', 'notes'] as const).some(key => change[key] !== undefined &&
+                change[key] !== item[key] && (!change[key]?.trim() || !input.sourceText?.normalize('NFKC').includes(change[key]!.normalize('NFKC')))))
+                return { ok: false as const, message: "你想改成什么？我先保留原方案。" };
             if (change.date && item && change.date !== item.date)
                 return { ok: false as const, message: "你要换到哪天？我可以先重新查空档。" };
             if (change.startTime && item && change.startTime !== item.startTime && !supportsScheduleTimeChange(change.startTime, input.sourceText || '')) {

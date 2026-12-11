@@ -128,10 +128,13 @@ test('媒体按到达顺序串行执行，只排两条并移除取消的附件',
     text: '帮我记录', signal });
   const processing = submit(1);
   await started.promise;
+  const originalTimeout = AbortSignal.timeout;
+  const timer = t.mock.method(AbortSignal, 'timeout', ms => originalTimeout(ms));
   const cancelled = new AbortController();
   const second = submit(2, cancelled.signal);
   const third = submit(3);
   assert.match((await submit(4)).reply, /上一条附件/);
+  assert.deepEqual(timer.mock.calls.map(call => call.arguments[0]), [60_000, 60_000]);
   assert.deepEqual(loads, [1]);
   cancelled.abort();
   assert.equal((await second).ok, false);
@@ -194,7 +197,7 @@ test('图片转发有独立等待上限，云端超时和图片读不清使用�
     },
   });
   const result = await resolver({ text: '[图片]', mediaType: 'image/png', loadMedia: async () => png });
-  assert.equal(timer.mock.calls[0].arguments[0], 35_000);
+  assert.equal(timer.mock.calls[0].arguments[0], 45_000);
   assert.equal(result.ok, false);
   assert.match(result.reply, /识图服务刚才没及时回我/);
   assert.doesNotMatch(result.reply, /字没读清/);

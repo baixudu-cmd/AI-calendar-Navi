@@ -4,7 +4,7 @@ import { Agent, Runner, tool } from '@openai/agents';
 import { createGatewayModel, textTransport } from './gateway-model.mjs';
 import { prepareCoreAction } from '../core/legacy-loader.mjs';
 import {focusAllowsAction,focusInstructions} from '../core/focus.mjs';
-import { eligibleDayList, eligibleFastCreate, matchesFastCreate, recoverClockClarification } from './fast-create.mjs';
+import { recoverClockClarification } from './fast-create.mjs';
 import { decisionCoreInstructions, decisionScenarioInstructions } from './decision-instructions.mjs';
 import { isMobileTodoListRequest } from '../legacy/watchlist-pullback/mobile-list.js';
 import { MAX_SNOOZE_MINUTES, hasStandaloneShift, validatesSnoozeDuration } from '../legacy/agent-api/update-shift-source.js';
@@ -43,7 +43,9 @@ function actionDescription(modules, toolName) {
     'calendar.create_event': '只有原文或同一事项补充中有明确的开始钟点才选择。只有上午、下午、用时、提前量或到点提醒时，改用assistant.clarify并保留已知资料。',
     'calendar.create_and_clarify': '只用于同一请求的多个独立事项，至少一场有明确的开始钟点，可以提交；另一场缺信息。单场缺钟点时直接用 assistant.clarify。',
     'assistant.clarify': '会议缺开始钟点，已有活动、日期和宽泛时段时，仅问startTime；在createDraft中保留日期、preferredWindow、用时、地点及提醒。',
-    'calendar.delete_event': '用户说“那场会也取消吧”等明确承接上一轮唯一成功写入的日程时，target使用last_event并填confirmed:true，服务会回读核对。目标有歧义时，用原话提供的筛选条件交给服务确认。',
+    'calendar.delete_event': '明确要求取消某场日程时，用原话提供的筛选条件预览；指刚谈过的唯一一场可用last_event。这个工具不会直接删除。',
+    'calendar.confirm_delete': '只处理已经展示的删除预览。用户口语同意也可填confirmed:true；明确不删填false。犹豫、假设、问问题用discuss或clarify；更换删除范围要重新预览。',
+    'calendar.confirm_schedule': '只处理已经展示的空档方案。口语同意填confirmed:true；明确放弃填false；假设、比较或提问用discuss或clarify。改选另一时间时按原话续办或重新查空档。',
     'calendar.update_event': '明确补充、保留或清除已有某场内容属于更新，不要求先有活动草案。普通明确改期可直接用event_query交给执行器回读与继承时长，不必模型先inspect；新时间昼夜不明或变更依赖旧字段时先查事实。明确追加备注使用patch.appendNotes，只提供新增原文，由执行器回读后合并；patch.notes保留完整替换语义。只取消提醒时，patch只填提醒字段。全部关闭时用reminderMinutes:0和reminderAtStart:false。',
     'calendar.update_and_create_events': '一次交代已有事项的修改和新建。支持appendNotes、真实上下文引用和相对调整，由执行器逐步回读、合并和核对，不必为追加额外inspect。遇到歧义或未知结果时保留整组剩余交代；续接使用pendingCombinedOperations的recoveryId和必要target，不能重新提交整组或只处理单项后遗漏新建。',
     'assistant.manage_memory': '新增、修改或撤回日程习惯时先生成预览。历史和推测不能当已确认偏好。',
@@ -147,6 +149,7 @@ const KEEP_EVENT = /(?:不(?:要|必|用)?|别|先不|暂不)(?:再)?(?:取消|�
 const REMINDER_MENTION = /提醒|通知|闹钟|铃声|提示音/;
 const EVENT_FIELD_MENTION = /备注|描述|附件|地点|参会人|参与者|标题|时长/;
 const DELETE_EVENT_FIELD = /(?:删除|删掉|撤掉|取消|去掉|清空).{0,30}(?:的|里的|中的)(?:备注|描述|附件|地点|参会人|参与者|标题|时长)|(?:的|里的|中的)(?:备注|描述|附件|地点|参会人|参与者|标题|时长).{0,16}(?:删除|删掉|删了|撤掉|取消|去掉|清空)/;
+const DELETE_HYPOTHESIS = /(?:是否|是不是|如果|要是|万一|的话|吗$|么$|考虑|可能|想不想|要不要|应该)/;
 const ALL_DAY_DELETION = /(?:所有|全部|整天|全体|全都|清空).{0,12}(?:日程|安排|会议|活动|行程)|(?:日程|安排|会议|活动|行程).{0,14}(?:全部|全都|全删|全取消|清空)/;
 const REMINDER_TAIL = /(?:另外|同时|也|就|并|顺便)?(?:不用|不必|无需|不要|别)(?:再|给我|再给我)?(?:发|设)?(?:微信)?(?:提醒|通知|闹钟)(?:我|了|一下)?$/;
 const AFFIRM_DELETE = /^(?:(?:嗯|好|好的|对|对的|是|是的|可以|行|同意|确认|确定|ok)(?:的|了|吧)?|(?:好|可以|行|确认|确定)?(?:删吧|删掉吧|删了吧|删掉它|确认删除|确定删除|确认取消|取消吧)(?:(?:这|那)(?:个|场|次)(?:会|会议|日程)?)?)$/i;
@@ -169,7 +172,7 @@ function explicitDeletionClauses(clauses) {
   return clauses.map(clause => clause.replace(REMINDER_TAIL, '')).filter(clause =>
     STOP_EVENT.test(clause) && !KEEP_EVENT.test(clause) && !REMINDER_MENTION.test(clause)
     && !DELETE_EVENT_FIELD.test(clause)
-    && !/(?:是否|是不是|如果|要是|万一|的话|吗$|么$|考虑|可能|想不想|要不要|应该)/.test(clause));
+    && !DELETE_HYPOTHESIS.test(clause));
 }
 
 // 用户只授权停止提醒时，拒绝模型发起或确认会议删除，不代替模型猜会议对象。
@@ -184,8 +187,12 @@ function preservesMeetingOnReminderCancellation(clauses, deletionClauses) {
 // 只有最近发出的成功删除核对继续提供授权，旧的待删除状态不能接管其他对话的同意。
 function activeDeletePrompt(state) {
   const last = state.conversation_context?.turns?.at(-1);
-  return last?.status === 'complete' && ['request_delete_event', 'request_delete_events'].includes(last.actionType)
-    ? state.pending_delete : undefined;
+  const pending = state.pending_delete;
+  if (!pending || last?.status !== 'complete') return;
+  if (['request_delete_event', 'request_delete_events'].includes(last.actionType)) return pending;
+  if (last.actionType === 'undo_calendar_write' && !('items' in pending) &&
+      state.last_calendar_write?.status === 'awaiting_delete' &&
+      state.last_calendar_write.after.id === pending.eventId) return pending;
 }
 
 // 序号由原话提供，不能从模型参数倒推用户选的是哪一场。
@@ -196,41 +203,29 @@ function mentionedDeleteItem(text, itemNumber) {
     || text === String(itemNumber) || text === CHINESE_NUMBERS[itemNumber];
 }
 
-// 当前原话证实被删除的对象；只看到模型的confirmed属性不足以执行。
-function authorizesDirectDeletion(target, deletionClauses, state) {
-  if (!target) return false;
-  if (target.kind === 'event_query' && typeof target.title === 'string' && target.title.trim()) {
-    const title = target.title.normalize('NFKC').replace(/[ \t]/g, '');
-    // 场次名称能指认会议，但删该场的备注或参与者属于修改。
-    return deletionClauses.some(clause => clause.includes(title) && !EVENT_FIELD_MENTION.test(clause.replace(title, '')));
-  }
-  if (target.kind === 'recent_event_item' || target.kind === 'briefing_item') {
-    return deletionClauses.some(clause => mentionedDeleteItem(clause, target.itemNumber));
-  }
-  if (target.kind === 'last_event' && state.last_event) {
-    const title = state.last_event.title?.normalize('NFKC').replace(/[ \t]/g, '');
-    const activeIds = state.conversation_context?.turns?.at(-1)?.activeEventIds || [];
-    return deletionClauses.some(clause => !EVENT_FIELD_MENTION.test(title ? clause.replace(title, '') : clause)
-      && ((title && clause.includes(title))
-      || (activeIds.includes(state.last_event.eventId) && /刚才|刚刚|这场|这次/.test(clause))));
-  }
-  return false;
+// 对当前确实展示过的删除预览，模型可接受口语同意，但不能把疑问、否定或改字段当成同意。
+function confirmsPendingDeletion(source, pending, confirmed, itemNumbers) {
+  if (!pending || /[?？]/u.test(source)) return false;
+  const items = pending.items || [pending];
+  const clauses = actionClauses(source);
+  const instruction = clauses.map(clause => items.reduce((part, item) => {
+    const title = item.title?.normalize('NFKC').replace(/[ 	]/g, '');
+    return title ? part.replaceAll(title, '') : part;
+  }, clause));
+  if (instruction.some(clause => DELETE_HYPOTHESIS.test(clause))) return false;
+  if (!confirmed) return true;
+  if (instruction.some(clause => KEEP_EVENT.test(clause) || EVENT_FIELD_MENTION.test(clause) ||
+      KEEP_SELECTION.test(clause.replace(REMINDER_TAIL, '')))) return false;
+  const references = [...source.normalize('NFKC').matchAll(/第\s*[0-9零一二三四五六七八九十百两]+\s*(?:个|条|项|场|次)?/gu)];
+  const numbered = items.flatMap((_item, index) =>
+    clauses.some(clause => mentionedDeleteItem(clause, index + 1)) ? [index + 1] : []);
+  const bareNumber = /^(?:[0-9]+|[零一二三四五六七八九十百两]+)$/u.test(clauses.join(''));
+  if (!itemNumbers?.length) return !pending.requireSelection && !references.length && !bareNumber;
+  return Array.isArray(pending.items) && references.length <= numbered.length &&
+    itemNumbers.length === numbered.length && itemNumbers.every(number => numbered.includes(number));
 }
 
-// 明确指向上一轮唯一写入的单次会议时，按同一日程继续；对象有分歧时沿用普通核对流程。
-function canDeleteActiveEvent(target, clauses, deletionClauses, state) {
-  const event = state.last_event, previous = state.conversation_context?.turns?.at(-1);
-  if (!event || event.recurringSeries || previous?.status !== 'complete' || previous.activeEventIds?.length !== 1 ||
-      previous.activeEventIds[0] !== event.eventId || clauses.length !== 1 || deletionClauses.length !== 1) return false;
-  const reference = '(?:(?:刚才|刚刚)(?:的)?)?(?:那|这)(?:场|次)(?:会|会议|日程|安排)?';
-  const verb = '(?:取消|删掉|删除|撤掉)';
-  if (!new RegExp('^(?:' + reference + '(?:也|就|先)?' + verb + '|(?:请|帮我)?' + verb + reference + ')(?:一下|了|吧)?$').test(deletionClauses[0])) return false;
-  if (target?.kind === 'last_event') return true;
-  return target?.kind === 'event_query' && target.title === event.title && (!target.date || target.date === event.date) &&
-    (!target.startTime || target.startTime === event.startTime) && !target.location && !target.range;
-}
-
-// 兼容用户用地点补选刚展示的同名日程，地点和当前候选均须唯一对应本轮原话。
+// 有重名场次时，用户用地点而非编号指定的，也必须与已展示预览唯一对应。
 function selectsPendingDeletion(target, clauses, pending) {
   if (target?.kind !== 'event_query' || !pending?.requireSelection || !target.location) return false;
   const mentionsLocation = clauses.some(clause => clause.includes(target.location) && !KEEP_EVENT.test(clause)
@@ -240,24 +235,8 @@ function selectsPendingDeletion(target, clauses, pending) {
   return mentionsLocation && matches.length === 1;
 }
 
-// 确认仅消费最近展示的删除项目；多项目选择还需原话给出对应序号。
-function confirmsPendingDeletion(clauses, deletionClauses, pending, itemNumbers) {
-  if (!pending || clauses.some(clause => KEEP_EVENT.test(clause))) return false;
-  const text = clauses.join('');
-  if (Array.isArray(itemNumbers) && itemNumbers.length) {
-    return Array.isArray(pending.items) && itemNumbers.every(number => pending.items[number - 1] &&
-      clauses.some(clause => !KEEP_SELECTION.test(clause) && mentionedDeleteItem(clause, number)
-        && (/^(?:\d+|[一二三四五六七八九十]+|第[0-9一二三四五六七八九十]+(?:个|项|条|场|次)?)$/.test(clause)
-          || /^(?:选|就|只删|删除|取消|删掉|确认|确定)/.test(clause))));
-  }
-  if (pending.requireSelection) return false;
-  return AFFIRM_DELETE.test(text) || deletionClauses.some(clause =>
-    (pending.title && clause.includes(pending.title) && !EVENT_FIELD_MENTION.test(clause.replace(pending.title, '')))
-    || /(?:确认|确定)(?:删除|取消|删掉)(?:这场|那场|这个|这条)?(?:会议|会|日程|安排)?$/.test(clause));
-}
-
 // 每轮创建独立SDK实例与预算，避免把其他用户或其他请求留在进程级Agent里。
-export function createAgentDecisionClient({ modules, complete, calendar, seedStore, memoryStore, reminderFollowUp, mode = 'auto', focus = {mode:'all',revision:0}, inputOrigin = { type: 'text', captureRequested: false }, limits = {}, modelRequest, onTrace = () => {}, signal, beforeRead = async () => {} }) {
+export function createAgentDecisionClient({ modules, complete, calendar, seedStore, memoryStore, reminderFollowUp, proactiveMemoryOffer, mode = 'auto', focus = {mode:'all',revision:0}, inputOrigin = { type: 'text', captureRequested: false }, limits = {}, modelRequest, onTrace = () => {}, signal, beforeRead = async () => {} }) {
   const completeInFocus = focus.mode === 'all' ? complete : (payload, options) => complete({
     ...payload, messages: [{ role: 'system', content: focusInstructions(focus) }, ...payload.messages],
   }, options);
@@ -271,6 +250,9 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       const controller = AbortSignal.timeout(limits.timeoutMs || 120000), turnSignal = signal ? AbortSignal.any([signal, controller]) : controller;
       const maxCalls = limits.maxModelCalls || 6;
       const context = modules.prompt.buildModelDecisionContext(request);
+      if (proactiveMemoryOffer && context.state.pending_memory?.id === proactiveMemoryOffer.id) {
+        context.proactiveMemoryOffer = proactiveMemoryOffer;
+      }
       const undo = request.state.last_calendar_write;
       // 恢复字段只留在会话存储，模型只能选择撤回这一步。
       delete context.state.last_calendar_write;
@@ -343,10 +325,6 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       if (scenarioInstructions.length) context.scenarioInstructions = scenarioInstructions;
       const table = hasAvailabilityTable(request.text);
       const planActive = Boolean(context.state?.pending_plan);
-      // 保留短句的原文核对，模型仍收到同一套日常工具，由它判断要做什么。
-      const checksSingleTurn = mode !== 'thinking' && !compound.length && !availabilityDraft && !copyRequest && !reuseRequest && maxCalls > 1;
-      const obviousCreate = checksSingleTurn && eligibleFastCreate(context, inputOrigin, focus, true);
-      const obviousDay = checksSingleTurn && !obviousCreate && eligibleDayList(context, inputOrigin, focus);
       const decisionMode = mode === 'auto' ? planActive || table ? 'thinking' : 'fast' : mode;
       const model = createGatewayModel({complete, model:'navi-' + decisionMode, fallbackModel:decisionMode === 'fast' ? 'navi-thinking' : undefined,
         maxCalls, signal:turnSignal, onCall:onTrace, reasoningEffort: modelRequest?.reasoningEffort});
@@ -380,30 +358,13 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
           return reject(toolName,'INCOMPLETE_CONTINUATION','请按未办步骤的编号和各自的时间续接。先前已办的场次不再提交。');
         if (compound.length && !modules.api.compoundCoverage(compound,toolName,parameters))
           return reject(toolName,'INCOMPLETE_REQUEST','所选动作只覆盖了部分交代。请逐项核对，已有日程的修改和独立新建可使用 calendar.update_and_create_events。还有待补时间时请指明哪一项缺什么。');
-        if (model.calls() === 1 && toolName === 'calendar.create_event' && obviousCreate &&
-            !matchesFastCreate(parameters, obviousCreate, context, modules.tool.hasStartTimeEvidence)) {
-          return reject(toolName, 'QUICK_ACTION_UNVERIFIED', '请按原话核对单场安排的日期、钟点、标题和地点。');
+        if (toolName === 'calendar.confirm_delete' &&
+            !confirmsPendingDeletion(request.text, pendingDelete, parameters.confirmed, parameters.itemNumbers)) {
+          return reject(toolName, 'DELETE_CONFIRMATION_UNVERIFIED', '请只在用户同意删除刚展示的场次时确认。询问、假设或修改其他内容请用对应的动作。');
         }
-        if (model.calls() === 1 && toolName === 'calendar.list_events' && obviousDay &&
-            (parameters.date !== obviousDay || Object.keys(parameters).length !== 1)) {
-          return reject(toolName, 'QUICK_ACTION_UNVERIFIED', '如果只查某天的全部安排，请核对日期，仅提供 date。');
-        }
-        if (toolName === 'calendar.confirm_delete' && parameters.confirmed === true
-            && !confirmsPendingDeletion(clauses, deletionClauses, pendingDelete, parameters.itemNumbers)) {
-          return reject(toolName, 'DELETE_CONFIRMATION_UNVERIFIED', '这条消息没有明确确认上一轮展示的待删除日程。请按本轮实际要求处理；删除对象仍不清楚时请追问。');
-        }
-        if (toolName === 'calendar.delete_event' && parameters.target?.kind === 'last_event' && request.state.last_event?.reminderContext) {
-          if (!deletionClauses.length) return reject(toolName, 'DELETE_NOT_REQUESTED', '本轮原话没有要求取消会议。');
-          parameters.confirmed = false;
-        } else if (toolName === 'calendar.delete_event' && parameters.confirmed !== false && !/[?？]/.test(request.text) &&
-            canDeleteActiveEvent(parameters.target, clauses, deletionClauses, request.state)) {
-          parameters.target = { kind: 'last_event' };
-          parameters.confirmed = true;
-        } else if (toolName === 'calendar.delete_event' && !authorizesDirectDeletion(parameters.target, deletionClauses, request.state)
-            && !selectsPendingDeletion(parameters.target, clauses, pendingDelete)) {
-          if (!deletionClauses.length) return reject(toolName, 'DELETE_NOT_REQUESTED', '本轮原话没有授权删除日程，请按实际意图处理或追问。');
-          // 明确有取消动作但尚未核对用户指的是哪场，只能先展示候选并等待确认。
-          parameters.confirmed = false;
+        if (toolName === 'calendar.delete_event' && !deletionClauses.length &&
+            !selectsPendingDeletion(parameters.target, clauses, pendingDelete)) {
+          return reject(toolName, 'DELETE_NOT_REQUESTED', '本轮原话没有授权删除日程，请按实际意图处理或追问。');
         }
         if (toolName === 'calendar.delete_events' && !deletionClauses.some(clause => ALL_DAY_DELETION.test(clause))) {
           return reject(toolName, 'DELETE_NOT_REQUESTED', '本轮原话没有授权清空该日期范围的日程。若用户只取消一场，请使用单场工具；范围不清楚时请追问。');

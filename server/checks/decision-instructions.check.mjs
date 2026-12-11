@@ -8,7 +8,7 @@ import { loadLegacyCore } from '../next/core/legacy-loader.mjs';
 
 test('只加载当前请求用到的规则', () => {
   const generic = decisionInstructions({ state: {}, inputOrigin: { type: 'text' } });
-  assert.match(generic, /单场删除必须有本轮明确授权/);
+  assert.match(generic, /删除日程要先预览/);
   for (const rule of [/按当前方案的编号/, /已确认简称只取/, /图片有附言/, /用 pendingCombinedOperations/, /补充时只续原对象/]) {
     assert.doesNotMatch(generic, rule);
   }

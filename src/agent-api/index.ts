@@ -591,23 +591,28 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
         return { ok: true, reply: buildActionReply(loopResult.action, undefined, { contextual, natural: contextual, now: input.now, timezone: input.timezone, presentation: input.presentation }), actionType: "clarify", requestId };
     }
     if (loopResult.action.type === "request_delete_event") {
-    const pendingDelete = await resolvePendingDelete(loopResult.action, input.state, input.calendar,{now:input.now,timezone:input.timezone});
+    const wechat = input.presentation === 'wechat';
+    const pendingDelete = await resolvePendingDelete(loopResult.action, input.state, input.calendar, { now: input.now, timezone: input.timezone }, wechat);
     if (!pendingDelete.ok) {
       return { ok: false, reply: `没有成功：${pendingDelete.message}`, actionType: "request_delete_event", requestId };
     }
     input.state.update({ pending_delete: pendingDelete.pendingDelete });
-    if(pendingDelete.canCommit){const done=await executeDeleteConfirmation(true,input.state,input.calendar,input.wechatReminderStore);return {...done,actionType:"confirm_delete",requestId};}
+    if (!wechat && pendingDelete.canCommit) {const done=await executeDeleteConfirmation(true,input.state,input.calendar,input.wechatReminderStore);return {...done,actionType:"confirm_delete",requestId};}
     if (pendingDelete.pendingDelete.source === "event_query" && "items" in pendingDelete.pendingDelete) {
       return {
         ok: true,
-        reply: `匹配到多个日程：\n${formatPendingDeleteItemsForReply(pendingDelete.pendingDelete.items)}\n请回复要删除第几个；不删可回复取消或算了。`,
+        reply: wechat
+          ? `我找到了这几场\n${formatPendingDeleteItemsForReply(pendingDelete.pendingDelete.items)}\n你想删哪一场？`
+          : `匹配到多个日程：\n${formatPendingDeleteItemsForReply(pendingDelete.pendingDelete.items)}\n请回复要删除第几个；不删可回复取消或算了。`,
         actionType: "request_delete_event",
         requestId,
       };
     }
     return {
       ok: true,
-      reply: `确认删除：\n${formatPendingDeleteForReply(pendingDelete.pendingDelete)}\n要删请确认；不删可以说取消。`,
+      reply: wechat
+        ? `要删掉这场日程吗？\n${formatPendingDeleteForReply(pendingDelete.pendingDelete)}`
+        : `确认删除：\n${formatPendingDeleteForReply(pendingDelete.pendingDelete)}\n要删请确认；不删可以说取消。`,
       actionType: "request_delete_event",
       requestId,
     };
@@ -620,7 +625,9 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     input.state.update({ pending_delete: pendingDelete.pendingDelete });
     return {
       ok: true,
-      reply: `确认删除以下 ${pendingDelete.pendingDelete.eventIds.length} 个日程：\n${formatPendingDeleteItemsForReply(pendingDelete.pendingDelete.items)}\n要删可以回复 OK 或确认；不删可回复取消或算了。`,
+      reply: input.presentation === 'wechat'
+        ? `要删掉这 ${pendingDelete.pendingDelete.eventIds.length} 场吗？\n${formatPendingDeleteItemsForReply(pendingDelete.pendingDelete.items)}`
+        : `确认删除以下 ${pendingDelete.pendingDelete.eventIds.length} 个日程：\n${formatPendingDeleteItemsForReply(pendingDelete.pendingDelete.items)}\n要删可以回复 OK 或确认；不删可回复取消或算了。`,
       actionType: "request_delete_events",
       requestId,
     };
@@ -634,6 +641,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
       input.calendar,
       input.wechatReminderStore,
       loopResult.action.itemNumbers,
+      input.presentation === "wechat",
     );
     return { ...confirmation, actionType: "confirm_delete", requestId };
   }
@@ -1134,7 +1142,7 @@ async function executeCalendarAgentAction(input: {
         conflicts: createConflicts.conflicts,
       },
     });
-        return { ok: true, reply: buildConflictReply(createConflicts.conflicts, normalizedAction), actionType: "create_conflict", requestId: input.requestId };
+        return { ok: true, reply: buildConflictReply(createConflicts.conflicts, normalizedAction, input.input.presentation), actionType: "create_conflict", requestId: input.requestId };
     }
     if(executableAction.adjustmentCandidate&&executableAction.expectedUpdate){
     markBusinessResolutionUncertain({state:input.input.state,candidate:executableAction.adjustmentCandidate,expected:executableAction.expectedUpdate,now:input.input.now});
@@ -1271,13 +1279,13 @@ async function executePendingConflictControl(input: {
         ...(createdEvents.length > 0 ? { createdEvents } : {}),
     };
 }
-function buildConflictReply(conflicts: PendingConflictState["conflicts"], action?: CalendarAction): string {
+function buildConflictReply(conflicts: PendingConflictState["conflicts"], action?: CalendarAction, presentation?: CalendarAgentRequest["presentation"]): string {
   const lines = conflicts.map((conflict, index) => formatCalendarEventLine({ id: conflict.existingEventId || "", title: conflict.title, start: conflict.start }, index + 1));
   const requestedLines = action ? formatRequestedCreateItems(action) : "";
   return [
     `这个时间已有日程：\n${lines.join("\n")}`,
     requestedLines,
-    "如仍要创建，回复 OK 或确认都可以；不创建可回复取消或算了。",
+    presentation === "wechat" ? "要照这个时间加进去吗？" : "如仍要创建，回复 OK 或确认都可以；不创建可回复取消或算了。",
   ]
     .filter(Boolean)
     .join("\n");

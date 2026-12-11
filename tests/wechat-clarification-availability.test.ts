@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { handleCalendarAgentRequest } from '../src/agent-api/index.js';
 import { createShortTermStateStore } from '../src/state/index.js';
 import { calendarFreeWindows } from '../src/scheduler/free-windows.js';
+import type { ConfirmedBusinessMemory, ConfirmedMemoryStore } from '../src/confirmed-memory/index.js';
 import type { CalendarAction, EventDraft } from '../src/contract/index.js';
 import type { FeishuCalendarEvent } from '../src/calendar/feishu/types.js';
 
@@ -10,7 +11,7 @@ const now = '2026-12-11T10:00:00+08:00';
 const date = '2026-12-12';
 
 // 使用内存日历模拟供应商的真实创建成功字段。
-function fixture() {
+function fixture(memory?: ConfirmedBusinessMemory) {
   const events: FeishuCalendarEvent[] = [
     { id: 'first', title: '出品核对', start: date + ' 12:00', end: date + ' 15:00' },
     { id: 'second', title: '取样', start: date + ' 16:30', end: date + ' 18:00' },
@@ -31,8 +32,13 @@ function fixture() {
     createDraft: { title: '和林珂确认样品', date, preferredWindow: 'afternoon', durationMinutes: 45, location: '材料室', notes: '带上比对表' },
   }).mockResolvedValue({ type: 'confirm_schedule', confirmed: true });
   const state = createShortTermStateStore();
+  const confirmedMemoryStore: ConfirmedMemoryStore | undefined = memory && {
+    load: async () => ({ version: 1, updatedAt: now, entries: [{ id: 'habit-midday', memory, status: 'active', confirmedAt: now, revision: 1 }] }),
+    commit: async () => { throw Error('不写入确认记忆'); },
+  };
   const send = (messageId: string, text: string) => handleCalendarAgentRequest({
     now, timezone: 'Asia/Shanghai', presentation: 'wechat', state, calendar, text, messageId, decisionClient: { decide: decision },
+    confirmedMemoryStore,
   });
   return { state, events, calendar, decision, send };
 }
@@ -63,6 +69,22 @@ describe('微信追问直接附可用时间', () => {
     const reply = await send('two', '行');
     expect(reply).toMatchObject({ ok: false, actionType: 'confirm_schedule' });
     expect(reply.reply).toContain('刚多了一项安排');
+    expect(calendar.createEvent).not.toHaveBeenCalled();
+  });
+
+  it('泛指下午时从 13:30 开始建议', async () => {
+    const { calendar, send } = fixture();
+    calendar.listEvents.mockResolvedValueOnce({ ok: true, data: [], complete: true });
+    const result = await send('one', '明天下午跟林珂聊聊样品');
+    expect(result.reply).toBe('明天下午 13:30–18:00 空着，就定 13:30 吗？');
+    expect(calendar.createEvent).not.toHaveBeenCalled();
+  });
+
+  it('对应联系人的已确认午间时间可以提前建议', async () => {
+    const { calendar, send } = fixture({ kind: 'time_boundary', scope: 'meetings', subject: '林珂', earliestStart: '12:30', latestEnd: '13:30' });
+    calendar.listEvents.mockResolvedValueOnce({ ok: true, data: [], complete: true });
+    const result = await send('one', '明天下午跟林珂聊聊样品');
+    expect(result.reply).toBe('明天下午 12:30–13:30 空着，就定 12:30 吗？');
     expect(calendar.createEvent).not.toHaveBeenCalled();
   });
 

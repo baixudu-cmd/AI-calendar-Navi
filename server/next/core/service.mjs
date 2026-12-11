@@ -6,7 +6,7 @@ import { createAgentDecisionClient, isWechatBurstBoundary } from '../agent/runne
 import { restoreBindings, recoveryTarget, targetForAction, updateBindings } from './targets.mjs';
 import { effectiveSessionState } from './session.mjs';
 import { resolveEveningTodoReview } from './evening-todo-review.mjs';
-import { resolveProactiveMemoryOffer } from './memory-offers.mjs';
+import { assertProactiveMemoryOffer, closeProactiveMemoryOffer, resolveProactiveMemoryOffer, stateWithProactiveMemoryOffer } from './memory-offers.mjs';
 import { loadQueue, readQueue, enqueueTurn, shiftTurns, breakWechatBurst } from './queue.mjs';
 import { completeWechatFollowers, silentWechatResult, wechatBurst, wechatBurstBinding } from './wechat-burst.mjs';
 import { createTurnTiming } from './timing.mjs';
@@ -142,6 +142,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
     const { generation, now } = reserved, { scope, conversationId } = input;
     timing.queueWait(reserved.acceptedAt, now);
     let result, state, target, session, focusControl, focus, focusBlocked = false, focusSelectionRejected = false, focusBlockedOperation, businessStarted = false, modelUnavailable = false;
+    let memoryOffer, memoryOfferDecision;
     const sessionId = 'session_' + key(conversationId);
     try {
       await assertLease(scope, generation, input.authorization, true);
@@ -160,15 +161,19 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         if (Number.isFinite(shownAt) && shownAt <= Date.parse(reserved.acceptedAt) &&
             (!Number.isFinite(manualShownAt) || shownAt > manualShownAt)) state.update({ todo_list_view: proactiveView });
       }
-      // “记住”只承接真实送达且仍有效的晚报习惯确认。
-      const memoryOffer = await resolveProactiveMemoryOffer({ repository, scope, sessionId, input,
-        state: state.snapshot(), acceptedAt: reserved.acceptedAt });
-      if (memoryOffer) state.update({ pending_memory: memoryOffer.pending });
       const originalState = state.snapshot(), bindings = restoreBindings(session?.data, originalState);
       const reminder = await recentSentReminder(repository, scope, input, originalState, reserved.acceptedAt);
       const review = !reminder && input.authorization?.kind === 'wechat'
         ? await resolveEveningTodoReview(repository, scope, sessionId, originalState, reserved.acceptedAt) : undefined;
-      const conversationState = stateWithReminder(review ? stateWithEveningReview(state, review) : state, reminder);
+      // 晚报是另一条已送达的消息，只有没有更新的话题时，简短答复才能单独承接这条建议。
+      const memoryOfferSource = { sessionId, input, acceptedAt: reserved.acceptedAt };
+      memoryOffer = await resolveProactiveMemoryOffer({ repository, scope, state: originalState, ...memoryOfferSource, now });
+      const proactiveMemoryOffer = memoryOffer && {
+        id: memoryOffer.pending.id, window: memoryOffer.pending.memory.window, sentAt: new Date(memoryOffer.sentAt).toISOString(),
+        directReply: !(session?.data.savedAt >= memoryOffer.sentAt || reminder?.sentAt >= memoryOffer.sentAt || review),
+      };
+      const offerState = stateWithProactiveMemoryOffer(state, memoryOffer);
+      const conversationState = stateWithReminder(review ? stateWithEveningReview(offerState, review) : offerState, reminder);
       target = await calendarDirectory.getDefaultTarget(scope);
       if (!target) throw Object.assign(Error('先连接日历，选一下新日程要记到哪里。'), { code: 'CALENDAR_REQUIRED' });
       const defaultTarget = target, recovery = recoveryTarget(originalState, bindings), adapters = new Map();
@@ -205,7 +210,12 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         if (reminder?.todo) return scheduleTodoSnooze({ repository, scope, modules, reminder, minutes, clock, guardTransaction, enabled: todoRemindersEnabled });
         return scheduleSnooze({ repository, scope, reminder, minutes, clock, guardTransaction, verify: verifyReminder });
       };
-      const stores = createCoreStores({ modules, repository, scope, guardTransaction, clock, timezone: defaultTarget.timezone || 'Asia/Shanghai', todoRemindersEnabled, measure: timing.measure }), memoryStore = createCoreMemoryStore({ modules, repository, scope, guardTransaction });
+      const stores = createCoreStores({ modules, repository, scope, guardTransaction, clock, timezone: defaultTarget.timezone || 'Asia/Shanghai', todoRemindersEnabled, measure: timing.measure });
+      const memoryStore = createCoreMemoryStore({ modules, repository, scope, guardTransaction: async tx => {
+        await guardTransaction(tx);
+        if (memoryOfferDecision === true)
+          await assertProactiveMemoryOffer(tx, { ...memoryOfferSource, offer: memoryOffer, now: clock() });
+      } });
       const save = async () => {
         return timing.measure('state.save', () => repository.transaction(scope, async tx => {
           await assertLeaseTx(tx, generation, true);
@@ -239,7 +249,7 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       const client = decisionFactory
         ? decisionFactory({ ...input, modules, calendar, ...stores, memoryStore, focus })
         : createAgentDecisionClient({ modules, complete: turnComplete, modelRequest: upstreamComplete?.modelRequest, calendar, seedStore: stores.seedStore, memoryStore, reminderFollowUp: reminder,
-            mode, focus, inputOrigin, onTrace, beforeRead: () => assertLease(scope, generation, input.authorization, true) });
+            proactiveMemoryOffer, mode, focus, inputOrigin, onTrace, beforeRead: () => assertLease(scope, generation, input.authorization, true) });
       for (const [method, phase] of [['replyToTurn', 'reply'], ['analyzeSchedule', 'analysis']]) if (typeof client[method] === 'function') {
         const call = client[method].bind(client); client[method] = (...args) => timing.measure(phase, () => call(...args));
       }
@@ -247,12 +257,14 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       if (decide) client.decide = async request => {
         // 前置核对限定原来源，新的模型交代再恢复个人当前默认日历。
         deciding = true; target = defaultTarget; reminderTarget = false;
-        const action = memoryOffer?.action || await timing.measure('decision', () => decide(request));
+        const action = await timing.measure('decision', () => decide(request));
         const metadata = modules.metadata?.getPreparedToolMetadata?.(action);
         if (action?.failureKind === 'unavailable') modelUnavailable = true;
         const scopedAction = reminder?.todo && action?.type === 'snooze_reminder' ? { type: 'manage_todos', operation: 'update' } : action;
         if(!focusAllowsAction(focus,scopedAction)){focusBlocked=true;return {type:'scope_decline'};}
         if(focusSelectionRejected){focusBlocked=true;return {type:'scope_decline'};}
+        if (memoryOffer && action?.type === 'confirm_memory' && action.confirmationRef === memoryOffer.confirmationRef)
+          memoryOfferDecision = action.confirmed;
         const singleReminderAction = ['request_delete_event', 'update_event'].includes(action?.type) && isReminderTarget(action.target, request.state, reminder, now);
         const combinedReminderAction = action?.type === 'update_and_create_events' && action.updates?.some(update => isReminderTarget(update.target, request.state, reminder, now));
         if ((singleReminderAction || combinedReminderAction) && !await verifyReminder()) {
@@ -312,8 +324,6 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
         const context=state.snapshot().conversation_context,last=context?.turns.at(-1);
         if(last?.id===input.messageId)state.update({conversation_context:{...context,turns:[...context.turns.slice(0,-1),{...last,assistantText:result.reply}]}});
       }
-      if (memoryOffer && state.snapshot().pending_memory?.id === memoryOffer.pending.id)
-        state.update({ pending_memory: undefined });
       await save();
       result = { ...json(result), status: 'complete', messageId: input.messageId, conversationId };
       }
@@ -326,6 +336,8 @@ export function createNaviCore({ modules, repository, calendarDirectory, complet
       if (current?.data.generation !== generation || lease?.data.generation !== generation) throw Error('本轮处理权已变化，未覆盖新结果');
       if(focusControl&&result.ok){await assertLeaseTx(tx,generation);const applied=await applyFocusCommand(tx,conversationId,focusControl,clock());result={...result,...applied};}
       const completedAt = clock();
+      if (memoryOffer && typeof memoryOfferDecision === 'boolean' && result.ok && result.actionType === 'confirm_memory')
+        await closeProactiveMemoryOffer(tx, sessionId, memoryOffer, memoryOfferDecision, completedAt);
       await tx.put('operations', turnKey, { ...current.data, status: result.status, result, completedAt }, { expectedRevision: current.revision });
       await completeWechatFollowers(tx, current, result, completedAt);
       await tx.put('messages', 'reply_' + turnKey, { role: 'assistant', conversationId, messageId: input.messageId, text: result.reply, at: clock(), status: result.status });

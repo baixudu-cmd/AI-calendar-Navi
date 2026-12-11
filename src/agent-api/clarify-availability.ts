@@ -6,14 +6,14 @@ import { calendarFreeWindows } from '../scheduler/free-windows.js';
 import { RANGE_PLAN_DEFAULTS } from '../scheduler/range-planner.js';
 import { naturalDateLabel, type CalendarEventFormatOptions } from '../reply/event-format.js';
 import type { PendingScheduleState } from '../state/index.js';
+import { availabilitySearchWindows } from './availability-message.js';
 import type { CalendarAgentRequest } from './types.js';
 import { localPlanningTime } from './range-planning.js';
 
 const DAY_WINDOWS = {
-  morning: ['09:00', '12:00'],
-  afternoon: ['12:00', '18:00'],
-  evening: ['18:00', '24:00'],
-  daytime: ['09:00', '18:00'],
+  morning: { startTime: '09:00', endTime: '12:00' },
+  evening: { startTime: '18:00', endTime: '24:00' },
+  daytime: { startTime: '09:00', endTime: '18:00' },
 } as const;
 
 // 只用原草案中已知的日期、地点、提醒和时长，查不到时保留原追问。
@@ -28,12 +28,15 @@ export async function suggestClarificationSlot(
   if (options.pending_schedule || options.pending_conflict || options.pending_delete || options.pending_plan || options.pending_memory ||
       options.pending_resolution || options.pending_image_draft ||
       options.conversation_context?.pending.some(item => item.id !== id)) return;
-  const [startTime, endTime] = DAY_WINDOWS[draft.preferredWindow || 'daytime'];
+  const bounds = draft.preferredWindow === 'afternoon'
+    ? availabilitySearchWindows({ preferredWindow: 'afternoon' }, input)[0]
+    : DAY_WINDOWS[draft.preferredWindow || 'daytime'];
+  if (!bounds) return;
   const durationMinutes = draft.durationMinutes ?? DEFAULT_EVENT_DURATION_MINUTES;
   const listed = await input.calendar.listEvents({ date: draft.date }).catch(() => undefined);
   if (!hasCompleteCalendarList(listed)) return;
   const windows = calendarFreeWindows(listed.data, {
-    date: draft.date, startTime, endTime, notBefore: draft.date === current.date ? current.startTime : undefined,
+    date: draft.date, ...bounds, notBefore: draft.date === current.date ? current.startTime : undefined,
     travelBufferMinutes: RANGE_PLAN_DEFAULTS.bufferMinutes,
   });
   const window = windows?.find(item => item.durationMinutes >= durationMinutes);

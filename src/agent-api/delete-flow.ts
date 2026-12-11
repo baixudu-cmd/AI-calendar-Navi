@@ -12,21 +12,65 @@ import type { WechatReminderStore } from "../wechat-reminder/index.js";
 import { synchronizeCalendarDeletion } from "./post-write.js";
 import { findEventsByStructuredQuery, parseEventStart,type TargetQueryClock } from "./event-query.js";
 
-// 明确单次删除也先建立候选并回读；只对唯一普通日程提供直接执行资格。
-export async function resolvePendingDelete(action:Extract<CalendarAction,{type:'request_delete_event'}>,state:ShortTermStateStore,calendar:CalendarAdapter,clock:TargetQueryClock={}):Promise<{ok:true;pendingDelete:PendingDeleteState;canCommit?:true}|{ok:false;message:string}>{
- const result=await resolvePendingDeleteCandidate(action,state,calendar,clock);
- if(!result.ok||action.confirmed!==true||'items' in result.pendingDelete||result.pendingDelete.recurringSeries)return result;
- const pending=result.pendingDelete;
- if(!pending.date||!pending.startTime)return result;
- let listed;try{listed=await calendar.listEvents({date:pending.date});}catch{return {ok:false,message:'暂时无法完整核对要删除的日程，本次没有删除。'};}
- if(!hasCompleteCalendarList(listed)||listed.data.some(event=>!event||typeof event.id!=='string'||!event.id||typeof event.title!=='string'||!event.title||!calendarEventInterval(event))||new Set(listed.data.map(event=>event.id)).size!==listed.data.length)return {ok:false,message:'暂时无法完整核对要删除的日程，本次没有删除。'};
- const matches=listed.data.filter(event=>event.id===pending.eventId);
- if(matches.length!==1)return {ok:false,message:'原日程已变化或无法唯一核对，本次没有删除，请重新查询。'};
- const event=matches[0],current=pendingDeleteItemFromCalendarEvent(event);
- if(current.title!==pending.title||current.date!==pending.date||current.startTime!==pending.startTime)return {ok:true,pendingDelete:{...current,source:pending.source}};
- if(event.recurrence)return {ok:true,pendingDelete:{...pending,recurringSeries:true}};
- return {ok:true,pendingDelete:{...current,source:pending.source,...(pending.itemNumber?{itemNumber:pending.itemNumber}:{})},canCommit:true};
+// 从历史引用找到的场次要回读。微信只返回预览，独立入口仍保留原来的单项执行资格。
+export async function resolvePendingDelete(
+  action: Extract<CalendarAction, { type: 'request_delete_event' }>,
+  state: ShortTermStateStore,
+  calendar: CalendarAdapter,
+  clock: TargetQueryClock = {},
+  previewOnly = false,
+): Promise<{ ok: true; pendingDelete: PendingDeleteState; canCommit?: true } | { ok: false; message: string }> {
+  const result = await resolvePendingDeleteCandidate(action, state, calendar, clock);
+  if (!result.ok || 'items' in result.pendingDelete) return result;
+  const pending = result.pendingDelete;
+  if (previewOnly ? pending.source === 'event_query' : action.confirmed !== true || pending.recurringSeries) return result;
+  if (!pending.date || !pending.startTime) {
+    return previewOnly ? { ok: false, message: '我还核对不到原来是哪一场。你可以发一下日程名和日期。' } : result;
+  }
+  const current = await readDeleteTargets(calendar, [pending]);
+  if (!current)
+    return { ok: false, message: '我现在没核对到原来的日程。你可以先查一下这天的安排。' };
+  const [item] = current;
+  const candidate = { ...item, source: pending.source, ...(pending.itemNumber ? { itemNumber: pending.itemNumber } : {}) };
+  return {
+    ok: true,
+    pendingDelete: candidate,
+    ...(!previewOnly && !item.recurringSeries && sameDeleteTarget(pending, item) ? { canCommit: true } : {}),
+  };
 }
+
+// 按预览涉及的日期回读，先核对完整性，再用供应商编号逐一定位。
+async function readDeleteTargets(calendar: CalendarAdapter, items: PendingDeleteItemState[]): Promise<PendingDeleteItemState[] | undefined> {
+  const dates = items.flatMap(item => item.date ? [item.date] : []).sort();
+  if (!dates.length || dates.length !== items.length) return;
+  const first = dates[0], last = dates[dates.length - 1];
+  let listed;
+  try {
+    listed = await calendar.listEvents(first === last ? { date: first } : { range: { startDate: first, endDate: last } });
+  } catch { return; }
+  if (!hasCompleteCalendarList(listed) || listed.data.some(event => !event || typeof event.id !== 'string' || !event.id ||
+      typeof event.title !== 'string' || !event.title || !calendarEventInterval(event)) ||
+      new Set(listed.data.map(event => event.id)).size !== listed.data.length) return;
+  const byId = new Map(listed.data.map(event => [event.id, event]));
+  const found = items.map(item => byId.get(item.eventId));
+  if (found.some(event => !event || event.readonly)) return;
+  return found.map(event => pendingDeleteItemFromCalendarEvent(event!));
+}
+
+// 确认时以预览中的日期、标题、时间、地点和重复范围为准，防止误删已改动的场次。
+function sameDeleteTarget(preview: PendingDeleteItemState, current: PendingDeleteItemState) {
+  return preview.title === current.title && preview.date === current.date && preview.startTime === current.startTime &&
+    (preview.location === undefined || preview.location === current.location) &&
+    (preview.endDate === undefined || preview.endDate === current.endDate && preview.endTime === current.endTime) &&
+    Boolean(preview.recurringSeries) === Boolean(current.recurringSeries);
+}
+
+// 预览之后如果真实场次变了，请用户重新看一遍，避免直接删掉已经改动的会。
+async function verifyDeletePreview(calendar: CalendarAdapter, items: PendingDeleteItemState[]) {
+  const actual = await readDeleteTargets(calendar, items);
+  return actual?.every((item, index) => sameDeleteTarget(items[index], item));
+}
+
 // 原引用和历史清单仅用于定位候选，不能直接证明当前日历状态。
 async function resolvePendingDeleteCandidate(
   action: Extract<CalendarAction, { type: "request_delete_event" }>,
@@ -141,6 +185,7 @@ export async function executeDeleteConfirmation(
   calendar: CalendarAdapter,
   wechatReminderStore: WechatReminderStore | undefined,
   itemNumbers: number[] = [],
+  verifyPreview = false,
 ): Promise<{ ok: boolean; reply: string; calendarChanged?: boolean; postWriteWarning?: string }> {
   const pendingDelete = state.snapshot().pending_delete;
   if (!pendingDelete) return { ok: false, reply: "没有成功：没有待确认的删除。" };
@@ -150,12 +195,14 @@ export async function executeDeleteConfirmation(
     return { ok: true, reply: "已取消删除。" };
   }
 
+  const changedReply = { ok: false, reply: '我没核对到刚才那场。你可以先查一下这天的安排，再告诉我删哪场。' };
   if (pendingDelete.source === "date_query" || "items" in pendingDelete) {
     if (pendingDelete.source === "event_query" && pendingDelete.requireSelection && itemNumbers.length === 0) {
       return { ok: false, reply: "没有成功：匹配到多个日程，请先回复要删除第几个。" };
     }
     const selection = selectPendingBatchDeleteItems(pendingDelete, itemNumbers);
     if (!selection.ok) return { ok: false, reply: `没有成功：${selection.message}` };
+    if (verifyPreview && !await verifyDeletePreview(calendar, selection.items)) return changedReply;
     const result = await deleteManyEvents(calendar, { eventIds: selection.eventIds, confirmed: true });
     if (!result.ok) {
       if ("partialDeletedEventIds" in result && result.partialDeletedEventIds.length > 0) {
@@ -181,6 +228,7 @@ export async function executeDeleteConfirmation(
     return { ok: false, reply: `没有成功：没有找到待删除列表里的第 ${itemNumbers[0]} 条。` };
   }
 
+  if (verifyPreview && !await verifyDeletePreview(calendar, [pendingDelete])) return changedReply;
   const result = await deleteEvent(calendar, { eventId: pendingDelete.eventId });
   if (!result.ok) return { ok: false, reply: formatDeleteExecutionFailure(result.message, formatPendingDeleteForReply(pendingDelete)) };
 

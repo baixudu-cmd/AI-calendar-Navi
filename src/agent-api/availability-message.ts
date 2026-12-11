@@ -6,16 +6,19 @@ import { localPlanningTime } from './range-planning.js';
 import type { CalendarAgentRequest } from './types.js';
 
 type Query = Extract<CalendarAction, { type: 'draft_availability_message' }>;
+type WindowQuery = Pick<Query, 'preferredWindow' | 'startTime' | 'endTime'>;
 type WindowName = NonNullable<Query['preferredWindow']>;
 type Window = { startTime: string; endTime: string };
+const middayStart = '12:00';
+const afternoonStart = '13:30';
 const windows: Record<WindowName, Window> = {
-  morning: { startTime: '09:00', endTime: '12:00' },
-  afternoon: { startTime: '12:00', endTime: '18:00' },
+  morning: { startTime: '09:00', endTime: middayStart },
+  afternoon: { startTime: afternoonStart, endTime: '18:00' },
   evening: { startTime: '18:00', endTime: '21:00' },
 };
 const defaultMeetingMinutes = 30;
 const travelBufferMinutes = 15;
-const dayLabel = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', month: 'numeric', day: 'numeric', weekday: 'short' });
+const weekdayLabel = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', weekday: 'short' });
 
 // 只在本轮明确提到对应对象时使用专属偏好，英文名称按完整词匹配。
 function subjectApplies(text: string, subject: string | undefined): boolean {
@@ -29,8 +32,8 @@ function subjectApplies(text: string, subject: string | undefined): boolean {
   return false;
 }
 
-// 这轮给出的明确时间优先。长期边界只约束用户没指定的一端。
-function searchWindows(query: Query, input: CalendarAgentRequest): Window[] {
+// 下午默认从午休后开始。本轮给出的钟点优先，其次才看已确认的午间边界。
+export function availabilitySearchWindows(query: WindowQuery, input: CalendarAgentRequest): Window[] {
   const text = input.text.normalize('NFKC').toLowerCase();
   const memories = input.secretaryContext?.confirmedMemory?.entries.map(entry => entry.memory).filter(memory =>
     memory.kind !== 'alias' && subjectApplies(text, memory.subject)) ?? [];
@@ -42,16 +45,27 @@ function searchWindows(query: Query, input: CalendarAgentRequest): Window[] {
     const weight = memory.subject ? 2 : 1;
     preferences.set(memory.window, (preferences.get(memory.window) ?? 0) + (memory.mode === 'prefer' ? weight : -weight));
   }
-  const requested = query.preferredWindow ? windows[query.preferredWindow] : undefined;
+  const first = query.startTime ?? earliest;
+  const last = query.endTime ?? latest;
+  const includesMidday = (first !== undefined && first >= middayStart && first < afternoonStart) ||
+    (last !== undefined && last > middayStart && last <= afternoonStart);
+  const periods = includesMidday ? { ...windows, afternoon: { ...windows.afternoon, startTime: middayStart } } : windows;
+  const requested = query.preferredWindow ? periods[query.preferredWindow] : undefined;
   const defaultEnd = (preferences.get('evening') ?? 0) > 0 ? '21:00' : '18:00';
   const startTime = query.startTime ?? [requested?.startTime || '09:00', earliest || '00:00'].sort().at(-1)!;
   const endTime = query.endTime ?? [requested?.endTime || defaultEnd, latest || '23:59'].sort()[0];
   if (startTime >= endTime) return [];
   if (requested || !preferences.size || query.startTime || query.endTime) return [{ startTime, endTime }];
-  return (Object.entries(windows) as [WindowName, Window][])
+  return (Object.entries(periods) as [WindowName, Window][])
     .sort(([left], [right]) => (preferences.get(right) ?? 0) - (preferences.get(left) ?? 0))
     .map(([, window]) => ({ startTime: window.startTime > startTime ? window.startTime : startTime, endTime: window.endTime < endTime ? window.endTime : endTime }))
     .filter(window => window.startTime < window.endTime);
+}
+
+// 日期和周几分别排，微信复制出去也能一眼看清时间。
+function formatDay(date: string): string {
+  const [, month, day] = date.split('-');
+  return `${Number(month)}/${Number(day)}（${weekdayLabel.format(new Date(date + 'T00:00:00Z'))}）`;
 }
 
 // 同一轮保留多个日期的选择，再补同一天的次选，防止一屏都是同一天。
@@ -69,7 +83,7 @@ export async function draftAvailabilityMessage(query: Query, input: CalendarAgen
   catch { return reply(false, '我没能核对日历时区。先确认一下你说的是哪个时区。'); }
   const days = query.dates.filter(date => date >= current.date);
   if (!days.length) return reply(false, '这几天已经过了。你想让我查接下来哪几天？');
-  const bounds = searchWindows(query, input);
+  const bounds = availabilitySearchWindows(query, input);
   if (!bounds.length) return reply(false, '按你给的时段排不开。你可以再给我一个时间范围。');
   let listed;
   try {
@@ -86,13 +100,13 @@ export async function draftAvailabilityMessage(query: Query, input: CalendarAgen
       if (!free) return reply(false, '有条日程的时间还没核清，暂时没法确定这段空档。');
       for (const slot of free) {
         if (slot.durationMinutes < (query.durationMinutes ?? defaultMeetingMinutes)) continue;
-        day.push(`${dayLabel.format(new Date(date + 'T00:00:00Z'))} ${slot.startTime}–${slot.endTime}`);
+        day.push(`${formatDay(date)}${slot.startTime}–${slot.endTime}`);
       }
     }
     byDay.push(day);
   }
   const choices = chooseOptions(byDay);
   if (!choices.length) return reply(true, '这几段我排不开，你看还方便约哪天？');
-  const question = choices.length === 1 ? '这个时间你方便吗？' : '你看哪个时间方便？';
-  return reply(true, `我${choices.join('、')}有空，${question}`);
+  const question = choices.length === 1 ? '这个时间方便吗？' : '你看哪个时间方便？';
+  return reply(true, `我 ${choices.join('、')} 有空，${question}`);
 }

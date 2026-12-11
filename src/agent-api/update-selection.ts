@@ -17,6 +17,7 @@ import { businessResolutionQuestion, contextCandidate, normalizeTimeAdjustment, 
 import { shiftFromSource } from './update-shift-source.js';
 import { hasStartTimeEvidence } from '../tool-contract/time-evidence.js';
 import { findEventsByStructuredQuery } from './event-query.js';
+import { canAcceptScheduleChoice } from './schedule-choice.js';
 
 const ordinals: Partial<Record<string, number>> ={first:1,second:2,third:3,fourth:4,fifth:5,sixth:6,seventh:7,eighth:8};
 const ordinal=String.raw`(?:first|second|third|fourth|fifth|sixth|seventh|eighth|[1-8](?:st|nd|rd|th))`;
@@ -146,6 +147,28 @@ function selectedCandidate(text: string, pending: PendingOrdinal): ContextEventC
     return same[position(named[1])-1];
 }
 
+// 模型选中的引用必须在刚展示的列表里，且原话的序号、名称、地点或钟点能唯一核对。
+function modelSelectedCandidate(action: CalendarAction, text: string, pending: PendingOrdinal): ContextEventCandidate | undefined {
+    if (action.type !== 'update_event' || action.target.kind !== 'context_event' ||
+        action.adjustment?.kind !== 'shift' || action.adjustment.minutes !== pending.shiftMinutes ||
+        Object.keys(action.patch).length || !canAcceptScheduleChoice(text) || changesChoice.test(text)) return;
+    const ref = action.target.ref;
+    const candidate = pending.candidates.find(item => item.ref === ref);
+    if (!candidate) return;
+    const ordinals = [...text.matchAll(/第\s*([1-8一二三四五六七八])\s*(?:场|次|个|项|条)/gu)]
+        .map(match => position(match[1]));
+    if (ordinals.some(number => number !== candidate.displayOrder)) return;
+    const matchedFields = pending.candidates.filter(item =>
+        [item.title, item.location].some(value => value && fold(value).length > 1 && text.includes(fold(value))));
+    if (matchedFields.length && !matchedFields.some(item => item.ref === ref)) return;
+    const times = [...text.matchAll(/(?:凌晨|清晨|早上|上午|中午|下午|晚上)?\s*(?:\d{1,2}:[0-5]\d|(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})点(?:半|一刻|三刻|(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})分?)?)/gu)];
+    const matchesTime = (item: ContextEventCandidate) => times.some(match =>
+        hasStartTimeEvidence({startTime:item.startTime.slice(0, 5),startTimeEvidence:match[0].trim()},text));
+    if (times.length && !matchesTime(candidate)) return;
+    if (ordinals.length || matchedFields.length === 1 || (times.length && pending.candidates.filter(matchesTime).length === 1))
+        return candidate;
+}
+
 // 同一话题继续展示已有候选。更新本轮展示时间，保留最初期限和已核实的改动幅度。
 function redisplayOrdinal(input: OrdinalInput, pending: PendingOrdinal): OrdinalResult {
     input.state.update({pending_resolution:{...pending,createdAt:input.now ?? pending.createdAt}});
@@ -216,14 +239,15 @@ export async function resolveOrdinalUpdate(action: CalendarAction, input: Ordina
     const normalized=fold(text).replace(/[。.!！]+$/u,'');
     const snapshot=input.state.snapshot(), pending=snapshot.pending_resolution;
     const usable=lastDisplayedOrdinal(snapshot,input.now);
-    const choice = usable && selectedCandidate(normalized, usable);
+    const choice = usable && (modelSelectedCandidate(action, normalized, usable) || selectedCandidate(normalized, usable));
     if (usable && choice) {
         const resolution = action.type === 'clarify' ? action.resolution : undefined;
         const sameOrder = action.type === 'clarify' && (!resolution || resolution.kind === 'target' &&
             resolution.candidateRefs.length === usable.candidateRefs.length &&
             usable.candidateRefs.every((ref, index) => ref === resolution.candidateRefs[index]));
         const sameShift=action.type==='update_event' && action.adjustment?.kind==='shift' &&
-            action.adjustment.minutes===usable.shiftMinutes && !Object.keys(action.patch).length;
+            action.adjustment.minutes===usable.shiftMinutes && !Object.keys(action.patch).length &&
+            (action.target.kind !== 'context_event' || action.target.ref === choice.ref);
         if (sameOrder || sameShift) return selectedShift(choice,usable);
         return redisplayOrdinal(input,usable);
     }

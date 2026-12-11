@@ -4,6 +4,7 @@ import { confirmationContext } from '../legacy/state/confirmation-context.js';
 import { normalizeBusinessMemory, normalizePendingMemory } from '../legacy/confirmed-memory/contracts.js';
 
 const DAY_MS = 86_400_000;
+const PREVIEW_MS = 600_000;
 const candidateId = 'memory-review-candidate';
 const lastOfferId = 'memory-review-last-offer';
 const windows = { morning: '上午', afternoon: '下午', evening: '晚上' };
@@ -78,7 +79,7 @@ async function availableOffer(get, at) {
   return { id: candidate.id, window: candidate.window };
 }
 
-// 晚报只提一个清楚的问题，并指明确认方式。
+// 晚报只提出针对当前会话的习惯建议。
 export async function prepareMemoryOffer(repository, scope, state, at) {
   if (hasPending(state)) return undefined;
   return availableOffer((...args) => repository.read(scope, ...args), at);
@@ -87,7 +88,7 @@ export async function prepareMemoryOffer(repository, scope, state, at) {
 // 把候选里的结构化时段翻成微信问题，不复述聊天中出现过的具体日程。
 export function memoryOfferMessage(offer) {
   const when = windows[offer.window];
-  return `最近有好几次，你把事情排到了${when}。以后给你排时间时，要不要优先看${when}？想记下这个习惯就回“记住”。`;
+  return `最近有好几次，你把事情排到了${when}。以后帮你找时间，要不要优先看${when}？`;
 }
 
 // 越过真正发送的边界才占用每周额度，发送结果未知时同样保留额度。
@@ -111,27 +112,61 @@ export async function rememberMemoryOffer(tx, sessionId, row) {
     bindingId: row.data.target.bindingId, epoch: row.data.target.epoch }, { expectedRevision: previous?.revision ?? 0 });
 }
 
-// 明确回复晚报约定的“记住”，核对回执后交给既有确认合同。
-export async function resolveProactiveMemoryOffer({ repository, scope, sessionId, input, state, acceptedAt }) {
-  if (input.authorization?.kind !== 'wechat' || input.text?.trim() !== '记住' || hasPending(state)) return undefined;
-  const at = Date.parse(acceptedAt);
-  if (!Number.isFinite(at)) return undefined;
+// 候选必须来自本会话真实送达的晚报，且原微信绑定仍有效。
+async function openDeliveredOffer(tx, { sessionId, input, acceptedAt, now }) {
+  const found = (await tx.get('core_memory_offers', sessionId))?.data;
+  const accepted = Date.parse(acceptedAt), at = Date.parse(now);
+  if (!Number.isFinite(accepted) || !Number.isFinite(at) || !found?.offer || found.closedAt !== undefined ||
+      found.bindingId !== input.authorization.id || !Number.isSafeInteger(found.sentAt) ||
+      found.sentAt > accepted || Math.max(accepted, at) >= found.sentAt + DAY_MS) return undefined;
+  const owner = (await tx.get('core_user', 'reminder_owner'))?.data;
+  if (owner?.mode !== 'candidate' || owner.epoch !== found.epoch || owner.route?.bindingId !== found.bindingId ||
+      hasConfirmedPlanningWindow(await tx.get('core_user', 'confirmed_memory'))) return undefined;
+  const delivery = (await tx.get('deliveries', found.deliveryId))?.data;
+  if (delivery?.status !== 'sent' || delivery.sentAt !== found.sentAt || delivery.target?.bindingId !== found.bindingId ||
+      delivery.target?.epoch !== found.epoch || delivery.payload?.mode !== 'evening' ||
+      delivery.payload.conversationId !== input.conversationId || delivery.payload.memoryOffer?.id !== found.offer.id ||
+      delivery.payload.memoryOffer?.window !== found.offer.window) return undefined;
+  return found;
+}
+
+// 只把有效建议投影到本轮，确认和拒绝由模型选择并带上该轮的准确引用。
+export async function resolveProactiveMemoryOffer({ repository, scope, sessionId, input, state, acceptedAt, now = acceptedAt }) {
+  if (input.authorization?.kind !== 'wechat' || input.inputMode === 'image_text' || hasPending(state)) return undefined;
   return repository.transaction(scope, async tx => {
-    const found = (await tx.get('core_memory_offers', sessionId))?.data;
-    if (!found?.offer || found.bindingId !== input.authorization.id || !Number.isSafeInteger(found.sentAt) ||
-        found.sentAt > at || at - found.sentAt > DAY_MS || state.conversation_context?.turns?.some(turn => Date.parse(turn.time) > found.sentAt)) return undefined;
-    const owner = (await tx.get('core_user', 'reminder_owner'))?.data;
-    if (owner?.mode !== 'candidate' || owner.epoch !== found.epoch || owner.route?.bindingId !== found.bindingId ||
-        hasConfirmedPlanningWindow(await tx.get('core_user', 'confirmed_memory'))) return undefined;
-    const delivery = (await tx.get('deliveries', found.deliveryId))?.data;
-    if (delivery?.status !== 'sent' || delivery.sentAt !== found.sentAt || delivery.target?.bindingId !== found.bindingId ||
-        delivery.target?.epoch !== found.epoch || delivery.payload?.mode !== 'evening' ||
-        delivery.payload.conversationId !== input.conversationId || delivery.payload.memoryOffer?.id !== found.offer.id ||
-        delivery.payload.memoryOffer?.window !== found.offer.window) return undefined;
+    const found = await openDeliveredOffer(tx, { sessionId, input, acceptedAt, now });
+    if (!found) return undefined;
     const memory = normalizeBusinessMemory({ kind: 'time_window', scope: 'planning', window: found.offer.window, mode: 'prefer' });
-    const pending = normalizePendingMemory({ id: found.offer.id, operation: 'save', memory, createdAt: acceptedAt, expiresAt: at + 600_000 });
+    const pending = normalizePendingMemory({ id: found.offer.id, operation: 'save', memory, createdAt: now,
+      expiresAt: Math.min(Date.parse(now) + PREVIEW_MS, found.sentAt + DAY_MS) });
     if (!pending) return undefined;
-    const target = confirmationContext({ pending_memory: pending }, acceptedAt).find(item => item.kind === 'memory');
-    return { pending, action: { type: 'confirm_memory', confirmed: true, confirmationRef: target.ref } };
+    const [target] = confirmationContext({ pending_memory: pending }, now);
+    return { pending, confirmationRef: target.ref, deliveryId: found.deliveryId, sentAt: found.sentAt };
   }, { readOnly: true });
+}
+
+// 预览不写入会话存储，内层流程仍可以创建自己的手动记忆预览。
+export function stateWithProactiveMemoryOffer(base, offer) {
+  if (!offer) return base;
+  let visible = true;
+  return {
+    ...base,
+    snapshot() { const state = base.snapshot(); return visible ? { ...state, pending_memory: offer.pending } : state; },
+    update(patch) { if (Object.hasOwn(patch, 'pending_memory')) visible = false; base.update(patch); },
+  };
+}
+
+// 写入长期记忆前在同一事务内再次核对发送来源和实际有效期。
+export async function assertProactiveMemoryOffer(tx, { sessionId, input, acceptedAt, now, offer }) {
+  const current = await openDeliveredOffer(tx, { sessionId, input, acceptedAt, now });
+  if (current?.deliveryId !== offer.deliveryId || Date.parse(now) >= offer.pending.expiresAt)
+    throw Error('待确认习惯已经变化或过期');
+}
+
+// 确认结果和关闭建议一起落账，拒绝之后重投也不能复活旧建议。
+export async function closeProactiveMemoryOffer(tx, sessionId, offer, confirmed, now) {
+  const current = await tx.get('core_memory_offers', sessionId);
+  if (current?.data.deliveryId !== offer.deliveryId || current.data.closedAt !== undefined) return;
+  await tx.put('core_memory_offers', sessionId, { ...current.data, closedAt: Date.parse(now), confirmed },
+    { expectedRevision: current.revision });
 }

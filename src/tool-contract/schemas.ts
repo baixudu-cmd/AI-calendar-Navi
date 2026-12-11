@@ -573,6 +573,16 @@ preferredWindow:{anyOf:[{type:"string",enum:["morning","afternoon","evening"]},{
 const combinedSchema = TOOL_SCHEMAS["calendar.update_and_create_events"];
 export const WECHAT_TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
   ...TOOL_SCHEMAS,
+  "calendar.delete_event": {
+    toolName: "calendar.delete_event",
+    description: "请求查看单个日程的删除预览，等用户下一条微信明确同意后，才可调用 calendar.confirm_delete。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["target"],
+      properties: { target: eventTargetParameters(false) },
+    },
+  },
   "calendar.update_and_create_events": {
     ...combinedSchema,
     description: "先修改已有日程，再创建新安排。旧组合待续时只传 recoveryId，可加 target 消歧，不会重做已完成部分。",

@@ -23,6 +23,7 @@ flowchart TD
 
 - Entry guards only handle operational checks such as empty input, duplicate messages, length limits, and runtime configuration.
 - The model is the only semantic decision layer.
+- Use the model and tool schemas for new intent handling. Use server-owned state to bind confirmations to the exact preview and check its age, identity, and scope. Use regular expressions for structured formats such as dates, times, durations, and meeting access details. Do not add phrase lists or patterns for deciding intent.
 - Tool contracts validate all model-selected actions before execution.
 - Calendar writes, updates, and deletions are performed only by the calendar API.
 - Schedule proposals, deletes, and conflict resolution require confirmation before final write actions.

@@ -26,7 +26,7 @@ function accessInfo(event) {
   const explicit = /(?:^|[\n，；,;])[^\S\r\n]*(?:入会密码|会议密码|Meeting Password|Passcode)[^\S\r\n]*[:：]?[^\S\r\n]*([a-z0-9_+.!@#-]{3,24})(?=[^\S\r\n]*(?:$|[\r\n，。；,;）)]))/iu;
   const generic = /(?:^|[\n，；,;])[^\S\r\n]*(?:密码|Password)[^\S\r\n]*[:：]?[^\S\r\n]*([a-z0-9_+.!@#-]{3,24})(?=[^\S\r\n]*(?:$|[\r\n，。；,;）)]))/iu;
   const code = notes.match(explicit)?.[1] || (link || MEETING_PLATFORM.test(`${event.location || ''}\n${notes}`) ? notes.match(generic)?.[1] : undefined);
-  return code ? `（密码 ${code}）` : link;
+  return [link, code && `（密码 ${code}）`].filter(Boolean).join('\n') || undefined;
 }
 
 // 比较实际名称，姓名只有已经确认的业务实体才能用于关联。
