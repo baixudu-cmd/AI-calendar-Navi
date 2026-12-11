@@ -1,3 +1,6 @@
 node_modules/
 .local/
 *.env
+
+# 未进入 Git 的微信日程模块由根目录编译生成。
+/next/legacy/

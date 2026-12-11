@@ -4,6 +4,7 @@ import {readContextEventCandidates} from "../state/business-resolution.js";
 import {hasCompleteCalendarList} from "../calendar/read-completeness.js";
 import {DIALOGUE_LIMITS} from "../dialogue/budget.js";
 import {calendarEventInterval} from "../calendar/time-interval.js";
+import { minuteClock } from "../calendar/zoned-time.js";
 import type { CalendarAdapter } from "../calendar/action-executor.js";
 import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
 import type { EventQueryReference } from "../contract/index.js";
@@ -62,7 +63,11 @@ function eventMatchesStructuredQuery(event: FeishuCalendarEvent, target: EventQu
   const parsed = parseEventStart(event.start);
   if (target.date && parsed.date !== target.date) return false;
   if (target.range && (!parsed.date || parsed.date < target.range.startDate || parsed.date > target.range.endDate)) return false;
-  if (target.startTime && parsed.startTime !== target.startTime) return false;
+  if (target.startTime !== undefined) {
+    // 旧草案可能保留零秒，同一分钟带实际秒数的场次仍需区分。
+    const requested = minuteClock(target.startTime);
+    if (!requested || !parsed.startTime || minuteClock(event.start.slice(11)) !== requested) return false;
+  }
   if (target.timeWindow && !timeBelongsToWindow(parsed.startTime, target.timeWindow)) return false;
   if (target.location && (typeof event.location!=='string'||normalizeMatchText(event.location)!==normalizeMatchText(target.location))) return false;
   if (target.title && !eventTitleMatchesStructuredTarget(event.title, target.title, Boolean(target.date || target.range), Boolean(target.startTime || target.timeWindow))) return false;

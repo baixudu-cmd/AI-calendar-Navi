@@ -1,9 +1,20 @@
 // 日程选择的共用字段合同，供业务归一化、模型参数校验和工具Schema使用。
-export type EventTargetSelection={location?:string;timeOrder?:'earliest'|'latest'};
+import { minuteClock } from "../calendar/zoned-time.js";
+
+export type EventTargetSelection = {
+  location?: string;
+  timeOrder?: "earliest" | "latest";
+  startTime?: string;
+};
 
 // 只接收明确地点和封闭顺序值，非法新字段不能被静默忽略后扩大匹配。
 export function normalizeEventTargetSelection(value:Record<string,unknown>):EventTargetSelection|null{
- const selection:EventTargetSelection={};
+ const selection: EventTargetSelection = {};
+ if (value.startTime !== undefined) {
+   const startTime = minuteClock(value.startTime);
+   if (!startTime) return null;
+   selection.startTime = startTime;
+ }
  if(value.location!==undefined){if(typeof value.location!=='string'||!value.location.trim()||value.location.length>2000||/[\u0000-\u001f\u007f]/.test(value.location))return null;selection.location=value.location.trim();}
  if(value.timeOrder!==undefined){if(value.timeOrder!=='earliest'&&value.timeOrder!=='latest')return null;selection.timeOrder=value.timeOrder;}
  return selection;

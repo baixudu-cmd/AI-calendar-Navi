@@ -8,7 +8,8 @@
   },
   "scripts": {
     "start": "node start.mjs",
-    "test": "node --test checks/*.check.mjs *.check.mjs chatgpt/*.check.mjs workspace-v2/*.check.mjs openclaw-weixin/*.check.mjs next/deployment/*.check.mjs"
+    "test": "node --test checks/*.check.mjs *.check.mjs chatgpt/*.check.mjs workspace-v2/*.check.mjs openclaw-weixin/*.check.mjs next/deployment/*.check.mjs",
+    "pretest": "npm --prefix .. run build:runtime"
   },
   "dependencies": {
     "@openai/agents": "0.21.0",

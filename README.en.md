@@ -108,7 +108,7 @@ npm test
 npm run typecheck
 ```
 
-The WeChat service has its own package. Run `npm --prefix server ci` and `npm --prefix server test` from the repository root.
+From the repository root, run `npm ci` to install the build dependencies, then run `npm --prefix server ci` and `npm --prefix server test`. The server tests build the shared runtime from `src/` first.
 
 ## Publishing
 

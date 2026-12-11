@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-在微信里使用 Navi，请从 [微信服务端](server/README.md) 开始。当前的对话处理、日历读写和提醒都在 [server/next](server/next/)。[src/](src/) 保留单独运行的 TypeScript 应用，使用自己的构建和测试。
+微信服务与独立应用逐步共用 [src/](src/) 的日历业务代码。微信接入、消息队列和运行配置见 [微信服务端](server/README.md)。
 
 [![Tests](https://img.shields.io/badge/tests-run%20locally-blue)](#测试)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue)](https://www.typescriptlang.org/)
@@ -109,7 +109,7 @@ npm test
 npm run typecheck
 ```
 
-微信服务端单独安装和测试。在项目根目录运行 `npm --prefix server ci` 和 `npm --prefix server test`。
+在项目根目录运行 `npm ci` 安装编译依赖，再运行 `npm --prefix server ci` 和 `npm --prefix server test`。微信服务的测试会先从 `src/` 生成共用模块。
 
 ## 发布到 GitHub
 

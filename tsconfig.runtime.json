@@ -3,7 +3,8 @@
   "compilerOptions": {
     "rootDir": "src",
     "outDir": "dist/runtime",
-    "types": ["node"]
+    "types": ["node"],
+    "noEmitOnError": true
   },
   "include": ["src/**/*.ts"],
   "exclude": ["tests", "dist", "node_modules"]

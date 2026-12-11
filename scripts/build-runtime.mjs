@@ -1,22 +1,62 @@
-// 将当前 TypeScript 源码预先转为 JavaScript，生产入口不再常驻编译器；供部署脚本调用。
-import fs from 'node:fs';
+// 将 src 中的业务模块编译一次，供独立应用和微信服务使用。
+import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-// 收集源码，保持目录结构和原有模块引用。
-function sources(directory) {
-  return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const filename = path.join(directory, entry.name);
-    return entry.isDirectory() ? sources(filename) : filename.endsWith('.ts') ? [filename] : [];
-  });
+const root = fileURLToPath(new URL('../', import.meta.url));
+const runtime = path.join(root, 'dist', 'runtime');
+const wechatRuntime = path.join(root, 'server', 'next', 'legacy');
+const require = createRequire(import.meta.url);
+
+// 清单只列出已共用的业务模块，其余服务端代码继续按原路径运行。
+function sharedModules() {
+  const filename = new URL('navi-shared-modules.json', import.meta.url);
+  const entries = JSON.parse(readFileSync(filename, 'utf8'));
+  const modulePath = /^(?:[a-z0-9][a-z0-9-]*\/)*[a-z0-9][a-z0-9-]*\.js$/u;
+  if (!Array.isArray(entries) || !entries.length ||
+      entries.some(entry => typeof entry !== 'string' || !modulePath.test(entry)) ||
+      new Set(entries).size !== entries.length) {
+    throw new Error('Navi 共享模块清单含有无效路径或重复模块。');
+  }
+  return entries;
 }
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const result = spawnSync(path.join(root, 'node_modules/.bin/esbuild'), [
-  ...sources(path.join(root, 'src')), '--outdir=runtime-js', '--outbase=src',
-  '--platform=node', '--format=esm', '--target=node20', '--log-level=warning',
-], { cwd: root, stdio: 'inherit' });
-if (result.error) throw result.error;
-if (result.status !== 0) throw new Error('运行文件编译失败，不能切换生产入口');
-console.log('运行文件已生成；源码更新后部署前需重新执行本脚本。');
+// 从本次编译清单确认共享模块全部存在，编译失败时不改微信运行目录。
+function buildRuntime() {
+  const shared = sharedModules();
+  const compiler = require.resolve('typescript/bin/tsc');
+  const result = spawnSync(process.execPath, [
+    compiler, '--project', 'tsconfig.runtime.json', '--listEmittedFiles', '--pretty', 'false',
+  ], { cwd: root, encoding: 'utf8' });
+  if (result.error) throw result.error;
+  if (result.stderr) process.stderr.write(result.stderr);
+
+  const emitted = new Set();
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (line.startsWith('TSFILE: ')) {
+      emitted.add(path.resolve(root, line.slice('TSFILE: '.length)));
+    } else if (line) {
+      console.error(line);
+    }
+  }
+  if (result.status !== 0) {
+    throw new Error('Navi 运行文件编译失败。微信服务仍使用上次构建产物。');
+  }
+
+  for (const relative of shared) {
+    if (!emitted.has(path.join(runtime, relative))) {
+      throw new Error('Navi 共享模块未在本次生成：' + relative);
+    }
+  }
+  for (const relative of shared) {
+    const source = path.join(runtime, relative);
+    const destination = path.join(wechatRuntime, relative);
+    mkdirSync(path.dirname(destination), { recursive: true });
+    copyFileSync(source, destination);
+  }
+  console.log('Navi 构建完成，独立应用和微信服务共享 ' + shared.length + ' 个模块。');
+}
+
+buildRuntime();

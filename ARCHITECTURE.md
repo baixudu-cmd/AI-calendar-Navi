@@ -1,6 +1,6 @@
 # Architecture
 
-The standalone TypeScript application uses model-selected tools. The model interprets a request once and selects a structured tool; deterministic modules validate and execute the action.
+Navi uses model-selected tools. The model selects a structured tool. Deterministic modules validate and execute the action.
 
 ```mermaid
 flowchart TD
@@ -32,7 +32,9 @@ flowchart TD
 
 ## WeChat server
 
-The self-hosted WeChat service lives under [server/](server/README.md). The signed channel hands messages to a per-account queue. The calendar service persists the conversation, checks the selected action against the calendar, and records the result before replying. The server package includes its own dependency lockfile and isolated checks. The TypeScript application in `src/` has a separate entry point.
+The self-hosted WeChat service lives under [server/](server/README.md). The signed channel hands messages to a per-account queue. The calendar service persists the conversation, checks the selected action against the calendar, and records the result before replying. The standalone application has its own entry point.
+
+`npm run build:runtime` compiles `src/` into `dist/runtime/`. It supplies the modules listed in [the shared module manifest](scripts/navi-shared-modules.json) to the server directory. Other server modules still live in `server/next/legacy/`. The server loads both sets of modules from the same directory. Build before restarting the service or include the assembled directory in the server package.
 
 ## Main Modules
 

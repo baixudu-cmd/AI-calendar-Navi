@@ -1,10 +1,15 @@
 // 旧 CalendarAdapter 与现有外部连接器之间只转换业务字段，保留时区、全天和提醒含义。
-import {instant,minuteClock,zonedParts} from '../../calendar-connectors/time.mjs';
+import { instant, localTime as formatLocalTime, minuteClock } from '../../calendar-connectors/time.mjs';
 import {participantFacts} from './participant-facts.mjs';
 import {ConnectorError,requireEvent} from './contracts.mjs';
 
 // 将真实绝对时间或本地日历时间统一成用户日历的墙上时间。
-export function localTime(value,timezone){if(typeof value!=='string')throw new ConnectorError('INVALID_RESPONSE','日程缺少开始或结束时间。');if(/^\d{4}-\d{2}-\d{2}$/.test(value)){instant(value,timezone);return value;}const p=zonedParts(instant(value,timezone),timezone),pad=v=>String(v).padStart(2,'0');return `${p.year}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)}${p.second?':'+pad(p.second):''}`;}
+export function localTime(value, timezone) {
+  if (typeof value !== 'string') {
+    throw new ConnectorError('INVALID_RESPONSE', '日程缺少开始或结束时间。');
+  }
+  return formatLocalTime(value, timezone);
+}
 // 供应商返回什么就保留什么，不为缺失结束时间猜测一小时。
 export function legacyEvent(event,timezone,id){requireEvent(event);const start=localTime(event.start,timezone),end=event.end===undefined?undefined:localTime(event.end,timezone);if(end!==undefined&&instant(end,timezone)<=instant(start,timezone))throw new ConnectorError('INVALID_RESPONSE','日程的结束时间无效。');const roster=participantFacts(event);return {id,title:event.title,start,...(roster?{participantFacts:roster}:{}),...(['meeting','appointment','personal'].includes(event.eventKind)?{eventKind:event.eventKind}:{}),...(end===undefined?{}:{end}),...(typeof event.location==='string'?{location:event.location}:{}),...(typeof event.notes==='string'?{notes:event.notes}:{}),...(typeof event.busy==='boolean'?{busy:event.busy}:{}),...(event.recurrence?{recurrence:typeof event.recurrence==='string'?event.recurrence:event.recurrence.rule}:{}),...(event.reminderMinutes!==undefined?{reminderMinutes:structuredClone(event.reminderMinutes)}:{})};}
 // 旧结构化重复合同映射为标准日历规则；未识别字段明确拒绝，不擅自删掉条件。

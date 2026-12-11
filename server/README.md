@@ -7,17 +7,26 @@
 使用 Node.js 24 和 npm。在仓库根目录执行以下命令。
 
 ```sh
-cd server
 npm ci
-npm test
-NAVI_PORT=0 npm start
+npm --prefix server ci
+npm --prefix server test
+NAVI_PORT=0 npm --prefix server start
 ```
 
 打开终端打印的本机 `/health` 地址。按 Ctrl+C 退出。演示进程在系统临时目录使用独立的文件仓库，每次启动都会新建一个目录。测试使用合成账号和日历。演示模式只验证本机服务和队列能否启动，实际对话需要配置模型、账号和日历。
 
 ## 启动自托管服务
 
-在 `server/` 下执行 `npm start -- --config "$NAVI_CONFIG"`。将 `NAVI_CONFIG` 设为仓库外的配置文件绝对路径。下面的配置适合单机开发，请将所有示例路径换成本机路径。
+从源码部署时，先在仓库根目录构建，再用现有私有配置启动。将 `NAVI_CONFIG` 设为仓库外的配置文件绝对路径。
+
+```sh
+npm ci
+npm --prefix server ci
+npm run build:runtime
+npm --prefix server start -- --config "$NAVI_CONFIG"
+```
+
+如果安装包已经包含构建后的 `server/next/legacy/` 目录，部署机器只需要安装服务端运行依赖。以下配置示例适合单机开发，请将路径换成本机路径。
 
 ```json
 {
@@ -47,10 +56,10 @@ node next/deployment/owner-host.mjs --config "$NAVI_CONFIG" --host-config "$NAVI
 | 功能 | 入口 |
 | --- | --- |
 | 消息接收、会话和任务分发 | [channels](next/channels/)、[runtime](next/runtime/)、[core](next/core/) |
-| 模型选择、工具参数、日程操作、追问和记忆 | [agent](next/agent/)、[legacy](next/legacy/) |
+| 模型选择、工具参数、日程操作、追问和记忆 | [agent](next/agent/)、[共用模块源码](../src/)、[其余业务模块](next/legacy/) |
 | 账号绑定、日历设置、个人日历和复制 | [identity](next/identity/)、[portal](next/portal/)、[hosted-calendar](next/hosted-calendar/)、[sync](next/sync/) |
 | 飞书、CalDAV、微软日历和日历文件 | [connectors](next/connectors/)、[calendar-connectors](calendar-connectors/) |
 | 提醒、送达核对和运维 | [notifications](next/notifications/)、[delivery](next/delivery/)、[operations](next/operations/) |
 | 模型网关与授权、共享工作区 | [model-gateway.mjs](model-gateway.mjs)、[chatgpt](chatgpt/)、[workspace-v2](workspace-v2/) |
 
-微信服务直接加载 `next/legacy/` 下的 JavaScript 业务代码。仓库根目录的 [TypeScript 应用](../src/) 供独立入口和兼容桥接使用。需要该应用时，在仓库根目录运行 `npm ci` 和 `npm run build:runtime`，产物位于 `dist/runtime/`。两个入口分别维护，编译根目录应用时请保留微信服务自己的业务目录。
+`npm run build:runtime` 将 [共用模块源码](../src/) 编译到 `dist/runtime/`，再将 [清单](../scripts/navi-shared-modules.json) 中的模块放入 `next/legacy/`。同目录下的其他微信业务模块仍从仓库读取。更新共用模块后重新构建，再启动服务。

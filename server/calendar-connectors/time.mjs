@@ -1,31 +1,33 @@
 // 在明确的 IANA 时区中转换日历时间，避免服务器本机时区影响结果。
 import { CalendarError } from './http.mjs';
+import { CalendarTimeError, instant as toInstant, localTime as toLocalTime, zonedParts as readParts } from '../next/legacy/calendar/zoned-time.js';
+export { minuteClock } from '../next/legacy/calendar/zoned-time.js';
 
-// 查找和写入共用分钟精度。只消去零秒，拒绝截断真实秒数和时区偏移。
-export function minuteClock(value) {
-  if (typeof value !== 'string') return;
-  return /^((?:[01]\d|2[0-3]):[0-5]\d)(?::00)?$/u.exec(value)?.[1];
+// 将通用时间异常转换成连接器已有的错误类型，保留其他异常。
+function convert(operation, ...args) {
+  try {
+    return operation(...args);
+  } catch (error) {
+    if (error instanceof CalendarTimeError) {
+      throw new CalendarError(error.message, error.code);
+    }
+    throw error;
+  }
 }
 
 // 读取某个时间点在指定时区的年月日与时分秒。
 export function zonedParts(timestamp, timezone) {
-  try { return Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(timestamp)).filter(p => p.type !== 'literal').map(p => [p.type, Number(p.value)])); }
-  catch { throw new CalendarError('日历时区或日期无效。', 'INVALID_TIME'); }
+  return convert(readParts, timestamp, timezone);
 }
 
 // 将本地墙上时间转换为 UTC；夏令时不存在的时间或歧义时间要求用户明确偏移。
 export function instant(value, timezone = 'UTC') {
-  const text = String(value || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) { const result = Date.parse(text); if (Number.isFinite(result)) return result; }
-  const m = text.match(/^(\d{4})-?(\d{2})-?(\d{2})(?:[T ](\d{2}):?(\d{2})(?::?(\d{2})(?:\.\d+)?)?)?$/);
-  if (!m) throw new CalendarError('日期需要使用 ISO 时间或 YYYY-MM-DD HH:mm 格式。', 'INVALID_TIME');
-  const nums = m.slice(1).map(v => Number(v || 0)), [year,month,day,hour,minute,second] = nums;
-  const wall = Date.UTC(year, month - 1, day, hour, minute, second);
-  const valid = new Date(wall); if (valid.getUTCFullYear() !== year || valid.getUTCMonth() + 1 !== month || valid.getUTCDate() !== day || hour > 23 || minute > 59 || second > 59) throw new CalendarError('日历日期或时间无效。', 'INVALID_TIME');
-  const offsets = new Set([-36,-12,0,12,36].map(hours => { const t = wall + hours * 3600000, p = zonedParts(t, timezone); return Date.UTC(p.year,p.month-1,p.day,p.hour,p.minute,p.second) - t; }));
-  const matches = [...offsets].map(offset => wall - offset).filter(t => { const p = zonedParts(t, timezone); return p.year === year && p.month === month && p.day === day && p.hour === hour && p.minute === minute && p.second === second; });
-  if (matches.length !== 1) throw new CalendarError(matches.length ? '这段时间因夏令时出现两次，请提供含时区偏移的 ISO 时间。' : '这段时间因夏令时不存在，请调整时间。', 'AMBIGUOUS_TIME');
-  return matches[0];
+  return convert(toInstant, value, timezone);
+}
+
+// 使用共享实现对齐日历接口和决策层显示的本地时刻。
+export function localTime(value, timezone) {
+  return convert(toLocalTime, value, timezone);
 }
 
 // 检查时间区间并返回严格递增的 UTC 时间点。

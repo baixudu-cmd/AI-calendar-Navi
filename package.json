@@ -32,7 +32,7 @@
     "agent:shadow-smoke": "tsx src/agent-api/controlled-shadow-cli.ts",
     "agent:shadow-server": "tsx src/agent-api/shadow-http-cli.ts",
     "openclaw:shadow-caller-smoke": "tsx src/openclaw/shadow-caller-cli.ts",
-    "build:runtime": "tsc -p tsconfig.runtime.json"
+    "build:runtime": "node scripts/build-runtime.mjs"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
