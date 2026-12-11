@@ -123,6 +123,22 @@ test('媒体操作同一时间只运行一个', async t => {
   assert.equal((await processing).captureRequested, true);
 });
 
+test('图片转发有独立等待上限，云端超时和图片读不清使用不同提示', async t => {
+  const f = await fixture(t), deadline = new AbortController();
+  const timer = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  const resolver = await createTrustedMediaResolver({ mediaDirectories: [], vision: f.vision,
+    fetch: async (_url, { signal }) => {
+      deadline.abort(new DOMException('合成识图超时', 'TimeoutError'));
+      signal.throwIfAborted();
+    },
+  });
+  const result = await resolver({ text: '[图片]', mediaType: 'image/png', loadMedia: async () => png });
+  assert.equal(timer.mock.calls[0].arguments[0], 35_000);
+  assert.equal(result.ok, false);
+  assert.match(result.reply, /识图服务刚才没及时回我/);
+  assert.doesNotMatch(result.reply, /字没读清/);
+});
+
 test('只有 SILK 需要调用配置好的解码器，解码出来超过一分钟就拒绝', async t => {
   const f = await fixture(t);
   const silkModule = path.join(f.dir, 'silk-fixture.mjs');
