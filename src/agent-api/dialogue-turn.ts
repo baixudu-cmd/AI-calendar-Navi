@@ -10,7 +10,7 @@ import type {CalendarAgentRequest,CalendarAgentResponse} from './types.js';
 import type {observeConversationCalendar} from './conversation-calendar.js';
 import type { DialogueReplyInput } from '../dialogue/reply.js';
 export type TurnOperation={id:string;type:string;ok:boolean;calendarChanged:boolean;reply:string;warnings?:string[];clarification?:PendingClarificationState};
-export type DialogueTrace={cleanupWindow?:CleanupWindow; cleanupSourceId?:string; standaloneCalendarRead?:boolean; copyExternalNotSent?:boolean; rankedIds?:string[]; directRead?:DirectCalendarRead; secretaryContext?:import("../secretary-memory/index.js").SecretaryContext;action?:CalendarAction;continuationId?:string;timeEvidence?:string;evidenceSourceText?:string;imageSourceText?:string;readPurpose?:ConversationQueryRecord['purpose'];operations?:TurnOperation[];todos?:SeedLiteItem[];todoCoverage?:'complete'|'unavailable'};
+export type DialogueTrace={agendaOnlyEvents?: boolean; cleanupWindow?:CleanupWindow; cleanupSourceId?:string; standaloneCalendarRead?:boolean; copyExternalNotSent?:boolean; rankedIds?:string[]; directRead?:DirectCalendarRead; secretaryContext?:import("../secretary-memory/index.js").SecretaryContext;action?:CalendarAction;continuationId?:string;timeEvidence?:string;evidenceSourceText?:string;imageSourceText?:string;readPurpose?:ConversationQueryRecord['purpose'];operations?:TurnOperation[];todos?:SeedLiteItem[];todoCoverage?:'complete'|'unavailable'};
 type Observation=ReturnType<typeof observeConversationCalendar>;
 import { hasCompleteCalendarList } from '../calendar/read-completeness.js';
 import { buildDialogueLayout, finishDialogueReply } from '../dialogue/reply-layout.js';
@@ -54,7 +54,9 @@ export async function completeDialogueTurn(input: CalendarAgentRequest, result: 
     const metadata=()=>({operations:operations.map(({id,type,ok,calendarChanged})=>({id,type,ok,calendarChanged})),queries:observed.queries()});
     if(!result.ok||operations.some(op=>!op.ok))return {...result,dialogue:metadata()};
     // 单日清单已经用执行器的真实回读生成，不再查其他来源或重新生成正文。
-    if (input.presentation === 'wechat' && action.type === 'list_events' && singleCalendarDate(action) &&
+    const calendarOnly = action.type === 'list_events' ||
+        (action.type === 'review_agenda' && trace.agendaOnlyEvents && !observed.partial());
+    if (input.presentation === 'wechat' && calendarOnly && singleCalendarDate(action) &&
         !participantLookup({ request: input.text, actionTypes: [action.type], writes: observed.writes(), operations })) {
         return { ...result, dialogue: metadata() };
     }

@@ -1,5 +1,6 @@
 // 日程展示格式器：把日历 adapter 返回的稳定日期、时间和标题转成用户可读文本。
 
+import type { ObservedWrite } from '../agent-api/conversation-calendar.js';
 import type { ReplyPresentation } from '../dialogue/reply-types.js';
 import { calendarDayInterval, calendarEventInterval, calendarIntervalsOverlap, type CalendarTimeInterval } from '../calendar/time-interval.js';
 import type { FeishuCalendarEvent } from '../calendar/feishu/types.js';
@@ -163,16 +164,42 @@ function workdayRhythm(events: readonly FeishuCalendarEvent[], date: string): st
   return description.slice(0, packed.some(Boolean) ? 2 : 1);
 }
 
+const TRAVEL_GAP_MINUTES = 45;
 export type AgendaWarning = {
-  kind: 'overlap' | 'no_travel_gap';
   first: CalendarEventForReply;
   second: CalendarEventForReply;
-};
+} & ({ kind: 'overlap' | 'no_travel_gap' } | { kind: 'short_travel_gap'; minutes: number });
+
+// 只提示与本轮实际新建、改期或换地点相关的行程，改备注和提醒不会重复提示。
+export function formatWriteTravelWarnings(
+  verified: readonly CalendarEventForReply[], writes: readonly ObservedWrite[],
+): string[] {
+  const actual = new Map(verified.map(event => [event.id, event]));
+  const changed = new Set<string>();
+  for (const write of writes) {
+    if (!write.ok) continue;
+    if (write.kind === 'delete' && write.eventId) {
+      changed.delete(write.eventId);
+      actual.delete(write.eventId);
+      continue;
+    }
+    if (!write.event || write.event.id !== write.eventId) continue;
+    actual.set(write.event.id, write.event);
+    const fields = write.changedFields;
+    if (write.kind === 'create' || fields?.start || fields?.end || fields?.location !== undefined)
+      changed.add(write.event.id);
+  }
+  if (!changed.size) return [];
+  const warnings = findAgendaWarnings([...actual.values()], { focusEventIds: changed, travelOnly: true });
+  return [...new Set(warnings.map(formatAgendaWarning))];
+}
 
 // 只比较实际起止，少了结束时间就不推断冲突。写入回执可只看与新日程有关的风险。
 export function findAgendaWarnings(
   events: readonly CalendarEventForReply[],
-  { day, focusEventId, limit = 2 }: { day?: string; focusEventId?: string; limit?: number } = {},
+  { day, focusEventId, focusEventIds, travelOnly, limit = 2 }: {
+    day?: string; focusEventId?: string; focusEventIds?: ReadonlySet<string>; travelOnly?: boolean; limit?: number;
+  } = {},
 ): AgendaWarning[] {
   if (limit <= 0) return [];
   const range = day ? calendarDayInterval(day) : undefined;
@@ -184,35 +211,46 @@ export function findAgendaWarnings(
     return interval ? [{ event, interval, timed }] : [];
   }).sort((left, right) => left.interval.startMinute - right.interval.startMinute);
   const relevant = (first: CalendarEventForReply, second: CalendarEventForReply) =>
-    first.id !== second.id && (!focusEventId || first.id === focusEventId || second.id === focusEventId);
+    first.id !== second.id && (!focusEventId || first.id === focusEventId || second.id === focusEventId) &&
+    (!focusEventIds || focusEventIds.has(first.id) || focusEventIds.has(second.id));
   const warnings: AgendaWarning[] = [];
-  for (const [index, first] of entries.entries()) {
-    for (let next = index + 1; next < entries.length; next += 1) {
-      const second = entries[next];
-      if (second.interval.startMinute >= first.interval.endMinute) break;
-      if (!relevant(first.event, second.event)) continue;
-      const overlap = { startMinute: second.interval.startMinute, endMinute: Math.min(first.interval.endMinute, second.interval.endMinute) };
-      if (range && !calendarIntervalsOverlap(overlap, range)) continue;
-      warnings.push({ kind: 'overlap', first: first.event, second: second.event });
-      if (warnings.length >= limit) return warnings;
+  if (!travelOnly) {
+    for (const [index, first] of entries.entries()) {
+      for (let next = index + 1; next < entries.length; next += 1) {
+        const second = entries[next];
+        if (second.interval.startMinute >= first.interval.endMinute) break;
+        if (!relevant(first.event, second.event)) continue;
+        const overlap = { startMinute: second.interval.startMinute, endMinute: Math.min(first.interval.endMinute, second.interval.endMinute) };
+        if (range && !calendarIntervalsOverlap(overlap, range)) continue;
+        warnings.push({ kind: 'overlap', first: first.event, second: second.event });
+        if (warnings.length >= limit) return warnings;
+      }
     }
   }
   const timed = entries.filter(entry => entry.timed);
   for (let index = 1; index < timed.length; index += 1) {
     const first = timed[index - 1], second = timed[index], change = second.interval.startMinute;
-    if (first.interval.endMinute !== change || !relevant(first.event, second.event)) continue;
+    const gap = change - first.interval.endMinute;
+    if (gap < 0 || gap >= TRAVEL_GAP_MINUTES || !relevant(first.event, second.event)) continue;
     if (range && (change < range.startMinute || change >= range.endMinute)) continue;
     const from = offlinePlace(first.event), to = offlinePlace(second.event);
     if (!from || !to || from.includes(to) || to.includes(from)) continue;
-    warnings.push({ kind: 'no_travel_gap', first: first.event, second: second.event });
+    warnings.push(gap === 0
+      ? { kind: 'no_travel_gap', first: first.event, second: second.event }
+      : { kind: 'short_travel_gap', first: first.event, second: second.event, minutes: Math.floor(gap) });
     if (warnings.length >= limit) return warnings;
   }
   return warnings;
 }
 
 // 两条风险各用一行，只说明日历中可核对的情况。
-export function formatAgendaWarning({ kind, first, second }: AgendaWarning): string {
+export function formatAgendaWarning(warning: AgendaWarning): string {
+  const { kind, first, second } = warning;
   const titles = `“${singleLine(first.title)}”和“${singleLine(second.title)}”`;
+  if (kind === 'short_travel_gap') {
+    const gap = warning.minutes ? '只隔 ' + warning.minutes + ' 分钟' : '相隔不到 1 分钟';
+    return titles + '在不同地点，中间' + gap + '，赶路可能偏紧。';
+  }
   return kind === 'overlap' ? `${titles}的时间重叠。` : `${titles}在不同地点，中间没留赶路时间。`;
 }
 

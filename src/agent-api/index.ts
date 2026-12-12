@@ -80,7 +80,7 @@ import { handleMemoryAction } from "../confirmed-memory/index.js";
 import { beginCreateReceipt, finishCreateReceipt, trackCreateAttempts } from "./create-receipt.js";
 import { observeConversationCalendar } from "./conversation-calendar.js";
 import { confirmUndoDelete, rememberCalendarWrite, undoCalendarWrite } from './calendar-undo.js';
-import { findAgendaWarnings, formatAgendaWarning } from '../reply/event-format.js';
+import { formatWriteTravelWarnings } from '../reply/event-format.js';
 import { businessQuestionForMissing, normalizeBusinessMissing } from "../business-scope/index.js";
 import { activeTodoForDecision } from '../state/active-todo.js';
 import { hasStartTimeEvidence } from '../tool-contract/time-evidence.js';
@@ -156,13 +156,21 @@ export async function handleCalendarAgentRequest(input: CalendarAgentRequest) : 
     if (result.actionType !== 'draft_availability_message')
         result.reply = appendScopeRemainders(result.reply, [...(trace.standaloneCalendarRead?[]:scopeRemainders.items()), ...(trace.copyExternalNotSent ? ['external_communication' as const] : [])]);
     if (input.presentation === 'wechat' && result.ok) {
-        const newEvents = observed.writes().flatMap(write => write.kind === 'create' && write.ok && write.event ? [write.event] : []);
-        if (newEvents.length) {
-            const actualEvents = new Map([...observed.verifiedFacts(), ...newEvents].map(event => [event.id, event]));
-            const warnings = newEvents.flatMap(event => findAgendaWarnings([...actualEvents.values()], { focusEventId: event.id })
-                .filter(warning => warning.kind === 'no_travel_gap').map(formatAgendaWarning));
-            if (warnings.length) result.reply += '\n' + [...new Set(warnings)].slice(0, 2).join('\n');
+        // 日历和待办各自有成功回执，才能一起报完成。冲突续接沿用原来的来源。
+        const sourceAction = trace.action?.type === 'confirm_create' ? beforeRequest.pending_conflict?.action : trace.action;
+        if (result.actionType === 'create_event' && sourceAction?.type === 'create_event' &&
+            input.seedStore && !result.postWriteWarning && observed.writes().some(write => write.ok && write.kind === 'create' && write.event)) {
+            const sources = sourceAction.event.sourceIds?.filter(id => id.startsWith('seed_'));
+            const active = input.state.snapshot().seed_items ?? [];
+            if (sources?.length && !active.some(item => sources.includes(item.seedId)))
+                result.reply += '\n已加入日历，并从待办中划掉。';
         }
+        if (result.actionType === 'confirm_delete' && trace.action?.type === 'request_delete_event' &&
+            observed.writes().some(write => write.kind === 'delete' && write.ok)) {
+            result.reply += '\n如果删错了，发我时间和事项，我帮你记回来。';
+        }
+        const warnings = formatWriteTravelWarnings(observed.verifiedFacts(), observed.writes());
+        if (warnings.length) result.reply += '\n' + warnings.join('\n');
     }
     try {
         recordConversationTurn({ state: input.state, id: input.messageId || requestId, text: trace.imageSourceText || input.text, now: input.now, action: trace.action, continuationId: trace.continuationId, timeEvidence: trace.timeEvidence, evidenceSourceText: trace.evidenceSourceText, result, changes: observed.changes(), facts: observed.facts(), rankedIds:trace.rankedIds, factsPartial: observed.partial(), queries: observed.queries(), operations: trace.operations,
@@ -173,7 +181,7 @@ export async function handleCalendarAgentRequest(input: CalendarAgentRequest) : 
         result.reply += "\n这次上下文未能更新，后续请说明事项；已完成的日程无需重复提交。";
     }
     if(result.ok){const updated=new Set(observed.writes().filter(write=>write.ok&&write.kind==="update").map(write=>write.eventId||write.event?.id));const pending=input.state.snapshot().pending_resolution;if(pending?.candidates.some(candidate=>updated.has(candidate.eventId)))input.state.update({pending_resolution:undefined});}
-    rememberCalendarWrite(input, result, observed.writes());
+    rememberCalendarWrite(input, result, observed.writes(), trace.action);
     if (!input.imagePreviewOnly && result.actionType !== "scope_decline") await recordMemoryDreamObservation(input, result, requestId);
     return result;
 }
@@ -429,11 +437,15 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
     const agenda=await readAgenda({query,calendar:input.calendar,state:input.state,seedStore:input.seedStore,now:input.now,timezone:input.timezone});
     if(!agenda.ok)return {ok:false,reply:agenda.message,actionType:'review_agenda',requestId};
     trace.todos=[...agenda.todos,...agenda.undatedTodos].map(({status,kind,dateStatus,id,...item})=>({...item,seedId:id}));trace.todoCoverage=agenda.coverage.todos;
-    const list=buildActionReply({type:'list_events',...query},{ok:true,data:agenda.events});
+    // 这一天只有已核实的日历事项时，用同一份清单和赶路提示，避免再让模型改写分钟数。
+    trace.agendaOnlyEvents = agenda.coverage.todos === 'complete' && !agenda.coverage.contextPartial &&
+      !trace.todos.length && !agenda.pending.clarifications.length && !agenda.pending.proposals.length && !agenda.pending.plan;
+    const list = buildActionReply({ type: 'list_events', ...query }, { ok: true, data: agenda.events },
+      { presentation: input.presentation, now: input.now, timezone: input.timezone });
     return {ok:true,reply:list,actionType:'review_agenda',requestId};
   }
     if(loopResult.action.type==='compose_turn'){
-    return executeComposedTurn(input,loopResult.action,trace,requestId,step=>handleCalendarAgentRequestCore({...input,messageId:undefined,decisionClient:{...input.decisionClient,decide:async()=>step}},requestId+':step',trace));
+    return executeComposedTurn(input,loopResult.action,trace,requestId,step=>handleCalendarAgentRequestCore({...input,composedStep:true,messageId:undefined,decisionClient:{...input.decisionClient,decide:async()=>step}},requestId+':step',trace));
   }
     if (loopResult.action.type === "analyze_schedule") {
     if (!input.decisionClient.analyzeSchedule) return { ok: false, actionType: "analyze_schedule", requestId, reply: "当前暂时无法完成日程分析，本次没有修改日历或待办。" };
@@ -512,7 +524,7 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
         const reminder = input.presentation === 'wechat' && seed.reminderAt
           ? await input.seedStore?.getTodoReminder?.(seed.seedId) : undefined;
         const scheduledAt = reminder?.status === 'scheduled' ? reminder.dueAt : undefined;
-        return { ok: true, reply: formatSeedCaptureReply(seed, { now: input.now, timezone: input.timezone, presentation: input.presentation, scheduledAt }), actionType: "seed_lite", requestId };
+        return { ok: true, reply: formatSeedCaptureReply(seed, { now: input.now, timezone: input.timezone, presentation: input.presentation, scheduledAt, composedStep: input.composedStep }), actionType: "seed_lite", requestId };
     }
     if (loopResult.action.type === "manage_todos") {
     const result = await executeTodoInboxAction(loopResult.action, input.seedStore, input.state, input);
@@ -547,6 +559,12 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
             return {ok:true, reply:formatClarification(loopResult.action,{now:input.now,timezone:input.timezone,presentation:input.presentation}),actionType:'clarify',requestId};
         if(loopResult.action.responseMode==='hold'&&trace.continuationId){const previous=input.state.snapshot().conversation_context?.pending.find(item=>item.id===trace.continuationId);const comparable=(draft:unknown)=>Object.entries(draft||{}).sort(([a],[b])=>a.localeCompare(b));if(previous?.responseMode==='hold'&&JSON.stringify(comparable(previous.draft))===JSON.stringify(comparable(loopResult.action.createDraft)))return {ok:true,reply:`我先留着“${loopResult.action.createDraft?.title||'这件事'}”，等你定好再补。`,actionType:'clarify',requestId};}
         if(loopResult.action.responseMode=== "hold"||loopResult.action.responseMode=== "review"||loopResult.action.missing.length===1&&loopResult.action.missing.includes("confirmed"))return {ok:true,reply:formatClarification(loopResult.action,{now:input.now,timezone:input.timezone,presentation:input.presentation}),actionType:"clarify",requestId};
+        // 多条协商里出现过的钟点不能替代双方尚未达成的约定，也不主动塞入另一个空档。
+        if (input.presentation === 'wechat' && input.text.includes('\n') && loopResult.action.responseMode === 'ask' &&
+            loopResult.action.missing.includes('startTime') && !loopResult.action.createDraft?.startTime) {
+            return { ok: true, actionType: 'clarify', requestId,
+                reply: formatClarification(loopResult.action, input) };
+        }
         const repairedDraft = await repairClarifyEventDraft({
       action: loopResult.action,
       sourceText: protectedInput.message.text,
@@ -601,7 +619,10 @@ async function handleCalendarAgentRequestCore(input: CalendarAgentRequest, reque
       return { ok: false, reply: `没有成功：${pendingDelete.message}`, actionType: "request_delete_event", requestId };
     }
     input.state.update({ pending_delete: pendingDelete.pendingDelete });
-    if (!wechat && pendingDelete.canCommit) {const done=await executeDeleteConfirmation(true,input.state,input.calendar,input.wechatReminderStore);return {...done,actionType:"confirm_delete",requestId};}
+    if (pendingDelete.canCommit) {
+      const done = await executeDeleteConfirmation(true, input.state, input.calendar, input.wechatReminderStore);
+      return { ...done, actionType: "confirm_delete", requestId };
+    }
     if (pendingDelete.pendingDelete.source === "event_query" && "items" in pendingDelete.pendingDelete) {
       return {
         ok: true,
@@ -1245,7 +1266,7 @@ async function executePendingConflictControl(input: {
     const selectedAction = slot && original.type === 'create_event' ? {
         ...original, event: { ...original.event, startTime: slot.startTime, endTime: slot.endTime },
     } : original;
-    const sourceNotes = await inheritCreationSourceDetails(selectedAction, input);
+    const sourceNotes = await inheritCreationSourceDetails(selectedAction, input, input.receiptContext?.presentation === 'wechat');
     if (!sourceNotes.ok)
         return { ok: false, reply: sourceNotes.message, actionType: 'create_conflict' };
     if (!isCreateAction(sourceNotes.action)) return {ok:false,reply:'原日程草案已失效，请重新交代要新建的安排。',actionType:'create_conflict'};

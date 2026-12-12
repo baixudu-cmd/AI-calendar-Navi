@@ -116,10 +116,11 @@ function scheduleTravelWarnings(schedule: PendingScheduleState, events: FeishuCa
       location: item.location,
     }));
     const all = [...events, ...proposed];
-    const warnings = proposed.flatMap(event => findAgendaWarnings(all, { day: schedule.date, focusEventId: event.id }))
-      .filter(warning => warning.kind === 'no_travel_gap').map(formatAgendaWarning);
-    return warnings.length ? ['如果选方案 ' + option.optionNumber + '，' + warnings[0]] : [];
-  });
+    const [warning] = findAgendaWarnings(all, {
+      day: schedule.date, focusEventIds: new Set(proposed.map(event => event.id)), travelOnly: true, limit: 1,
+    });
+    return warning ? ['如果选方案 ' + option.optionNumber + '，' + formatAgendaWarning(warning)] : [];
+  }).slice(0, 2);
 }
 
 function shouldReuseStablePendingSchedule(

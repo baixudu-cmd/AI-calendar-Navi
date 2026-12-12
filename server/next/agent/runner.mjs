@@ -51,7 +51,7 @@ function actionDescription(modules, toolName) {
     'calendar.create_event': '只有原文或同一事项补充中有明确的开始钟点才选择。只有上午、下午、用时、提前量或到点提醒时，改用assistant.clarify并保留已知资料。',
     'calendar.create_and_clarify': '只用于同一请求的多个独立事项，至少一场有明确的开始钟点，可以提交；另一场缺信息。单场缺钟点时直接用 assistant.clarify。',
     'assistant.clarify': '会议缺开始钟点，已有活动、日期和宽泛时段时，仅问startTime；在createDraft中保留日期、preferredWindow、用时、地点及提醒。',
-    'calendar.delete_event': '明确要求取消某场日程时，用原话提供的筛选条件预览；指刚谈过的唯一一场可用last_event。这个工具不会直接删除。',
+    'calendar.delete_event': '只在明确要求取消日程时用。仅指刚才那场用 last_event，刚新建的可能立即删除。日期、标题、编号必须按原条件预览。',
     'calendar.confirm_delete': '只处理已经展示的删除预览。用户口语同意也可填confirmed:true；明确不删填false。犹豫、假设、问问题用discuss或clarify；更换删除范围要重新预览。',
     'calendar.confirm_schedule': '只处理已经展示的空档方案。口语同意填confirmed:true；明确放弃填false；假设、比较或提问用discuss或clarify。改选另一时间时按原话续办或重新查空档。',
     'calendar.confirm_create': '沿用已展示的冲突预览和 confirmationRef。选了展示的替代时间时填对应 optionNumber，明确接受原冲突时间时省略 optionNumber；放弃填 confirmed:false。',
@@ -297,9 +297,12 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       // 运行时明确指定微信门面。未声明版本的独立调用方仍可沿用原工具协议。
       const facade = modelRequest?.toolProtocol === 'facade';
       const context = facade ? modules.prompt.buildWechatDecisionContext(request) : modules.prompt.buildModelDecisionContext(request);
-      const clockEvidenceByLine = inputOrigin.type === 'text' && request.text.includes('\n')
+      // 单行同样给模型可核实的时间证据。它只标识钟点，不决定意图或触发写入。
+      const clockEvidenceByLine = inputOrigin.type === 'text' && (facade || request.text.includes('\n'))
         ? verifiedClocksByLine(request.text, modules.tool.hasStartTimeEvidence, request) : [];
       if (clockEvidenceByLine.length > 1) context.clockEvidenceByLine = clockEvidenceByLine;
+      else if (facade && clockEvidenceByLine[0]?.date && clockEvidenceByLine[0].times.length === 1 &&
+          !request.text.includes('\n')) context.clockEvidence = clockEvidenceByLine[0].times[0];
       if (proactiveMemoryOffer && context.state.pending_memory?.id === proactiveMemoryOffer.id) {
         context.proactiveMemoryOffer = proactiveMemoryOffer;
       }

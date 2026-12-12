@@ -10,6 +10,13 @@ import { BUSINESS_MISSING_FIELDS, BUSINESS_SETTINGS_TOPICS } from "../business-s
 
 const EXCLUDED_WINDOW_PROPERTIES = {"excludedWindows":{"type":"array","maxItems":8,"description":"每天不能安排的时段；空数组明确解除。","items":{"type":"object","additionalProperties":false,"required":["startTime","endTime"],"properties":{"startTime":{"type":"string","pattern":"^(?:[01]\\d|2[0-3]):[0-5]\\d$"},"endTime":{"type":"string","pattern":"^(?:[01]\\d|2[0-3]):[0-5]\\d$"}}}},"excludedWindowsEstimated":{"type":"boolean","description":"仅本方案暂拟禁排窗口时为true；用户明确时刻时为false，不改变长期习惯。"}};
 
+// 组合步骤使用原工具名称，与参数校验共用同一份白名单。
+export const COMPOSABLE_TOOL_NAMES = [
+  'calendar.create_event', 'calendar.create_recurring_event', 'calendar.create_reminder',
+  'calendar.create_events', 'calendar.update_event', 'assistant.remember_todo',
+  'assistant.remind_todo', 'calendar.list_events', 'assistant.review_agenda', 'assistant.clarify',
+];
+
 export const TOOL_NAMES = [
   'assistant.manage_memory','assistant.confirm_memory',
   "assistant.review_agenda",
@@ -87,7 +94,25 @@ export const TOOL_SCHEMAS: Record<CalendarToolName, ToolSchema> = {
  'assistant.confirm_memory':{toolName:'assistant.confirm_memory',description:'用当前记忆预览的confirmationRef明确确认或取消，不接受其他对象的确认。',parameters:{type:'object',additionalProperties:false,required:['confirmationRef','confirmed'],properties:{confirmationRef:{type:'string'},confirmed:{type:'boolean'}}}},
 "assistant.review_agenda":{"toolName":"assistant.review_agenda","description":"综合查看实际日历、未排待办与待确认方案，只读。","parameters":{"type":"object","additionalProperties":false,"required":[],"properties":{"date":{"type":"string","format":"date"},"range":{"type":"object","required":["startDate","endDate"],"properties":{"startDate":{"type":"string","format":"date"},"endDate":{"type":"string","format":"date"}}}}}},
 "assistant.reply":{"toolName":"assistant.reply","description":"在日程业务内讨论或简短回应；discuss可用query指定本轮需要核对的日期，最多31天。acknowledge不读取。","parameters":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"type":"string","enum":["acknowledge","discuss"]},"query":{"type":"object","additionalProperties":false,"oneOf":[{"required":["date"]},{"required":["range"]}],"properties":{"date":{"type":"string","format":"date"},"range":{"type":"object","additionalProperties":false,"required":["startDate","endDate"],"properties":{"startDate":{"type":"string","format":"date"},"endDate":{"type":"string","format":"date"}}}}}}}},
-"assistant.compose_turn":{"toolName":"assistant.compose_turn","description":"按原顺序处理同一句中可分离的日程、待办与查询要求，最多四步，不含确认或删除。","parameters":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"steps":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","required":["toolName","arguments"],"properties":{"toolName":{"type":"string","enum":["calendar.create_event","calendar.create_recurring_event","calendar.create_reminder","calendar.create_events","assistant.remember_todo","assistant.remind_todo","calendar.list_events","assistant.review_agenda","assistant.clarify"]},"arguments":{"type":"object"}}}}}}},
+  "assistant.compose_turn": {
+    toolName: "assistant.compose_turn",
+    description: "最多四步，不含确认或删除。可用 calendar.update_event 单场改期作第一步（target 与 patch，patch 只填 date、startTime 及原话 startTimeEvidence），后接独立待办和提醒。追问放末尾。",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["steps"],
+      properties: {
+        steps: {
+          type: "array", minItems: 1, maxItems: 4,
+          items: {
+            type: "object", required: ["toolName", "arguments"],
+            properties: {
+              toolName: { type: "string", enum: COMPOSABLE_TOOL_NAMES },
+              arguments: { type: "object" },
+            },
+          },
+        },
+      },
+    },
+  },
   "calendar.create_event": {
     toolName: "calendar.create_event",
     description: "创建一个明确日期和开始时间的日程。",

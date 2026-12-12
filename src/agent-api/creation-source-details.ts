@@ -18,7 +18,7 @@ export function inheritCreationToolOrigin(parent: CalendarAction, child: Calenda
     setPreparedToolMetadata(child, origin);
 }
 // 一次核对整批来源，再返回完整动作；核对失败时不写日历，也不完成待办来源。
-export async function inheritCreationSourceDetails(action: CalendarAction, input: Pick<CalendarAgentRequest, "seedStore" | "state">): Promise<{ ok: true; action: CalendarAction } | { ok: false; message: string }> {
+export async function inheritCreationSourceDetails(action: CalendarAction, input: Pick<CalendarAgentRequest, "seedStore" | "state">, confirmTodo = false): Promise<{ ok: true; action: CalendarAction } | { ok: false; message: string }> {
     const events = action.type === 'create_events' ? action.events
         : action.type === 'create_event' || action.type === 'create_recurring_event' ? [action.event] : [];
     if (!events.some(event => event.sourceIds?.some(id => id.startsWith('seed_'))))
@@ -29,6 +29,12 @@ export async function inheritCreationSourceDetails(action: CalendarAction, input
     }
     catch {
         return { ok: false, message: '我暂时没能读取原待办，先保留着，还没有写入日历。' };
+    }
+    // 微信单场从待办直接排入时用原题名。预览过后被改名，不能拿旧草稿完成新事项。
+    if (confirmTodo && action.type === 'create_event' && action.event.sourceIds?.length === 1) {
+        const [id] = action.event.sourceIds;
+        if (items.some(item => item.seedId === id && item.title !== action.event.title))
+            return { ok: false, message: '这条待办改过名字了。请重新选一下要安排的事项。' };
     }
     const metadata = getPreparedToolMetadata(action);
     const toolName = metadata?.value?.toolName;

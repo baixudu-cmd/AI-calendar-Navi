@@ -26,7 +26,11 @@ export function recoveryTarget(state, bindings) {
 
 // 本轮明确恢复组合时只使用原父回执来源；其他动作保留旧的续接、确认与默认顺序。
 export function targetForAction({ action, metadata, bindings, defaultTarget, state }) {
-  if (action?.type === 'undo_calendar_write') {
+  // 即使默认日历刚切换，刚建那一场仍只允许从写入回执绑定的原日历回读。
+  const retract = action?.type === 'request_delete_event' && action.target?.kind === 'last_event' &&
+    state?.last_event?.createdByBotAt && state.last_calendar_write?.kind === 'create' &&
+    state.last_calendar_write.after?.id === state.last_event.eventId;
+  if (retract || action?.type === 'undo_calendar_write') {
     if (!bindings.last_calendar_write) throw Object.assign(Error('刚才那次变更缺少原日历记录。请先查一下日程。'), { code: 'UNDO_CALENDAR_REQUIRED' });
     return bindings.last_calendar_write;
   }

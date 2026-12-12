@@ -27,7 +27,7 @@ export function buildFacadeSpecs(actionSpecs) {
   const event = fields('calendar.create_event');
   const todo = fields('assistant.manage_todos');
   const schedule = fields('calendar.confirm_schedule');
-  const { scopeRemainder, ...eventFields } = event;
+  const { scopeRemainder, sourceIds, ...eventFields } = event;
   // 只有最外层能标记未代办的部分。结构化参数随后由原校验器再次核对。
   const spec = (name, description, properties, required) => ({
     name, schema: { name, description, strict: false,
@@ -35,19 +35,23 @@ export function buildFacadeSpecs(actionSpecs) {
   });
   const specs = [
     spec('select_calendar_create',
-      '已给具体钟点的日程，每场保留自己的日期和原话钟点。独立日历提醒用 kind=reminder，会议提醒用 reminderMinutes 或 reminderAtStart。重复或独立提醒单独提交。另有一场缺时间才填 clarification。',
+      '已给具体钟点的日程，每场保留自己的日期和原话钟点。独立日历提醒用 kind=reminder，会议提醒用 reminderMinutes 或 reminderAtStart。重复或独立提醒单独提交。待办转单场填 sourceTodo，用编号或唯一原名。另有一场缺时间才填 clarification。',
       {
         events: { ...fields('calendar.create_events').events, minItems: 1, items: {
           type: 'object', additionalProperties: false,
           anyOf: [{ required: original.get('calendar.create_event').parameters.required }, { required: ['continuationId'] }],
-          properties: { ...eventFields, kind: { type: 'string', enum: ['event', 'reminder'] },
+          properties: { ...eventFields,
+            sourceTodo: { type: 'object', additionalProperties: false,
+              properties: { itemNumber: { type: 'integer', minimum: 1 }, title: { type: 'string', minLength: 1 } },
+              anyOf: [{ required: ['itemNumber'] }, { required: ['title'] }] },
+            kind: { type: 'string', enum: ['event', 'reminder'] },
             recurrence: fields('calendar.create_recurring_event').recurrence },
         } },
         clarification: fields('calendar.create_and_clarify').clarification,
       }, ['events']),
     spec('select_calendar_update', original.get('calendar.update_event').description,
       fields('calendar.update_event'), ['target']),
-    spec('select_calendar_delete', '仅为明确要取消的日程生成删除预览，下一轮确认后才可删除。',
+    spec('select_calendar_delete', '仅限明确取消日程。刚建的 last_event 可能立即删除，其他目标先预览。',
       fields('calendar.delete_event'), ['target']),
     spec('select_confirm_pending',
       '用 confirmationCandidates 里本轮对象的 ref 确认或放弃。冲突选备选填 optionNumber，接受原时间则省略。删除选 itemNumbers，图片选 items，排期调整填 itemChanges，多日方案调整填 taskChanges。不确定、假设或提问不确认。',
@@ -99,15 +103,41 @@ function confirmation(args, context) {
   return { toolName, arguments: args };
 }
 
+// 只从当前会话已展示的编号或唯一标题取来源。空号不能顺延到下一条。
+function resolveTodoSource(target, context) {
+  checkFields(target, ['itemNumber', 'title']);
+  const { itemNumber, title } = target;
+  if ((itemNumber === undefined && title === undefined) ||
+      (itemNumber !== undefined && (!Number.isSafeInteger(itemNumber) || itemNumber < 1)) ||
+      (title !== undefined && (typeof title !== 'string' || !title.trim()))) {
+    throw Error('需要待办的编号或原名。');
+  }
+  const matches = (context.state?.seed_items ?? []).filter(item => item.status !== 'shelved' &&
+    (itemNumber === undefined || item.itemNumber === itemNumber) &&
+    (title === undefined || item.title === title.trim()));
+  if (matches.length !== 1 || !matches[0].seedId?.startsWith('seed_'))
+    throw Error('没能确定是哪条待办，请核对编号和标题。');
+  return matches[0];
+}
+
 // 同一批日程不能隐式丢掉其中某一项的重复规则、提醒类型或续接编号。
-function creation(args) {
+function creation(args, context) {
   checkFields(args, ['events', 'clarification']);
   if (!Array.isArray(args.events) || !args.events.length || args.events.length > 5) throw Error('需要一到五场日程。');
   const batch = args.events.length > 1 || Object.hasOwn(args, 'clarification');
   const fields = WECHAT_TOOL_SCHEMAS['calendar.create_event'].parameters.properties;
   const events = args.events.map(item => {
-    checkFields(item, [...Object.keys(fields), 'kind', 'recurrence']);
-    const { kind = 'event', ...event } = item;
+    checkFields(item, [...Object.keys(fields).filter(key => key !== 'sourceIds'), 'kind', 'recurrence', 'sourceTodo']);
+    const { kind = 'event', sourceTodo, ...event } = item;
+    if (sourceTodo !== undefined) {
+      if (batch || kind !== 'event' || event.recurrence || event.continuationId || context.inputOrigin?.type === 'image_text')
+        throw Error('请单独安排一条待办。');
+      const source = resolveTodoSource(sourceTodo, context);
+      if (event.title !== undefined && event.title !== source.title)
+        throw Error('日程标题和选中的待办不一致，请核对原名。');
+      event.title = source.title;
+      event.sourceIds = [source.seedId];
+    }
     const recurring = Object.hasOwn(event, 'recurrence');
     const { recurrence, ...common } = event;
     if (!hasValidEventParameterShape(common)) throw Error('请核对日程日期、钟点和提醒字段。');
@@ -178,7 +208,7 @@ function edit(toolName, args) {
 function route(name, args, context) {
   switch (name) {
     case 'select_confirm_pending': return confirmation(args, context);
-    case 'select_calendar_create': return creation(args);
+    case 'select_calendar_create': return creation(args, context);
     case 'select_calendar_update':
       if (!args.target || (!args.patch && !args.adjustment)) throw Error('请提供修改对象和修改内容。');
       return edit('calendar.update_event', args);

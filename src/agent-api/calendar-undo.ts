@@ -1,4 +1,5 @@
 // 撤回单场写入前核对最新日历，用原有的更新、删除和提醒同步流程执行。
+import { lastEventStateFromCalendarEvent } from '../state/calendar-event.js';
 import type { CalendarAdapter } from '../calendar/action-executor.js';
 import { hasCompleteCalendarList } from '../calendar/read-completeness.js';
 import type { FeishuCalendarEvent } from '../calendar/feishu/types.js';
@@ -11,7 +12,14 @@ import { executeDeleteConfirmation, pendingDeleteItemFromCalendarEvent } from '.
 import { formatCalendarEventDetail } from '../reply/event-format.js';
 
 // 仅使用真实且完整的单场写入快照。部分成功、批量操作和未知写入不能覆用旧快照。
-export function rememberCalendarWrite(input: CalendarAgentRequest, result: CalendarAgentResponse, writes: ObservedWrite[]) {
+export function rememberCalendarWrite(input: CalendarAgentRequest, result: CalendarAgentResponse, writes: ObservedWrite[], action?: CalendarAction) {
+  // 读列表或切换目标后不再拥有快速删除资格。回放不能重置时间。
+  const last = input.state.snapshot().last_event;
+  if (last?.createdByBotAt && result.actionType !== 'replayed' &&
+      (writes.length || result.calendarChanged || action?.type !== 'conversation_reply' || action.kind !== 'acknowledge')) {
+    const { createdByBotAt, ...ordinary } = last;
+    input.state.update({ last_event: ordinary });
+  }
   if (input.presentation !== 'wechat' || result.actionType === 'undo_calendar_write' || (!writes.length && !result.calendarChanged)) return;
   const previous = input.state.snapshot();
   const write = writes.length === 1 ? writes[0] : undefined;
@@ -20,7 +28,15 @@ export function rememberCalendarWrite(input: CalendarAgentRequest, result: Calen
   if (previous.last_calendar_write?.status === 'awaiting_delete' && previous.pending_delete
       && !('items' in previous.pending_delete) && previous.pending_delete.eventId === previous.last_calendar_write.after.id)
     input.state.clearPendingDelete();
-  input.state.update({ last_calendar_write: next });
+  // 只能从单场新建成功回执签发，批量、恢复、重复系列与改期不会获得资格。
+  const instant = input.now ? Date.parse(input.now) : Date.now();
+  const fresh = next?.kind === 'create' && next.after.id === previous.last_event?.eventId &&
+    result.actionType === 'create_event' && (action?.type === 'create_event' || action?.type === 'confirm_create') &&
+    Number.isFinite(instant) && write?.event;
+  input.state.update({
+    last_calendar_write: next,
+    ...(fresh ? { last_event: lastEventStateFromCalendarEvent(fresh, new Date(instant).toISOString()) } : {}),
+  });
 }
 
 // 一次完整读取要能在同一天唯一定位同一事件，确认之前没有其他改动。

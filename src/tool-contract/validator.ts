@@ -10,7 +10,7 @@ import {validScopeRemainder} from '../dialogue/scope-remainder.js';
 // 工具调用校验器：在执行前校验 toolName 和 arguments，危险删除默认失败关闭。
 
 import {getPreparedToolMetadata,setPreparedToolMetadata} from "../state/prepared-tool.js";
-import {normalizeDialogueQuery,normalizeConversationReply,type ConversationReplyArguments,COMPOSABLE_ACTIONS} from "../dialogue/contracts.js";
+import {normalizeDialogueQuery,normalizeConversationReply,type ConversationReplyArguments,COMPOSABLE_ACTIONS,validComposedReschedule} from "../dialogue/contracts.js";
 import {normalizeTodoConstraints,type TodoConstraints} from "../contract/todo-constraints.js";
 import {normalizeTodoNotes} from "../contract/todo-notes.js";
 import { normalizeTodoReminderAt } from "../contract/todo-reminder.js";
@@ -35,7 +35,7 @@ import { normalizeRecurrenceRule } from "../contract/recurrence.js";
 import { normalizeAvailabilityMessage, normalizeCreateClarification } from "../contract/index.js";
 import { hasValidEventParameterShape } from "../contract/event-parameters.js";
 import {normalizeRangeAction,type RangePlanningAction,type RangeConfirmAction} from "../contract/range-plan.js";
-import { TOOL_NAMES, type CalendarToolName } from "./schemas.js";
+import { COMPOSABLE_TOOL_NAMES, TOOL_NAMES, type CalendarToolName } from "./schemas.js";
 import { hasStartTimeEvidence } from "./time-evidence.js";
 import { businessQuestionForMissing, isBusinessSettingsTopic, normalizeBusinessMissing } from "../business-scope/index.js";
 
@@ -1044,6 +1044,43 @@ function fail(reason: ToolValidationFailureReason, message: string): ToolValidat
 }
 
 // 组合动作逐个经过同一工具校验；拒绝递归、隐式确认和扩大直接创建容量。
-function validateComposedTurn(value:Record<string,unknown>,options:ToolValidationOptions):ToolValidationResult{if(Object.keys(value).some(k=>k!=='steps')||!Array.isArray(value.steps)||!value.steps.length||value.steps.length>4)return fail('invalid_arguments','同一轮最多处理四项明确业务要求。');const actions:import('../contract/index.js').CalendarAction[]=[];let clarifying=false;for(const step of value.steps){if(!isRecord(step)||!['calendar.create_event','calendar.create_recurring_event','calendar.create_reminder','calendar.create_events','assistant.remember_todo','assistant.remind_todo','calendar.list_events','assistant.review_agenda','assistant.clarify'].includes(String(step.toolName)))return fail('guard_rejected','确认、删除和修改需使用各自的受控流程。');if(step.toolName==='assistant.clarify')clarifying=true;else if(clarifying)return fail('guard_rejected','待补事项需要连续放在本轮末尾，追问之后不能再执行其他操作。');const meta=getPreparedToolMetadata(step);const result=validateToolCall(step,meta?{...options,sourceText:meta.sourceText,bareClockEvidence:meta.bareClockEvidence}:options);if(!result.ok)return result;const action=toolCallToCalendarAction(result.call);if(meta)setPreparedToolMetadata(action,meta);if(!COMPOSABLE_ACTIONS.has(action.type))return fail('guard_rejected','组合要求含不可执行步骤。');actions.push(action);}const checked=normalizeDialogueActionForTools(actions);return checked?{ok:true,call:{toolName:'assistant.compose_turn',arguments:{actions:checked}}}:fail('guard_rejected','组合要求重复或超过创建数量，尚未执行。');}
+function validateComposedTurn(value: Record<string, unknown>, options: ToolValidationOptions): ToolValidationResult {
+  if (Object.keys(value).some(k => k !== 'steps') || !Array.isArray(value.steps) || !value.steps.length || value.steps.length > 4)
+    return fail('invalid_arguments', '同一轮最多处理四项明确业务要求。');
+  const actions: import('../contract/index.js').CalendarAction[] = [];
+  let clarifying = false;
+  for (const step of value.steps) {
+    if (!isRecord(step) || !COMPOSABLE_TOOL_NAMES.includes(String(step.toolName)))
+      return fail('guard_rejected', '这个操作需要走单独的核对流程。');
+    if (step.toolName === 'assistant.clarify') clarifying = true;
+    else if (clarifying) return fail('guard_rejected', '待补事项需要连续放在本轮末尾，追问之后不能再执行其他操作。');
+    const meta = getPreparedToolMetadata(step);
+    const evidence = meta ? { ...options, sourceText: meta.sourceText, bareClockEvidence: meta.bareClockEvidence } : options;
+    const result = validateToolCall(step, evidence);
+    if (!result.ok) return result;
+    if (step.toolName === 'calendar.update_event') {
+      // 先检查原始字段，避免下层归一化丢弃未知参数后误接受改期。
+      const args = step.arguments;
+      const target = result.call.toolName === 'calendar.update_event' ? result.call.arguments.target : undefined;
+      if (!target || !isRecord(args) || !isRecord(args.target) ||
+          Object.keys(args.target).some(key => !Object.hasOwn(target, key)) ||
+          Object.keys(args).some(key => key !== 'target' && key !== 'patch') ||
+          !isRecord(args.patch) || Object.keys(args.patch).some(key => !['date','startTime','startTimeEvidence'].includes(key)))
+        return fail('guard_rejected', '组合里只能调整单场的日期或开始时间。');
+      if (args.patch.startTime !== undefined && (!evidence.sourceText ||
+          !hasStartTimeEvidence(args.patch, evidence.sourceText, { bareClockEvidence: evidence.bareClockEvidence })))
+        return fail('guard_rejected', '改期需要在 patch.startTimeEvidence 里保留原话中的新钟点。');
+    }
+    const action = toolCallToCalendarAction(result.call);
+    if (meta) setPreparedToolMetadata(action, meta);
+    if (!COMPOSABLE_ACTIONS.has(action.type)) return fail('guard_rejected', '组合要求含不可执行步骤。');
+    actions.push(action);
+  }
+  if (!validComposedReschedule(actions))
+    return fail('guard_rejected', '组合改期只支持先调整一场，再记待办、提醒或追问缺失信息。');
+  const checked = normalizeDialogueActionForTools(actions);
+  return checked ? { ok: true, call: { toolName: 'assistant.compose_turn', arguments: { actions: checked } } }
+    : fail('guard_rejected', '组合要求重复或超过创建数量，尚未执行。');
+}
 // 聚合校验不改变已验证动作；避免同一事项被两步重复提交。
 function normalizeDialogueActionForTools(actions:import('../contract/index.js').CalendarAction[]){let count=0;const seen=new Set<string>();for(const action of actions){const events=action.type==='create_events'?action.events:action.type==='create_event'||action.type==='create_recurring_event'?[action.event]:[];count+=events.length;if(count>5)return null;for(const event of events){const key=JSON.stringify([event.title,event.date,event.startTime]);if(seen.has(key))return null;seen.add(key);}}return actions;}

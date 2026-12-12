@@ -26,7 +26,7 @@ flowchart TD
 - Use the model and tool schemas for new intent handling. Use server-owned state to bind confirmations to the exact preview and check its age, identity, and scope. Use regular expressions for structured formats such as dates, times, durations, and meeting access details. Do not add phrase lists or patterns for deciding intent.
 - Tool contracts validate all model-selected actions before execution.
 - Calendar writes, updates, and deletions are performed only by the calendar API.
-- Schedule proposals, deletes, and conflict resolution require confirmation before final write actions.
+- Schedule proposals and conflict resolution require confirmation. Deletions require a preview except for the verified WeChat retraction described below.
 - The todo inbox stores unscheduled items separately from calendar events.
 - Local memory can provide schedule preferences, but it cannot write or move calendar events by itself.
 - Secrets stay in `.env`; non-secret defaults stay in `config/settings.local.json`.
@@ -53,7 +53,11 @@ The queue wakes at the persisted batch deadline. The direct bridge keeps a local
 
 The reminder worker records the latest delivered item for that WeChat binding and conversation. Calendar follow-ups verify the original calendar. Todo follow-ups verify the exact todo and sent receipt. The scoped store changes a todo and its pending notification in the same transaction. A late completion clears its pending notification. The evening briefing asks about an untouched todo after five days and waits for the user's decision.
 
-Undo stores the most recent verified single-event write and its source calendar. A complete calendar read must still match that snapshot before the existing executor can reverse it. Undoing a creation uses the same deletion confirmation and reminder cleanup as a regular deletion.
+Undo stores the most recent verified single-event write and its source calendar. A complete calendar read must still match that snapshot before the existing executor can reverse it. Explicitly deleting the last newly created single event in WeChat can skip the preview for five minutes. The original calendar binding, creation timestamp, event ID and current fields must match. Lists, edits, recurrence, lookups, batch actions and ambiguous results never grant this exception. The ordinary deletion executor still owns cleanup.
+
+The WeChat create facade resolves a source todo by its displayed number or unique title. The resulting source ID follows the draft through conflicts. The executor checks the source before writing and only completes it after a calendar receipt. The reply also checks the returned todo list. A mixed voice turn may reschedule one event before independent todo steps. Each step keeps its own evidence and receipt.
+
+The media reader preserves speaker turns. Only the decision model interprets negotiations. The image path always stages a draft. Single-day reads and write receipts share the travel checks in src/reply/event-format.ts. The existing notification worker calls weekend-briefing.mjs in the owner's time zone. Weekly summaries require a complete seven-day read and never trigger an extra delivery.
 
 The notification role runs a daily memory sweep at each person's local hour. It saves the derived experience and that day's marker together. Confirmed preferences stay authoritative. Recurrence rules used for writes and reminders share a single representation. The WeChat media bridge can transcribe or read supplied attachments through cloud endpoints after a bounded conversion. Image output can only enter the calendar through the confirmation flow.
 

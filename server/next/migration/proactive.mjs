@@ -10,7 +10,8 @@ export function proactiveHistory(value) {
 
 // 个人早晚报只启用旧循环明确迁移的模式，不给其他个人套用默认时间。
 export function proactiveSchedule(value) {
-  shape(value, ['enabled', 'timezone', 'modes', 'morningTime', 'eveningTime', 'windowMinutes', 'intervalSeconds', 'conversationId']);
+  shape(value, ['enabled', 'timezone', 'modes', 'morningTime', 'eveningTime', 'windowMinutes', 'intervalSeconds', 'conversationId', 'quietWeekendMorning']);
+  if (value.quietWeekendMorning !== undefined && typeof value.quietWeekendMorning !== 'boolean') throw new MigrationError('invalid_proactive_schedule');
   const clock = time => typeof time === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
   if (typeof value.enabled !== 'boolean' || !Array.isArray(value.modes) || value.modes.length > 2 || value.modes.some(mode => !['morning', 'evening'].includes(mode)) || new Set(value.modes).size !== value.modes.length || value.enabled !== (value.modes.length > 0) || !clock(value.morningTime) || !clock(value.eveningTime) || !Number.isSafeInteger(value.windowMinutes) || value.windowMinutes < 1 || value.windowMinutes > 120 || !Number.isSafeInteger(value.intervalSeconds) || value.intervalSeconds < 1 || value.intervalSeconds > 3600 || value.conversationId !== 'default') throw new MigrationError('invalid_proactive_schedule');
   if (typeof value.timezone !== 'string' || !value.timezone.trim()) throw new MigrationError('invalid_proactive_schedule');

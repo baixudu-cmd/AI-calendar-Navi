@@ -4,9 +4,10 @@ import { createDeliveryService } from './index.mjs';
 import { createCoreStores } from '../core/stores.mjs';
 import { effectiveSessionState } from '../core/session.mjs';
 import { memoryOfferMessage, prepareMemoryOffer, rememberMemoryOffer, reserveMemoryOffer } from '../core/memory-offers.mjs';
+import { isQuietMorning, nextWeekSummary, withWeekOverview } from './weekend-briefing.mjs';
 import { morningTodoSlot } from './briefing-todo-slot.mjs';
 
-export const BRIEFING_DEFAULTS = Object.freeze({ morningTime: '08:30', eveningTime: '20:30', windowMinutes: 10, intervalSeconds: 60, modes: Object.freeze(['morning', 'evening']), conversationId: 'default' });
+export const BRIEFING_DEFAULTS = Object.freeze({ quietWeekendMorning: true, morningTime: '08:30', eveningTime: '20:30', windowMinutes: 10, intervalSeconds: 60, modes: Object.freeze(['morning', 'evening']), conversationId: 'default' });
 const keyId = value => createHash('sha256').update(value).digest('hex');
 // 属性顺序不改变待办事实，任何字段实际变化都阻止旧快照覆盖新记录。
 function stable(value) { return Array.isArray(value) ? value.map(stable) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])])) : value; }
@@ -15,8 +16,9 @@ const fail = () => Object.assign(Error('早晚报个人配置无效，未发送'
 
 // 宿主配置之外，每个个人接管记录仍须明确开启早晚报。
 export function briefingSettings(value, timezone) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['enabled', 'timezone', 'modes', 'morningTime', 'eveningTime', 'windowMinutes', 'intervalSeconds', 'conversationId'].includes(key)) || typeof value.enabled !== 'boolean') throw fail();
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['enabled', 'quietWeekendMorning', 'timezone', 'modes', 'morningTime', 'eveningTime', 'windowMinutes', 'intervalSeconds', 'conversationId'].includes(key)) || typeof value.enabled !== 'boolean') throw fail();
   const config = { ...BRIEFING_DEFAULTS, ...value, timezone: value.timezone === undefined ? timezone : value.timezone };
+  if (typeof config.quietWeekendMorning !== 'boolean') throw fail();
   if (!Array.isArray(config.modes) || !config.modes.length || config.modes.some(mode => !['morning', 'evening'].includes(mode)) || new Set(config.modes).size !== config.modes.length) throw fail();
   for (const key of ['morningTime', 'eveningTime']) if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(config[key])) throw fail();
   if (!Number.isInteger(config.windowMinutes) || config.windowMinutes < 1 || config.windowMinutes > 120 || !Number.isInteger(config.intervalSeconds) || config.intervalSeconds < 1 || config.intervalSeconds > 3600 || typeof config.conversationId !== 'string' || !config.conversationId.trim() || config.conversationId.length > 200 || /[\x00-\x1f\x7f]/.test(config.conversationId)) throw fail();
@@ -137,12 +139,21 @@ export function createBriefingWorker({ repository, modules, calendars, identity,
   }
 
   // 原算法只修改副本，发送未知或失败均不推进待办。
-  async function prepare(scope, config, mode, today, targetDate) {
+  async function prepare(scope, config, mode, today, targetDate, claimed = false) {
     const { adapter, listed, raw, seeds, pendingState, digest } = await readFacts(scope, config, targetDate);
     const active = seeds.filter(item => item.status !== 'shelved');
+    // today 已经是用户当地日期，按 UTC 取星期只为避免再按宿主时区偏移。
+    const weekday = new Date(today + 'T00:00:00Z').getUTCDay();
+    if (mode === 'morning' && config.quietWeekendMorning && [0, 6].includes(weekday) && !listed.data.length &&
+        await isQuietMorning({ active, today, timezone: config.timezone, repository, scope })) return undefined;
     const overview = modules.overview.buildStatusOverview({ presentation: 'wechat', state: pendingState, seedItems: active, today, now: new Date(clock()).toISOString(), timezone: config.timezone });
     const availableHabit = mode === 'evening' && memoryOffersEnabled ? await prepareMemoryOffer(repository, scope, pendingState, clock()) : undefined;
-    if (!availableHabit && !listed.data.length && overview === modules.overview.buildStatusOverview({ presentation: 'wechat', state: {}, seedItems: [], today })) return undefined;
+    const empty = !availableHabit && !listed.data.length &&
+      overview === modules.overview.buildStatusOverview({ presentation: 'wechat', state: {}, seedItems: [], today });
+    // 正常只在实际发送前多查一次。周一为空时，若周内另有安排，仍可生成本次晚报。
+    const week = mode === 'evening' && weekday === 0 && (claimed || empty)
+      ? await nextWeekSummary({ adapter, modules, monday: targetDate }) : undefined;
+    if (empty && !week?.count) return undefined;
     const shadow = modules.seed.createMemorySeedLiteStore(seeds);
     let message;
     const result = await modules.proactive.runProactiveBriefing({ presentation: 'wechat', mode, today, now: new Date(clock()).toISOString(), timezone: config.timezone, calendar: { listEvents: async query => { if (query.date !== targetDate) throw Error('早晚报读取日期不一致'); return listed; } }, store: { hasSent: async () => false, markSent: async () => { throw Error('生成器不能提前写入发送回执'); } }, seedStore: shadow, pendingState, commit: false, delivery: { deliver: async value => { message = value; return { ok: true, mode: 'prepared', message: '已生成待发送简报' }; } } });
@@ -163,7 +174,7 @@ export function createBriefingWorker({ repository, modules, calendars, identity,
     return {
       kind: 'briefing', key: message.key, mode, date: targetDate, timezone: config.timezone, conversationId: config.conversationId,
       configDigest: fingerprint(config), factsDigest: digest,
-      message: [message.message, todoSlot, memoryOffer && memoryOfferMessage(memoryOffer)].filter(Boolean).join('\n\n'), seedProgress,
+      message: [withWeekOverview(message.message, week, active, reviewedItem, { now: clock(), today, timezone: config.timezone }), todoSlot, memoryOffer && memoryOfferMessage(memoryOffer)].filter(Boolean).join('\n\n'), seedProgress,
       ...(result.todoList ? { todoList: result.todoList } : {}),
       ...(reviewedItem ? { eveningReview: { seedId: reviewedItem.seedId, beforeHash: fingerprint(reviewedItem) } } : {}),
       ...(memoryOffer ? { memoryOffer } : {}),
@@ -202,7 +213,7 @@ export function createBriefingWorker({ repository, modules, calendars, identity,
       if (claim) {
         // 重新领取后读取当前事实；只有当前代际尚未越过发送边界时才替换旧消息。
         let payload;
-        try { payload = await prepare(scope, config, mode, local.date, date); }
+        try { payload = await prepare(scope, config, mode, local.date, date, true); }
         catch (error) { await delivery.release(scope, claim, { retryAt: clock() + config.intervalSeconds * 1000, reason: '尚未发送，等待重新核对完整事实。' }); throw error; }
         if (!payload) { await delivery.release(scope, claim, { retryAt: clock() + config.intervalSeconds * 1000, reason: '当前没有待处理事项，尚未发送。' }); continue; }
         claim = await delivery.replaceClaimed(scope, claim, { target: { ...owner.route, epoch: owner.epoch }, payload });

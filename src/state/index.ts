@@ -21,6 +21,7 @@ import { normalizePendingImagePreview, type ImagePreview } from './image-preview
 import { DEFAULT_EVENT_DURATION_MINUTES } from '../calendar/time-interval.js';
 
 export type LastEventState = {
+  createdByBotAt?: string;
   recurringSeries?:boolean;
   reminderContext?:true;
   eventId: string;
@@ -295,6 +296,8 @@ function normalizeLastEvent(value: unknown): LastEventState | null {
   return {
     eventId: value.eventId,
     ...(value.recurringSeries===true?{recurringSeries:true}:{}),
+    ...(isNonEmptyString(value.createdByBotAt) && Number.isFinite(Date.parse(value.createdByBotAt)) &&
+      new Date(value.createdByBotAt).toISOString() === value.createdByBotAt ? { createdByBotAt: value.createdByBotAt } : {}),
     ...(value.reminderContext===true?{reminderContext:true}:{}),
     title: value.title as string,
     ...(isNonEmptyString(value.date) ? { date: value.date } : {}),

@@ -203,7 +203,9 @@ export async function completeSeedLiteSources(sourceIds: string[], seedStore: Se
   if (!seedStore) return;
   const seedIds = sourceIds.filter((sourceId) => sourceId.startsWith("seed_"));
   if (seedIds.length === 0) return;
-  syncSeedLiteState(state, await seedStore.complete(seedIds));
+  const remaining = await seedStore.complete(seedIds);
+  syncSeedLiteState(state, remaining);
+  if (remaining.some(item => seedIds.includes(item.seedId))) throw Error('待办仍在，无法确认已经划掉。');
 }
 
 // 构造短期状态里的活跃、搁置和 Watchlist 分组列表，给模型下一轮结构化续接使用。

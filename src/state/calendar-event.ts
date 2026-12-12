@@ -4,11 +4,12 @@ import type { FeishuCalendarEvent } from "../calendar/feishu/types.js";
 import type { BriefingItemState, LastEventState } from "./index.js";
 
 // 从日历执行结果里提取用户后续可引用的 last_event 状态。
-export function lastEventStateFromCalendarEvent(event: FeishuCalendarEvent): LastEventState {
+export function lastEventStateFromCalendarEvent(event: FeishuCalendarEvent, createdByBotAt?: string): LastEventState {
   const start = splitDateTime(event.start);
 
   return {
     eventId: event.id,
+    ...(createdByBotAt ? { createdByBotAt } : {}),
     title: event.title,
     ...(start.date ? { date: start.date } : {}),
     ...(start.startTime ? { startTime: start.startTime } : {}),

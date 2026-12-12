@@ -4,7 +4,7 @@ import type {SeedLiteItem} from '../seed-lite/index.js';
 import { recurrenceCadence } from '../contract/recurrence.js';
 
 export type SeedCaptureReplyItem=Pick<SeedLiteItem,'title'|'targetDate'|'startTime'|'recurrence'|'reminderAt'|'reminderAtStart'|'durationMinutes'|'durationEstimated'|'priority'|'deadline'|'preferredWindow'|'splitAllowed'|'minBlockMinutes'|'status'>;
-type TodoReplyOptions = { presentation?: 'wechat'|'standalone'; now?: string; timezone?: string; scheduledAt?: string };
+type TodoReplyOptions = { presentation?: 'wechat'|'standalone'; now?: string; timezone?: string; scheduledAt?: string; composedStep?: boolean };
 
 // 新接口接收保存结果；旧调用方仍可只传标题。
 export function formatSeedCaptureReply(value: string | SeedCaptureReplyItem, options: TodoReplyOptions = {}): string {
@@ -37,7 +37,7 @@ function formatWechatCapture(item: SeedCaptureReplyItem, options: TodoReplyOptio
   const deadline = item.deadline && naturalDateLabel(item.deadline, options).split('（')[0];
   if (timing) return `记下了，${timing}处理「${title}」。`;
   if (deadline) return `记下了，「${title}」${deadline}前完成。`;
-  return '记下了，回头别忘。';
+  return options.composedStep ? `记下了「${title}」。` : '记下了，回头别忘。';
 }
 
 // 把投递回执上的绝对时间转回用户钟点，跨日仍会说明日期。

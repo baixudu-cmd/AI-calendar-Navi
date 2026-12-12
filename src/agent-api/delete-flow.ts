@@ -1,5 +1,6 @@
 // 删除流程：解析待确认项目，确认后执行删除，再同步提醒与会话状态。
 
+import { sameUndoEvent } from '../state/calendar-undo.js';
 import {calendarEventInterval} from "../calendar/time-interval.js";
 import {hasCompleteCalendarList} from "../calendar/read-completeness.js";
 import type { CalendarAdapter } from "../calendar/action-executor.js";
@@ -12,7 +13,16 @@ import type { WechatReminderStore } from "../wechat-reminder/index.js";
 import { synchronizeCalendarDeletion } from "./post-write.js";
 import { findEventsByStructuredQuery, parseEventStart,type TargetQueryClock } from "./event-query.js";
 
-// 从历史引用找到的场次要回读。微信只返回预览，独立入口仍保留原来的单项执行资格。
+// 微信只允许撤回同会话中刚写入的单场。使用服务器时钟，不接受模型提供的时间。
+function canRetractCreation(state: ShortTermStateStore, event: FeishuCalendarEvent, clock: TargetQueryClock) {
+  const { last_event: last, last_calendar_write: write, pending_delete } = state.snapshot();
+  if (!last?.createdByBotAt || last.reminderContext || last.recurringSeries || pending_delete ||
+      write?.kind !== 'create' || write.status !== 'ready' || last.eventId !== event.id) return false;
+  const age = (clock.now ? Date.parse(clock.now) : Date.now()) - Date.parse(last.createdByBotAt);
+  return age >= 0 && age <= 5 * 60_000 && sameUndoEvent(write.after, event);
+}
+
+// 历史引用先从日历完整回读。只有最新单场与写入回执完全一致才豁免预览。
 export async function resolvePendingDelete(
   action: Extract<CalendarAction, { type: 'request_delete_event' }>,
   state: ShortTermStateStore,
@@ -30,17 +40,19 @@ export async function resolvePendingDelete(
   const current = await readDeleteTargets(calendar, [pending]);
   if (!current)
     return { ok: false, message: '我现在没核对到原来的日程。你可以先查一下这天的安排。' };
-  const [item] = current;
+  const item = pendingDeleteItemFromCalendarEvent(current[0]);
+  const hot = previewOnly && action.target.kind === 'last_event' &&
+    (!action.target.eventId || action.target.eventId === pending.eventId) && canRetractCreation(state, current[0], clock);
   const candidate = { ...item, source: pending.source, ...(pending.itemNumber ? { itemNumber: pending.itemNumber } : {}) };
   return {
     ok: true,
     pendingDelete: candidate,
-    ...(!previewOnly && !item.recurringSeries && sameDeleteTarget(pending, item) ? { canCommit: true } : {}),
+    ...((!previewOnly || hot) && !item.recurringSeries && sameDeleteTarget(pending, item) ? { canCommit: true } : {}),
   };
 }
 
 // 按预览涉及的日期回读，先核对完整性，再用供应商编号逐一定位。
-async function readDeleteTargets(calendar: CalendarAdapter, items: PendingDeleteItemState[]): Promise<PendingDeleteItemState[] | undefined> {
+async function readDeleteTargets(calendar: CalendarAdapter, items: PendingDeleteItemState[]): Promise<FeishuCalendarEvent[] | undefined> {
   const dates = items.flatMap(item => item.date ? [item.date] : []).sort();
   if (!dates.length || dates.length !== items.length) return;
   const first = dates[0], last = dates[dates.length - 1];
@@ -54,7 +66,7 @@ async function readDeleteTargets(calendar: CalendarAdapter, items: PendingDelete
   const byId = new Map(listed.data.map(event => [event.id, event]));
   const found = items.map(item => byId.get(item.eventId));
   if (found.some(event => !event || event.readonly)) return;
-  return found.map(event => pendingDeleteItemFromCalendarEvent(event!));
+  return found as FeishuCalendarEvent[];
 }
 
 // 确认时以预览中的日期、标题、时间、地点和重复范围为准，防止误删已改动的场次。
@@ -68,7 +80,7 @@ function sameDeleteTarget(preview: PendingDeleteItemState, current: PendingDelet
 // 预览之后如果真实场次变了，请用户重新看一遍，避免直接删掉已经改动的会。
 async function verifyDeletePreview(calendar: CalendarAdapter, items: PendingDeleteItemState[]) {
   const actual = await readDeleteTargets(calendar, items);
-  return actual?.every((item, index) => sameDeleteTarget(items[index], item));
+  return actual?.every((item, index) => sameDeleteTarget(items[index], pendingDeleteItemFromCalendarEvent(item)));
 }
 
 // 原引用和历史清单仅用于定位候选，不能直接证明当前日历状态。

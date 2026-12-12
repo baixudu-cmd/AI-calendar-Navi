@@ -96,7 +96,7 @@ Core rules:
 - User intent is interpreted once by the model.
 - Every model-selected tool is validated before execution.
 - Calendar writes are confirmed by the calendar API result.
-- Deletion, conflict handling, and schedule proposals use confirmation gates.
+- Conflict handling, schedule proposals and ordinary deletes use confirmation gates. Only the last newly created, unchanged single event may be removed directly in WeChat within five minutes, after a fresh read from the original calendar.
 - Local memory can influence proposals but never writes the calendar by itself.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/api/capability-apis.md](docs/api/capability-apis.md).

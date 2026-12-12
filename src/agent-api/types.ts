@@ -25,6 +25,8 @@ export type CalendarAgentRequest = {
   media?: CalendarAgentMedia;
   imagePreviewOnly?: boolean;
   voiceTranscript?: boolean;
+  // 同条消息包含多个动作时，每条待办回执都要写明事项。
+  composedStep?: boolean;
   selectImageDraftCalendar?: () => boolean;
   state: ShortTermStateStore;
   decisionClient: DecisionClient;
