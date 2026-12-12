@@ -1,5 +1,6 @@
 import { durationParameters, likelyDuration, normalizeDurationTool } from '../legacy/contract/duration-tool.js';
 // Navi模型循环按需读取事实后选择业务动作，写入仍由核心服务核对并执行。
+import { buildFacadeSpecs, resolveFacade } from './tool-facade.mjs';
 import { Agent, Runner, tool } from '@openai/agents';
 import { createGatewayModel, textTransport } from './gateway-model.mjs';
 import { prepareCoreAction } from '../core/legacy-loader.mjs';
@@ -71,10 +72,16 @@ function actionDescription(modules, toolName) {
 
 // 查询范围先经过原业务合同校验，所有来源事实带完整性和当前读取时间。
 async function inspectCalendar({ modules, calendar, query, now, contextRefs }) {
-  const checked = modules.tool.validateToolCall({ toolName: 'calendar.list_events', arguments: query });
+  // 决策读取沿用 31 天上限，适配器只接收已核对的日期，不能让模型传入其他字段。
+  if (!query || Object.keys(query).some(key => !['date', 'range'].includes(key)) ||
+      (query.range && Object.keys(query.range).some(key => !['startDate', 'endDate'].includes(key)))) {
+    return { ok: false, complete: false, error: '只接受日期或日期范围' };
+  }
+  const checked = modules.tool.validateToolCall({ toolName: 'calendar.list_events', arguments: { ...query, forDecision: true } });
   if (!checked.ok) return { ok: false, complete: false, error: checked.message };
+  const { forDecision, ...verifiedQuery } = checked.call.arguments;
   let result;
-  try { result = await calendar.listEvents(query); } catch { return { ok: false, complete: false, error: '没有完整读到日历' }; }
+  try { result = await calendar.listEvents(verifiedQuery); } catch { return { ok: false, complete: false, error: '没有完整读到日历' }; }
   if (!result.ok || !modules.completeness.hasCompleteCalendarList(result)) return { ok: false, complete: false, error: '没有完整读到日历' };
   if (result.data.length > 100 || Buffer.byteLength(JSON.stringify(result.data)) > 32768) return { ok: false, complete: false, error: '查询结果较多，请缩小日期范围' };
   const events = result.data.map(event => Object.fromEntries(['title', 'start', 'end', 'location', 'notes', 'busy', 'recurrence', 'reminderMinutes', 'reminderAtStart'].filter(key => event[key] !== undefined).map(key => [key, event[key]])));
@@ -111,6 +118,13 @@ const EXTENDED_ACTIONS = new Set([
 const EXTENDED_SPECIAL_TOOLS = new Set([
   'select_calendar_compare_duration', 'select_calendar_reuse_event_slot', 'select_calendar_copy_event',
 ]);
+// 只有这些内部动作还需要独立参数。扩展档继续共用门面，不能用旧确认入口绕开引用核对。
+const DAILY_ACTIONS = new Set(['assistant.clarify', 'calendar.propose_schedule', 'calendar.draft_availability_message']);
+const MORE_ACTIONS = new Set([
+  ...[...EXTENDED_ACTIONS].filter(name => name !== 'calendar.confirm_plan'),
+  'assistant.compose_turn', 'calendar.update_and_create_events', 'assistant.manage_todos',
+]);
+const INSPECTIONS = new Set(['inspect_calendar', 'inspect_todos', 'inspect_memory']);
 const TOOL_SPECS = new WeakMap();
 
 // 每个宿主只整理一次定义，调用处理器仍按当前会话创建。
@@ -124,11 +138,6 @@ function actionSpecs(modules) {
     return { name, schema: { name: actionToolName(name), description: actionDescription(modules, name), parameters, strict: false } };
   }));
   return TOOL_SPECS.get(contract);
-}
-
-// 日常和扩展两套工具保持定义及顺序不变，缺少确认对象时在执行层拒绝。
-function actionsForProfile(actions, extended) {
-  return actions.filter(({ name }) => extended || !EXTENDED_ACTIONS.has(name)).map(({ tool }) => tool);
 }
 
 // 只识别忙闲表的基本结构。其他表达由模型在需要完整工具时主动交回。
@@ -285,7 +294,9 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       if (!Number.isSafeInteger(budget.maxReads) || budget.maxReads < 0 || budget.maxReads > 32) throw Error('本轮读取预算无效');
       const controller = AbortSignal.timeout(limits.timeoutMs || 120000), turnSignal = signal ? AbortSignal.any([signal, controller]) : controller;
       const maxCalls = limits.maxModelCalls || 6;
-      const context = modules.prompt.buildModelDecisionContext(request);
+      // 运行时明确指定微信门面。未声明版本的独立调用方仍可沿用原工具协议。
+      const facade = modelRequest?.toolProtocol === 'facade';
+      const context = facade ? modules.prompt.buildWechatDecisionContext(request) : modules.prompt.buildModelDecisionContext(request);
       const clockEvidenceByLine = inputOrigin.type === 'text' && request.text.includes('\n')
         ? verifiedClocksByLine(request.text, modules.tool.hasStartTimeEvidence, request) : [];
       if (clockEvidenceByLine.length > 1) context.clockEvidenceByLine = clockEvidenceByLine;
@@ -362,15 +373,24 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       const table = hasAvailabilityTable(request.text);
       const planActive = Boolean(context.state?.pending_plan);
       const decisionMode = mode === 'auto' ? planActive || table ? 'thinking' : 'fast' : mode;
-      const model = createGatewayModel({complete, model:'navi-' + decisionMode, fallbackModel:decisionMode === 'fast' ? 'navi-thinking' : undefined,
+      // 在 SDK 分发前识别整批读取。读写混发时只允许取事实，避免用还没读到的结果做决定。
+      let inspectionBatch = false;
+      const incompleteDays = new Set();
+      const completeDecision = async (...args) => {
+        const response = await complete(...args);
+        inspectionBatch = response.choices?.[0]?.message?.tool_calls?.some(call => INSPECTIONS.has(call.function?.name)) === true;
+        return response;
+      };
+      const model = createGatewayModel({complete: completeDecision, model:'navi-' + decisionMode, fallbackModel:decisionMode === 'fast' ? 'navi-thinking' : undefined,
         maxCalls, signal:turnSignal, onCall:onTrace, reasoningEffort: modelRequest?.reasoningEffort});
       let finishForReview = false, canCompareAvailability = table;
       let requestedReview;
       let selected, selectedTool, unresolvedActionRejection = false;
       // 所有读取共用同一预算，包括同一次模型响应中的多个工具调用。
       const read = async callback => {
-        if (selected) return { ok: false, complete: false, error: '本轮动作已经选定，不再追加读取' };
-        if (++budget.reads > budget.maxReads) return { ok: false, complete: false, error: '本轮已达到读取预算，请使用已有事实或追问必要信息' };
+        if (selected || finishForReview) return locked();
+        if (budget.reads >= budget.maxReads) return { ok: false, complete: false, error: '本轮已达到读取预算，请使用已有事实或追问必要信息' };
+        budget.reads++;
         await beforeRead();
         const result = await callback();
         return Buffer.byteLength(JSON.stringify(result)) > 32768 ? { ok: false, complete: false, error: '读取内容较多，请缩小范围' } : result;
@@ -382,9 +402,24 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
         if (toolName !== 'assistant.reply') unresolvedActionRejection = true;
         return { ok: false, selected: false, code, error: message, preserveOriginalIntent: true, contextRefs, nextStep: '继续调用正确的select业务动作工具。修改或取消已有事项可保留用户原筛选条件，用event_query交给服务核对；不要改为普通文字结束，也不要丢掉修改内容。' };
       };
-      // 所有业务动作只选择一次；真正执行、状态保存和歧义追问仍由原核心负责。
-      const actions = actionSpecs(modules).map(({ name: toolName, schema }) => ({ name: toolName, tool: tool({ ...schema, execute: async args => {
-        if (selected) return { ok: false, selected: true, code: 'ACTION_ALREADY_SELECTED' };
+      // 锁只属于当前 decide，所有选择器在第一次异步等待前完成校验和占位。
+      function locked() {
+        onTrace({ event: 'action_blocked', code: 'ACTION_ALREADY_SELECTED' });
+        return { ok: false, selected: true, code: 'ACTION_ALREADY_SELECTED' };
+      }
+      // 让所有常规、扩展和特殊动作共用同一个选择门禁。
+      function businessTool({ execute, ...definition }) {
+        return tool({ ...definition, execute: async args => {
+          if (selected || finishForReview) return locked();
+          if (inspectionBatch) return { ok: false, selected: false, code: 'READ_RESULTS_FIRST', error: '先看本轮读取结果，再单独提交一个动作。' };
+          if (facade && incompleteDays.size && !['select_query_schedule', 'select_assistant_clarify', 'select_reply'].includes(definition.name)) {
+            return { ok: false, selected: false, code: 'INCOMPLETE_CALENDAR', error: '日历未读全，请重新核对缺失日期，或先向用户说明。' };
+          }
+          return execute(args);
+        } });
+      }
+      // 原合同接收内部工具名和参数，门面不能直接构造执行结果。
+      function selectAction(toolName, args) {
         if (!args || typeof args !== 'object' || Array.isArray(args) || args.forDecision === true) return reject(toolName, 'INVALID_ACTION', '请直接提供这个业务动作的结构化参数，不使用旧式forDecision。');
         const requiredState = CONFIRM_STATE.get(toolName);
         if (requiredState && !request.state[requiredState]) return reject(toolName, 'NO_PENDING_CONFIRMATION', '当前没有对应的待确认事项，请按本轮原话处理。');
@@ -468,7 +503,7 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
         if(focusOperation)onTrace({event:'action_rejected',toolName,code:'FOCUS_RESTRICTED',focusOperation});
         selected = action; selectedTool = toolName;
         return { ok: true, selected: true };
-      } }) }));
+      }
       const readQuery = actionParameters(modules.tool.TOOL_SCHEMAS['calendar.list_events'].parameters);
       // 聚焦限制沿用正常日历写入业务，模型没有传入源编号或新字段的入口。
       const selectCopy = () => {
@@ -490,10 +525,22 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
         selected={type:'calendar_reuse_event_slot'}; selectedTool='calendar.reuse_event_slot';
         return {ok:true,selected:true};
       };
-      const durationTool = tool({name:'select_calendar_compare_duration',
+      // 提醒核销只使用投递回执中的待办编号。
+      function finishTodoReminder(args) {
+        if (!canFinishTodoReminder) return reject('todo.finish_reminder', 'TODO_REMINDER_UNAVAILABLE', '当前没有可接着处理的待办提醒。请核对用户说的是哪件事。');
+        if (!['complete', 'delete'].includes(args?.operation)) return reject('todo.finish_reminder', 'INVALID_TODO_OPERATION', '请保留用户是做完了还是取消这件事。');
+        const action = { type: 'manage_todos', operation: args.operation, target: { seedId: todoReminder.todo.seedId } };
+        if (!focusAllowsAction(focus, action)) {
+          onTrace({ event: 'action_rejected', toolName: 'todo.finish_reminder', code: 'FOCUS_RESTRICTED', focusOperation: 'todo_write' });
+          selected = { type: 'scope_decline' }; selectedTool = 'assistant.scope_decline';
+          return { ok: false, selected: true, code: 'FOCUS_RESTRICTED' };
+        }
+        selected = action; selectedTool = 'todo.finish_reminder';
+        return { ok: true, selected: true };
+      }
+      const durationTool = businessTool({name:'select_calendar_compare_duration',
         description:'比较实际日历中哪场用时最长或最短。只提交用户的范围、类别及所有限制。会议名称由服务器查出；读、平移、改到新钟点均可。不能把地点、参会人或其他约束漏掉。',
         parameters:durationParameters,strict:false,execute:async args=>{
-          if (selected) return {ok:false,selected:true,code:'ACTION_ALREADY_SELECTED'};
           if (!canCompareDuration) return reject('calendar.compare_duration', 'DURATION_COMPARISON_UNAVAILABLE', '当前原话没有明确要求比较场次时长。');
           const selector=normalizeDurationTool(args);
           if (!selector) return reject('calendar.compare_duration','INVALID_SELECTOR','请保留原文限制，复核比较和移动参数。');
@@ -506,11 +553,10 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
           selected=action;selectedTool='calendar.compare_duration';return {ok:true,selected:true};
         }});
       const specialTools = [
-        tool({ name: 'select_calendar_undo_write',
+        businessTool({ name: 'select_calendar_undo_write',
           description: '用户明确要求撤回刚刚完成的日历写入且 specialActionAvailability.undo 为 true 时使用。仅指 lastCalendarWrite。取消未确认的方案继续用原确认工具。撤回新建仍要确认删除。',
           parameters: { type: 'object', properties: {}, additionalProperties: false },
           execute: async args => {
-            if (selected) return { selected: true };
             if (!canUndo) return reject('calendar.undo_write', 'UNDO_UNAVAILABLE', '本轮没有能撤回的已完成日历写入。');
             if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length)
               return reject('calendar.undo_write', 'INVALID_UNDO_ARGS', '撤回只用上一步真实回执，不填写目标或恢复参数。');
@@ -518,13 +564,12 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
             return { selected: true };
           },
         }),
-        tool({
+        businessTool({
           name:'select_calendar_snooze_reminder',
           description:'只在 specialActionAvailability.snooze 为 true、原话明确要过一会儿再提醒当前日程或待办时使用。单独说“推迟”或“提前”会议用日程修改。evidence 抄录原话给出的数字和单位。',
           parameters:{type:'object',properties:{minutes:{type:'integer',minimum:1,maximum:MAX_SNOOZE_MINUTES},evidence:{type:'string',maxLength:40}},required:['minutes','evidence'],additionalProperties:false},
           strict:false,
           execute:async args=>{
-            if (selected) return {ok:false,selected:true,code:'ACTION_ALREADY_SELECTED'};
             if (!canSnooze) return reject('calendar.snooze_reminder', 'SNOOZE_UNAVAILABLE', '本轮没有可顺延的提醒；如果要改会议时间，请走日程修改。');
             if (!args || Object.keys(args).some(field => !['minutes','evidence'].includes(field)) ||
                 !validatesSnoozeDuration(request.text,args.evidence,args.minutes))
@@ -539,47 +584,32 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
             selected=action; selectedTool='calendar.snooze_reminder'; return {ok:true,selected:true};
           },
         }),
-        tool({ name: 'select_todo_finish_reminder',
+        businessTool({ name: 'select_todo_finish_reminder',
           description: '只有 specialActionAvailability.finishTodoReminder 为 true 且用户明确做完或取消刚收到提醒的待办时，选择 complete 或 delete。服务从已送达回执取得目标，其他待办仍用 select_assistant_manage_todos。',
           parameters: { type: 'object', properties: { operation: { type: 'string', enum: ['complete', 'delete'] } }, required: ['operation'], additionalProperties: false },
-          execute: async args => {
-            if (selected) return { ok: false, selected: true, code: 'ACTION_ALREADY_SELECTED' };
-            if (!canFinishTodoReminder) return reject('todo.finish_reminder', 'TODO_REMINDER_UNAVAILABLE', '当前没有可接着处理的待办提醒。请核对用户说的是哪件事。');
-            if (!['complete', 'delete'].includes(args?.operation)) return reject('todo.finish_reminder', 'INVALID_TODO_OPERATION', '请保留用户是做完了还是取消这件事。');
-            const action = { type: 'manage_todos', operation: args.operation, target: { seedId: todoReminder.todo.seedId } };
-            if (!focusAllowsAction(focus, action)) {
-              onTrace({ event: 'action_rejected', toolName: 'todo.finish_reminder', code: 'FOCUS_RESTRICTED', focusOperation: 'todo_write' });
-              selected = { type: 'scope_decline' }; selectedTool = 'assistant.scope_decline';
-              return { ok: false, selected: true, code: 'FOCUS_RESTRICTED' };
-            }
-            selected = action; selectedTool = 'todo.finish_reminder';
-            return { ok: true, selected: true };
-          },
+          execute: finishTodoReminder,
         }),
         durationTool,
-        tool({name:'select_calendar_reuse_event_slot',
+        businessTool({name:'select_calendar_reuse_event_slot',
           description:'当 specialActionAvailability.reuseSlot 为 true 且用户明确要求新建并沿用已有日程的时间时使用。回读原场次，按用户给的新标题和日期处理；原时段不清楚就追问。',
           parameters:{type:'object',properties:{},additionalProperties:false},strict:false,execute:async args=>{
-            if (selected) return {ok:false,selected:true,code:'ACTION_ALREADY_SELECTED'};
             if (!canReuse) return reject('calendar.reuse_event_slot', 'REUSE_UNAVAILABLE', '本轮没有可核对的沿用请求。');
             if (!args || typeof args!=='object' || Array.isArray(args) || Object.keys(args).length)
               return reject('calendar.reuse_event_slot','INVALID_REUSED_SLOT_ARGS','沿用旧时段不接受额外字段。');
             return selectReusedSlot();
           }}),
-        tool({name:'select_calendar_copy_event',
+        businessTool({name:'select_calendar_copy_event',
           description:'当 specialActionAvailability.copyEvent 为 true 时按原话核对唯一原场次，把相同时段复制到新日期。不可修改原日程或复制参会人和提醒。',
           parameters:{type:'object',properties:{},additionalProperties:false},strict:false,execute:async args=>{
-            if (selected) return {ok:false,selected:true,code:'ACTION_ALREADY_SELECTED'};
             if (!canCopy) return reject('calendar.copy_event', 'COPY_UNAVAILABLE', '本轮没有可核对的复制请求。');
             if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length)
               return reject('calendar.copy_event','INVALID_COPY_ARGUMENTS','复制不接受自定义日期、编号或其他字段。');
             return selectCopy();
           }}),
       ];
-      const availabilityTool = modules.availability ? tool({name:'select_compare_availability',
+      const availabilityTool = modules.availability ? businessTool({name:'select_compare_availability',
           description:'当用户提供多人忙闲表并请你推荐共同空档时使用，按原文抄录每一天所有人的忙碌和禁排时段。只有星期时保留星期。这里只计算建议；需要查写用户真实日历时选择相应日历工具。',
           parameters:SHARED_AVAILABILITY_PARAMETERS,strict:false,execute:async args=>{
-            if (selected) return {ok:false,selected:true,code:'ACTION_ALREADY_SELECTED'};
             if (!canCompareAvailability) return reject('compare_availability', 'AVAILABILITY_UNAVAILABLE', '当前没有提供多人忙闲表。');
             const availability=modules.availability.normalizeSharedAvailability(args);
             if (!availability) return reject('compare_availability','INVALID_AVAILABILITY','请核对天数、时长和每段开始结束时间。');
@@ -587,45 +617,72 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
             selectedTool='compare_availability';
             return {ok:true,selected:true};
           }}) : undefined;
-      const inspectCalendarTool = tool({ name: 'inspect_calendar', description: '只有必须知道当前字段、无法沿用已有目标时才读。普通改期、删除和追加备注由执行器核对。', parameters: readQuery, strict: false, execute: query => read(() => inspectCalendar({ modules, calendar, query, now: request.now, contextRefs })) });
+      // 任一候选日期未读全时，不让模型用另一日的结果替代。重读同一日期成功才解除。
+      async function readCalendar(query) {
+        const key = JSON.stringify([query?.date, query?.range?.startDate, query?.range?.endDate]);
+        // 读取抛错或授权失效也保留未核实标记。
+        incompleteDays.add(key);
+        const result = await read(() => inspectCalendar({ modules, calendar, query, now: request.now, contextRefs }));
+        if (result.complete) incompleteDays.delete(key);
+        return result;
+      }
+      const inspectCalendarTool = tool({ name: 'inspect_calendar', description: '查某日或范围的占用。比较几个候选日期时并行调用，每个日期传一次 date。普通单场改期由执行器回读。', parameters: readQuery, strict: false, execute: readCalendar });
       const inspectionTools = [
-        tool({ name: 'inspect_todos', description: '读取当前用户真实活跃待办及其来源编号，不创建或完成事项。', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false }, execute: () => read(async () => ({ items: await seedStore.list() })) }),
+        tool({ name: 'inspect_todos', description: '查完整待办和备注。itemNumber 沿用上次展示顺序，未展示项按 seedId 区分。', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false }, execute: () => read(async () => ({ items: modules.prompt.numberWechatTodos(await seedStore.list(), request) })) }),
         tool({ name: 'inspect_memory', description: '只读查看当前用户已确认且有效的日程习惯。', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false }, execute: () => read(() => modules.memory.loadConfirmedMemoryContext(memoryStore, { text: request.text, maxBytes: 8192 })) }),
       ];
-      const reviewTool = tool({name:'review_full_turn',
-        description:'跨日规划、多人忙闲、早晚报、设置、主动管理习惯、批量删除、复制、沿用、比较时长或需要额外读取时用完整决策。普通新建、补时间、改单场、确认和待办直接选业务工具。',
+      const reviewTool = businessTool({name:'review_full_turn',
+        description:'多日规划、组合修改和新建、混合操作、多人忙闲、早晚报、设置、管理习惯、批删、复制、沿用、比较时长或搁置待办用扩展档。只查询多天无需升级。',
         parameters:{type:'object',properties:{reason:{type:'string',enum:['planning','availability','discussion','other']}},additionalProperties:false},
         strict:false, execute:async args=>{
-          if (selected) return { selected: true };
           requestedReview = args?.reason || 'other';
           finishForReview = true;
           return { selected: false };
         }});
-      // 保持前缀随配置而定。待确认事项、已知日程和可用动作只放在本轮上下文。
-      const toolsForProfile = extended => [
-        ...actionsForProfile(actions, extended),
-        ...specialTools.filter(special => extended || !EXTENDED_SPECIAL_TOOLS.has(special.name)),
-        inspectCalendarTool,
-        ...(extended ? [...inspectionTools, ...(availabilityTool ? [availabilityTool] : [])] : [reviewTool]),
-      ];
+      // 门面只翻译工具参数，旧客户端和新入口共享相同的选择器与校验。
+      const specs = actionSpecs(modules);
+      const facadeTools = facade ? buildFacadeSpecs(specs).map(({ name, schema }) => businessTool({
+        ...schema, execute(args) {
+          let call;
+          try { call = resolveFacade(name, args, context); }
+          catch (error) { return reject(name, 'INVALID_FACADE_ARGUMENTS', validationMessage(error)); }
+          return call.toolName === 'todo.finish_reminder'
+            ? finishTodoReminder(call.arguments) : selectAction(call.toolName, call.arguments);
+        },
+      })) : [];
+      // 低频独立工具同样不能绕开动作门禁。
+      const independent = ({name, schema}) => businessTool({ ...schema, execute: args => selectAction(name, args) });
+      // 日常工具前缀固定。只有受信任的扩展状态或模型主动请求才加载低频操作。
+      const toolsForProfile = extended => {
+        const available = specs.filter(({name}) => facade
+          ? DAILY_ACTIONS.has(name) || (extended && MORE_ACTIONS.has(name))
+          : extended || !EXTENDED_ACTIONS.has(name));
+        return [
+          ...facadeTools, ...available.map(independent),
+          ...specialTools.filter(({name}) => (!facade || name !== 'select_todo_finish_reminder') &&
+            (extended || !EXTENDED_SPECIAL_TOOLS.has(name))),
+          inspectCalendarTool, ...(facade || extended ? inspectionTools : []),
+          ...(extended ? (availabilityTool ? [availabilityTool] : []) : [reviewTool]),
+        ];
+      };
       const runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
       // 两套工具共用校验和调用预算。需要扩展工具时继续使用原上下文。
       const { now, text, state, ...remainder } = context;
       const userContext = JSON.stringify({ ...remainder, state, now, text });
       const run = (instructions, tools, maxTurns) => runner.run(new Agent({
-        name:'Navi', instructions, model:model.model, tools, resetToolChoice:false, modelSettings:{parallelToolCalls:false,toolChoice:'required'},
+        name:'Navi', instructions, model:model.model, tools, resetToolChoice:false, modelSettings:{parallelToolCalls:facade,toolChoice:'required'},
         toolUseBehavior:async()=>({isFinalOutput:Boolean(selected)||finishForReview,finalOutput:selected?'selected':finishForReview?'review':undefined}),
       }), [{role:'user',content:userContext}], {maxTurns,signal:turnSignal});
       try {
         // 单独比较时长时，模型只能提交比较条件，不能直接猜一场来改。
         const comparisonOnly = canCompareDuration && !deletionClauses.length
           && !/[;；\n]|然后|顺便|另外|同时|\band (?:then|also)\b|删|取消|\b(?:delete|cancel)\b/iu.test(request.text);
-        const initiallyExtended = Boolean(mode === 'thinking' || planActive || table || canCopy || canReuse || canCompareDuration);
+        const initiallyExtended = Boolean((facade && (compound.length || context.pendingCombinedOperations.length)) || mode === 'thinking' || planActive || table || canCopy || canReuse || canCompareDuration);
         const reusable = { timezone: context.timezone, clockInterpretationPolicy: clockPolicyContext(modules),
           readContracts: READ_CONTRACTS, editContract: EDIT_CONTRACT };
         const instructions = decisionCoreInstructions() + focusInstructions(focus) + '\n' + JSON.stringify(reusable);
         if (comparisonOnly) {
-          await run(instructions, [durationTool, actions.find(action => action.name === 'assistant.scope_decline').tool], maxCalls);
+          await run(instructions, [durationTool, independent(specs.find(action => action.name === 'assistant.scope_decline'))], maxCalls);
         } else {
           await run(instructions, toolsForProfile(initiallyExtended), maxCalls);
           if (!selected && requestedReview && model.calls() < maxCalls) {

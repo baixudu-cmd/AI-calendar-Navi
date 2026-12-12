@@ -138,9 +138,13 @@ export async function createRuntime(configuration, ports = {}) {
       });
       completionFor ||= createModelScopeRouter({
         grantsFile: config.model.grantsFile, complete, sourceIds: (config.model.sources || []).map(item => item.id), completeForSource,
-        requestOptionsForSource: sourceId => sourceId === undefined
-          ? config.model.requestOptions
-          : config.model.sources?.find(source => source.id === sourceId)?.requestOptions,
+        // 托管网关统一走门面；独立接入的完成器自行声明工具协议，不从用户消息读取。
+        requestOptionsForSource: sourceId => {
+          const external = sourceId === undefined ? ports.complete : ports.completeForSource;
+          const options = sourceId === undefined ? config.model.requestOptions
+            : config.model.sources?.find(source => source.id === sourceId)?.requestOptions;
+          return { ...options, toolProtocol: external ? external.modelRequest?.toolProtocol : 'facade' };
+        },
       });
       // 授权端口先通过个人分配核验，之后才预留用量；统计失败不能丢失模型已有回复。
       const scopedCompletion = async scope => {
