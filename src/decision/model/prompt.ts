@@ -1,4 +1,5 @@
 // 为日程决策构建结构化上下文与提示词，供独立决策客户端和微信服务共用。
+import { copyLocalClock } from '../../contract/copy-date.js';
 import { isDeepStrictEqual } from 'node:util';
 import { orderMobileTodos } from '../../watchlist-pullback/mobile-list.js';
 import type { SeedLiteItem } from '../../seed-lite/index.js';
@@ -163,11 +164,12 @@ export function buildModelDecisionMessages(
 }
 
 // 生成模型解析相对日期需要的时间上下文。
-function buildTimeContext(request: DecisionRequest): { currentDate: string; timezone: string; now: string } {
+function buildTimeContext(request: DecisionRequest): { currentDate: string; timezone: string; localClock?: string; now: string } {
   const timezone = request.timezone || "Asia/Shanghai";
   const now = request.now || new Date().toISOString();
   return {
     currentDate: dateInTimezone(now, timezone),
+    localClock: copyLocalClock({ now, timezone })?.time.slice(0, 5),
     timezone,
     now,
   };

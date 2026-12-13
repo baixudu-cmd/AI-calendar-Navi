@@ -22,8 +22,8 @@ export function hasStartTimeEvidence(value: Record<string, unknown>, sourceText:
     if (!evidenceDescribesStartTime(checked, options) || !options.allowAmbiguousPeriod && ambiguousClockPeriod(checked))
         return false;
     const normalizedSource = normalizeEvidenceText(sourceText);
-    const normalizedEvidence = normalizeEvidenceText(value.startTimeEvidence);
-    return containsBoundedTimeVariant(normalizedSource, [normalizedEvidence, ...canonicalTimeEvidenceVariants(value.startTimeEvidence)]);
+    // 只回查实际命中的原文片段，避免每次校验都再次构造全部时刻写法。
+    return containsBoundedTimeVariant(normalizedSource, [String(literal.startTimeEvidence)]);
 }
 // 识别明确钟点是排程边界还是约定时刻；只核对原文，不代替模型判断用户意图。
 export function clockWindowOnly(sourceText: string, evidence?: string): boolean {
@@ -33,12 +33,12 @@ export function clockWindowOnly(sourceText: string, evidence?: string): boolean 
         const start = match.index, end = start + match[1].length;
         const prefix = source.slice(Math.max(0, start - 16), start), suffix = source.slice(end);
         const bound = /^(?:以后|之后|以前|之前|过后)/.test(suffix) ||
-            /(?:不早于|不晚于|最早|最晚)(?:今天|今晚|明天|明晚)?(?:上午|下午|晚上|早上|中午|凌晨)?$/.test(prefix);
+            /(?:不早于|不晚于|最早|最晚)(?:今天|今晚|明天|明晚)?(?:上午|下午|晚上|早上|中午|凌晨|深夜|夜里|傍晚|夜晚|晚)?$/.test(prefix);
         return { start, end, bound };
     });
     for (let index = 1; index < clocks.length; index++) {
         const first = clocks[index - 1], second = clocks[index];
-        if (/^(?:到|至|[-—–~～])(?:上午|下午|晚上|凌晨)?$/.test(source.slice(first.end, second.start)) &&
+        if (/^(?:到|至|[-—–~～])(?:上午|下午|晚上|凌晨|深夜|夜里|傍晚|夜晚|晚)?$/.test(source.slice(first.end, second.start)) &&
             /^之间/.test(source.slice(second.end))) {
             first.bound = true;
             second.bound = true;
@@ -73,7 +73,7 @@ function affirmedPeriodEvidence(value: Record<string, unknown>, sourceText: stri
     if (!isNonEmptyString(value.startTimeEvidence))
         return value;
     const evidence = normalizeEvidenceText(value.startTimeEvidence), source = normalizeEvidenceText(sourceText);
-    const denied = '(?:不是|并非|不要|不在|不选|别按|别用|别|不)', period = '(?:凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚|晚)';
+    const denied = '(?:不是|并非|不要|不在|不选|别按|别用|别|不)', period = '(?:凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚|今晚|明晚|晚)';
     // 被否定的完整钟点需要由模型改选肯定片段，不能通过删词借用其他钟点。
     if (new RegExp(denied + period + '(?:的)?(?:[0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(?::[0-9]{2}|点)').test(evidence))
         return;
@@ -87,7 +87,15 @@ function affirmedPeriodEvidence(value: Record<string, unknown>, sourceText: stri
         if (found && !affirmed)
             return;
     }
-    return { ...value, startTimeEvidence: evidence.replace(new RegExp('(' + denied + ')' + period, 'g'), '$1') };
+    const affirmed = evidence.replace(new RegExp('(' + denied + ')' + period, 'g'), '$1');
+    // 只否认了一个时段，不代表同意另一时段，不能退回裸钟点规则。
+    if (affirmed !== evidence && !new RegExp(period).test(affirmed))
+        return;
+    return { ...value, startTimeEvidence: affirmed };
+}
+// 跨轮引用也要核对时段在上一条原文中是否被否定。
+export function affirmedClockPeriod(period: string, sourceText: string): boolean {
+    return !!affirmedPeriodEvidence({ startTimeEvidence: period }, sourceText);
 }
 // 证据可省略紧挨它的原文时段，但不能借用另一事项中的上午或下午。
 function withAdjacentPeriod(value: Record<string, unknown>, sourceText: string): Record<string, unknown> | undefined {
@@ -98,7 +106,7 @@ function withAdjacentPeriod(value: Record<string, unknown>, sourceText: string):
         const before = source[offset - 1] || '', after = source[offset + evidence.length] || '';
         if (/^\d/.test(evidence) && /\d/.test(before) || /[\d零一二两三四五六七八九十半:]/.test(after))
             continue;
-        const match = /(凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚)[，,、：:]*$/.exec(source.slice(0, offset));
+        const match = /(凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚|今晚|明晚|晚)[，,、：:]*$/.exec(source.slice(0, offset));
         if (match)
             periods.add(match[1]);
     }
@@ -114,12 +122,30 @@ function ambiguousClockPeriod(value: Record<string, unknown>): boolean {
     const hour = Number(value.startTime.split(':')[0]), evidence = normalizeEvidenceText(value.startTimeEvidence);
     if (!CLOCK_INTERPRETATION_POLICY.ambiguousEarlyHours.includes(hour > 12 ? hour - 12 : hour))
         return false;
-    if (/凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚|am|pm/i.test(evidence))
+    if (/凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚|晚|am|pm/i.test(evidence))
         return false;
     if (hour >= 13)
         return !containsBoundedTimeVariant(evidence, canonicalStartTimeEvidenceVariants(value.startTime, false));
     return !new RegExp('(?:^|[^0-9])0' + hour + '(?:[:点])').test(evidence);
 }
+const MIDNIGHT_PERIODS = ['凌晨', '午夜', '深夜', '夜里', '晚上', '晚', '夜晚'];
+
+// 只按时段检查时刻，不根据日程内容猜时间。同一套边界同时约束原文和数字等价证据。
+function periodFitsHour(period: string, hour: number): boolean {
+    switch (period) {
+        case '上午': return hour <= 12;
+        case '下午': return hour >= 12 && hour <= 23;
+        case '傍晚': return hour >= 17 && hour <= 20;
+        case '夜里':
+        case '深夜': return hour <= 5 || hour >= 19 && hour <= 23;
+        case '晚上':
+        case '晚':
+        case '夜晚': return hour >= 17 && hour <= 23;
+        case '中午': return hour >= 11 && hour <= 14;
+        default: return hour < 12;
+    }
+}
+
 // 每条事项只匹配自己的证据时刻，沿用时段与数字边界保护。
 function evidenceDescribesStartTime(value: Record<string, unknown>, options: TimeEvidenceOptions): boolean {
     if (!isNonEmptyString(value.startTimeEvidence) || !isNonEmptyString(value.startTime))
@@ -130,27 +156,23 @@ function evidenceDescribesStartTime(value: Record<string, unknown>, options: Tim
     const twelveHour = /^(0?[1-9]|1[0-2]):([0-5]\d)(am|pm)$/iu.exec(evidence);
     if (twelveHour) return hour === (Number(twelveHour[1]) % 12) + (twelveHour[3].toLowerCase() === 'pm' ? 12 : 0)
         && value.startTime.split(':')[1] === twelveHour[2];
-    if (hour === 12 && evidence.includes('上午') || hour === 0 && evidence.includes('晚上'))
-        return containsBoundedTimeVariant(evidence, canonicalStartTimeEvidenceVariants(value.startTime, false)
-            .filter(variant => variant.startsWith(hour === 12 ? '上午' : '晚上')));
-    if (/凌晨|午夜|深夜|夜里|清晨|早晨|明早/.test(evidence) && hour >= 12)
+    const periods: string[] = evidence.match(/凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚|晚/g) || [];
+    // 十二点既可在同一句里，也可由下一轮单独补充时段。晚上仅十二点可以折算到零点。
+    if (hour === 0 && periods.length && periods.every(period => MIDNIGHT_PERIODS.includes(period))) {
+        const twelveClock = '12' + value.startTime.slice(2);
+        if (containsBoundedTimeVariant(evidence, canonicalStartTimeEvidenceVariants(twelveClock, false)))
+            return true;
+    }
+    if (periods.some(period => !periodFitsHour(period, hour)))
         return false;
-    if ((evidence.includes("上午") || evidence.includes("早上")) && hour >= 12)
-        return false;
-    if (evidence.includes("下午") && (hour < 12 || hour > 18))
-        return false;
-    if (evidence.includes("中午") && (hour < 11 || hour > 14))
-        return false;
-    if ((evidence.includes("晚上") || evidence.includes("晚")) && (hour < 18 || hour > 23))
-        return false;
-    const hasExplicitPeriod = /凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚|am|pm/i.test(evidence);
+    const hasExplicitPeriod = periods.length > 0 || /am|pm/i.test(evidence);
     const explicitEarlyClock = /(?:^|[^0-9])(0[0-9]|1[0-9]|2[0-3])(?:[:点])/.exec(evidence);
     if (!hasExplicitPeriod && explicitEarlyClock && hour !== Number(explicitEarlyClock[1]))
         return false;
     if (!options.allowAmbiguousPeriod && !hasExplicitPeriod && !explicitEarlyClock && CLOCK_INTERPRETATION_POLICY.colloquialAfternoonHours.includes(hour))
         return false;
     const defaultAfternoon = !hasExplicitPeriod && !explicitEarlyClock && CLOCK_INTERPRETATION_POLICY.colloquialAfternoonHours.includes(hour - 12);
-    const hasPeriodContext = evidence.includes("中午") || evidence.includes("下午") || evidence.includes("晚上") || evidence.includes("晚") || defaultAfternoon;
+    const hasPeriodContext = periods.length > 0 || defaultAfternoon;
     const variants = canonicalStartTimeEvidenceVariants(value.startTime, hasPeriodContext);
     return containsBoundedTimeVariant(evidence, variants);
 }
@@ -161,6 +183,9 @@ function containsBoundedTimeVariant(text: string, variants: string[]): boolean {
         for (let offset = text.indexOf(normalized); offset >= 0; offset = text.indexOf(normalized, offset + 1)) {
             const before = text[offset - 1] || "";
             const after = text[offset + normalized.length] || "";
+            // 不能从“傍晚”截出“晚”，两者允许的钟点不同。
+            if (normalized.startsWith("晚") && (before === "傍" || before === "夜"))
+                continue;
             if (/^\d/.test(normalized) && /\d/.test(before))
                 continue;
             if (/^[零一二两三四五六七八九十]/.test(normalized) && /[零一二两三四五六七八九十]/.test(before) && !/(?:周|星期|礼拜)[一二三四五六日天]$/.test(text.slice(0, offset)))
@@ -179,30 +204,12 @@ function normalizeEvidenceText(value: string): string {
         .filter((char) => char.trim().length > 0)
         .join("");
 }
-// 保留整点数字证据与口语整点之间的历史兼容。
+// 数字证据只匹配同一小时、同一分钟的实际写法，再用原文验证时段和数字边界。
 function canonicalTimeEvidenceVariants(value: string): string[] {
-    const match = /^(\d{1,2}):(\d{2})$/.exec(value.normalize("NFKC").trim());
-    if (!match || match[2] !== "00")
+    const clock = value.normalize("NFKC").trim();
+    if (!/^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(clock))
         return [];
-    const hour = Number(match[1]);
-    if (!Number.isInteger(hour) || hour < 0 || hour > 23)
-        return [];
-    const variants = [`${hour}:00`, `${String(hour).padStart(2, "0")}:00`, `${hour}点`, `${String(hour).padStart(2, "0")}点`];
-    if (hour < 12)
-        variants.push(`上午${hour}点`, `早上${hour}点`);
-    if (hour >= 12 && hour < 18) {
-        const twelveHour = hour === 12 ? 12 : hour - 12;
-        variants.push(`下午${twelveHour}点`, `下午${String(twelveHour).padStart(2, "0")}点`);
-    }
-    if (hour >= 18 && hour <= 23) {
-        const twelveHour = hour - 12;
-        variants.push(`晚上${twelveHour}点`, `晚${twelveHour}点`, `晚上${String(twelveHour).padStart(2, "0")}点`);
-        if (hour === 18)
-            variants.push(`下午${twelveHour}点`, `下午${String(twelveHour).padStart(2, "0")}点`);
-    }
-    if (hour >= 11 && hour <= 14)
-        variants.push(...canonicalStartTimeEvidenceVariants(value, false).filter(item => item.startsWith("中午")));
-    return variants;
+    return canonicalStartTimeEvidenceVariants(clock, false);
 }
 // 列出指定时刻支持的数字、中文和时段表达。
 function canonicalStartTimeEvidenceVariants(value: string, hasPeriodContext: boolean): string[] {
@@ -253,24 +260,13 @@ function canonicalStartTimeEvidenceVariants(value: string, hasPeriodContext: boo
                 variants.push(`${period}${chineseHour}点半`);
         }
     };
-    if (hour < 12) {
-        addPeriodVariants("上午", hour);
-        addPeriodVariants("早上", hour);
+    const displayHour = hour > 12 ? hour - 12 : hour;
+    for (const period of ['上午', '早上', '下午', '中午', '傍晚', '晚上', '晚', '夜晚', '夜里', '深夜']) {
+        if (periodFitsHour(period, hour))
+            addPeriodVariants(period, displayHour);
     }
-    if (hour === 12)
-        addPeriodVariants("上午", 12);
-    if (hour === 0)
-        addPeriodVariants("晚上", 12);
-    if (hour >= 12 && hour < 18)
-        addPeriodVariants("下午", hour === 12 ? 12 : hour - 12);
-    if (hour >= 11 && hour <= 14)
-        addPeriodVariants("中午", hour > 12 ? hour - 12 : hour);
-    if (hour >= 18 && hour <= 23) {
-        const displayHour = hour - 12;
-        addPeriodVariants("晚上", displayHour);
-        addPeriodVariants("晚", displayHour);
-        if (hour === 18)
-            addPeriodVariants("下午", displayHour);
+    if (hour === 0) {
+        for (const period of MIDNIGHT_PERIODS) addPeriodVariants(period, 12);
     }
     // 本条证据已含明确时段时，允许后续钟点省略时段前缀，不读取完整原文。
     if (hasPeriodContext && hour > 12)

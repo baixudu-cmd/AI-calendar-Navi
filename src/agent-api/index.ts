@@ -924,7 +924,7 @@ async function repairClarifyEventDraft(input: {
 > {
   if (!input.input.clarifyEventDraftRepairer) return { ok: false };
   // 只修复不必要的标题或类型追问；缺日期、时间时保留首次决策，避免再次猜测并写入。
-  if (input.action.missing.every((field) => field === "date" || field === "startTime")) return { ok: false };
+  if (input.action.missing.every((field) => field === "date" || field === "startTime" || field === "timePeriod")) return { ok: false };
   try {
     const repaired = await input.input.clarifyEventDraftRepairer({
       sourceText: input.sourceText,

@@ -2,7 +2,7 @@
 import { readCopyDate } from '../legacy/contract/copy-date.js';
 
 const clock = '(?:[0-9]{1,2}:[0-9]{2}|(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})点(?:半|一刻|三刻|(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})分?)?)';
-const period = '(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上)';
+const period = '(?:凌晨|午夜|深夜|夜里|清晨|早晨|早上|上午|中午|下午|傍晚|晚上|夜晚|今晚|明晚)';
 // 保留既有的只读清单合并策略，决策工具及查询范围仍由模型选择。
 export function eligibleDayListPeriod(context, inputOrigin, focus) {
   const { state, conversation } = context;
@@ -109,4 +109,45 @@ export function recoverClockClarification(action, context, pending, hasEvidence)
   if ((draft.startTime && draft.startTime !== span.startTime) || (draft.endTime && draft.endTime !== span.endTime)) return;
   const { length, ...times } = span;
   return { ...times, continuationId: pending.id };
+}
+
+// 模型决定是不是在约时间。这里仅核对单场给出的钟点，缺日期或时段时只能生成追问。
+export function missingClockChoice({ text, currentDate, localClock, conversation }, lines, action, parameters) {
+  if (!localClock || text.includes('\n') || !['create_event', 'clarify'].includes(action.type)) return;
+  if (action.resolution || ['hold', 'review'].includes(action.responseMode)
+      || action.missing?.some(field => !['date', 'startTime', 'timePeriod'].includes(field))) return;
+  const raw = text.normalize('NFKC').replace(/\s+/gu, '');
+  if (/\d{4}-\d{2}-\d{2}|\d{1,2}月\d{1,2}|\d{1,2}[日号]|(?:周|星期|礼拜)[一二三四五六日天]|今天|今晚|今早|明天|明早|明晚|后天|昨天|昨日/u.test(raw)) return;
+  const fields = action.event || action.createDraft;
+  if (!fields?.title || fields.endDate || fields.endTime || fields.sourceIds || parameters.sourceTodo || parameters.periodContextId) return;
+  const id = parameters.continuationId ?? parameters.createDraft?.continuationId;
+  const pending = id && conversation.pending.find(item => item.id === id);
+  if (id && (!pending || pending.status || pending.confirmationExpired || pending.draft.preferredWindow ||
+      pending.draft.startTime || !pending.missing.includes('startTime') ||
+      pending.missing.some(field => !['date', 'startTime'].includes(field)) ||
+      pending.draft.date && pending.draft.date !== currentDate)) return;
+  if (!id && conversation.pending.length) return;
+  const { date, startTime, unqualifiedStartTime, startTimeEvidence, ...draft } = fields;
+  if (date && date !== currentDate && conversation.turns.length && !pending) return;
+  const args = { responseMode: 'ask', ...(id && { continuationId: id }) };
+  if (!lines.length && action.type === 'clarify' && !id && !startTime && !unqualifiedStartTime) {
+    const end = { morning: '12:00', afternoon: '18:00' }[draft.preferredWindow];
+    if (end && localClock >= end) return { ...args, missing: ['date','startTime'], createDraft: draft };
+    return;
+  }
+  if (lines.length !== 1 || lines[0].times.length !== 1) return;
+  const { time, evidence } = lines[0].times[0];
+  if (time >= localClock || startTime && startTime !== time || unqualifiedStartTime && unqualifiedStartTime !== time) return;
+  const hour = Number(time.slice(0, 2));
+  const bare = hour >= 6 && hour < 12 && !/^0\d/u.test(evidence)
+    && !new RegExp(period, 'u').test(raw);
+  if (bare && localClock < String(hour + 12) + time.slice(2)) {
+    return { ...args, missing: ['timePeriod'], createDraft: {
+      ...draft, ...(pending?.draft.date && { date: pending.draft.date }),
+      unqualifiedStartTime: time, startTimeEvidence: evidence,
+    } };
+  }
+  if (!pending?.draft.date) return { ...args, missing: ['date'], createDraft: {
+    ...draft, startTime: time, startTimeEvidence: evidence,
+  } };
 }

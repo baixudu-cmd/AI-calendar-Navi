@@ -157,3 +157,46 @@ test('进度投递卡住时有独立截止，最终回执仍能发送', async ()
   assert.deepEqual(sent, [final.reply]);
   assert.equal(log.filter(outcome => outcome === 'progress_delivery_failed').length, 1);
 });
+
+// 用单调时钟推进轮询，验证生产默认值，不实际等待十二秒。
+for (const [kind, media] of [['文字', {}], ['语音', { mediaType: 'audio/silk', inputMode: 'voice_text' }]]) {
+  test(kind + '在 12 秒前无进度，仍在处理时只提示一次', async t => {
+    let elapsed = 0;
+    const sent = [];
+    t.mock.method(performance, 'now', () => elapsed);
+    const ticks = [6_000, 11_999, 12_000, 13_000, 14_000];
+    const { bridge } = await bridgeFixture({
+      progressAfterMs: undefined, timeoutMs: 30_000,
+      // 先让当次轮询触发的异步投递执行，再模拟下一次唤醒。
+      wait: async () => { await Promise.resolve(); elapsed = ticks.shift(); },
+      fetch: async () => Response.json(elapsed === 14_000 ? final :
+        { ok: true, status: 'processing', progressEligible: true }),
+    });
+    await bridge({ ...route, ...media, messageId: 'slow', text: '下周有哪些日程',
+      async send(reply) { sent.push([elapsed, reply]); } });
+    assert.deepEqual(sent, [[12_000, '我正在处理这条，稍等一下…'], [14_000, final.reply]]);
+  });
+}
+
+test('识图到 6 秒才提示，后续只发一次最终回执', async t => {
+  const sent = [], snapshots = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { bridge } = await bridgeFixture({
+    progressAfterMs: undefined, timeoutMs: 30_000,
+    async resolveMedia() {
+      t.mock.timers.tick(5_999);
+      await Promise.resolve();
+      snapshots.push([...sent]);
+      t.mock.timers.tick(1);
+      await Promise.resolve();
+      snapshots.push([...sent]);
+      return { ok: true, inputMode: 'image_text', text: '合成图片日程' };
+    },
+    fetch: async (_url, request) => Response.json(JSON.parse(request.body).action === 'wechat_status'
+      ? { ok: false, status: 'not_found' } : final),
+  });
+  await bridge({ ...route, messageId: 'slow-image', text: '[图片]', mediaType: 'image/wechat',
+    async sendProgress(reply) { sent.push(reply); }, async send(reply) { sent.push(reply); } });
+  assert.deepEqual(snapshots, [[], ['正在看这张图，稍等一下…']]);
+  assert.deepEqual(sent, ['正在看这张图，稍等一下…', final.reply]);
+});

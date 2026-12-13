@@ -5,7 +5,7 @@ import { Agent, Runner, tool } from '@openai/agents';
 import { createGatewayModel, textTransport } from './gateway-model.mjs';
 import { prepareCoreAction } from '../core/legacy-loader.mjs';
 import {focusAllowsAction,focusInstructions} from '../core/focus.mjs';
-import { recoverClockClarification, verifiedClocksByLine } from './fast-create.mjs';
+import { missingClockChoice, recoverClockClarification, verifiedClocksByLine } from './fast-create.mjs';
 import { decisionCoreInstructions, decisionScenarioInstructions } from './decision-instructions.mjs';
 import { isMobileTodoListRequest } from '../legacy/watchlist-pullback/mobile-list.js';
 import { MAX_SNOOZE_MINUTES, hasStandaloneShift, validatesSnoozeDuration } from '../legacy/agent-api/update-shift-source.js';
@@ -298,11 +298,22 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       const facade = modelRequest?.toolProtocol === 'facade';
       const context = facade ? modules.prompt.buildWechatDecisionContext(request) : modules.prompt.buildModelDecisionContext(request);
       // 单行同样给模型可核实的时间证据。它只标识钟点，不决定意图或触发写入。
-      const clockEvidenceByLine = inputOrigin.type === 'text' && (facade || request.text.includes('\n'))
+      const clockEvidenceByLine = (inputOrigin.type === 'text' && (facade || request.text.includes('\n')) ||
+        facade && inputOrigin.type === 'voice_text' && !request.text.includes('\n'))
         ? verifiedClocksByLine(request.text, modules.tool.hasStartTimeEvidence, request) : [];
       if (clockEvidenceByLine.length > 1) context.clockEvidenceByLine = clockEvidenceByLine;
-      else if (facade && clockEvidenceByLine[0]?.date && clockEvidenceByLine[0].times.length === 1 &&
-          !request.text.includes('\n')) context.clockEvidence = clockEvidenceByLine[0].times[0];
+      else if (facade && clockEvidenceByLine[0]?.times.length === 1 && !request.text.includes('\n')) {
+        const { date, times: [verified] } = clockEvidenceByLine[0];
+        context.clockEvidence = verified;
+        // 时区换算只做一次。已指定日期或正在续接的事项沿用原日期。
+        if (!date && context.localClock && !context.conversation.pending.length && verified.time > context.localClock) {
+          context.clockEvidence = { ...verified, ifDateOmitted: context.currentDate };
+        }
+      }
+      if (facade && ['text', 'voice_text'].includes(inputOrigin.type) && context.conversation.pending.length) {
+        const candidate = modules.conversation.bareClockCandidate(request, context.conversation);
+        if (candidate) context.bareClockCandidate = candidate;
+      }
       if (proactiveMemoryOffer && context.state.pending_memory?.id === proactiveMemoryOffer.id) {
         context.proactiveMemoryOffer = proactiveMemoryOffer;
       }
@@ -424,6 +435,8 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
       // 原合同接收内部工具名和参数，门面不能直接构造执行结果。
       function selectAction(toolName, args) {
         if (!args || typeof args !== 'object' || Array.isArray(args) || args.forDecision === true) return reject(toolName, 'INVALID_ACTION', '请直接提供这个业务动作的结构化参数，不使用旧式forDecision。');
+        if (context.bareClockCandidate && toolName === 'calendar.confirm_schedule')
+          return reject(toolName, 'NOT_A_SCHEDULE_OPTION', '这个数字不对应推荐方案。请核对原草案补充的钟点，不能据此取消或确认排期。');
         const requiredState = CONFIRM_STATE.get(toolName);
         if (requiredState && !request.state[requiredState]) return reject(toolName, 'NO_PENDING_CONFIRMATION', '当前没有对应的待确认事项，请按本轮原话处理。');
         if (keepMeeting && CALENDAR_DELETE_TOOLS.has(toolName)) return reject(toolName, 'REMINDER_CHANGE_ONLY', '本轮只要求调整提醒，会议要保留。请使用 calendar.update_event，并只修改提醒字段。全部关闭时填写 reminderMinutes:0 和 reminderAtStart:false。');
@@ -464,6 +477,22 @@ export function createAgentDecisionClient({ modules, complete, calendar, seedSto
         let action;
         try { action = prepareCoreAction(modules, { toolName, arguments: parameters, ...(scopeRemainder === undefined ? {} : { scopeRemainder }) }, request); } catch (error) { return reject(toolName, 'INVALID_ACTION', validationMessage(error)); }
         if (action.action) return reject(toolName, 'INVALID_ACTION', validationMessage(action.error));
+        if (facade && focus.mode === 'all' && ['text','voice_text'].includes(inputOrigin.type)
+            && ['calendar.create_event','assistant.clarify'].includes(toolName)
+            && !scopeRemainder && !availabilityDraft && !copyRequest && !reuseRequest && !compound.length) {
+          const question = missingClockChoice(context, clockEvidenceByLine, action, parameters);
+          if (question) {
+            try {
+              const checked = prepareCoreAction(modules, { toolName: 'assistant.clarify', arguments: question }, request);
+              if (checked.type !== 'clarify') return reject(toolName, 'INVALID_CLOCK', '请先核对这场的日期和时段。');
+              selected = checked;
+              selectedTool = 'assistant.clarify';
+              return { ok: true, selected: true };
+            } catch (error) {
+              return reject(toolName, 'INVALID_CLOCK', validationMessage(error));
+            }
+          }
+        }
         const lineTimeProblem = contradictsLineTime(action, request.text, clockEvidenceByLine);
         if (lineTimeProblem) {
           return reject(toolName, lineTimeProblem, '按 clockEvidenceByLine 核对各场自己的钟点和日期。当天、当日和同一天沿用前一行已核对的日期。多场都已明确时一次用 calendar.create_events。');

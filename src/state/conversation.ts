@@ -1,3 +1,4 @@
+import {copyLocalClock, copyDayOffset, readCopyDate, type CopyClock} from '../contract/copy-date.js';
 import {prepareSeedPeriodContext} from './seed-period-context.js';
 import {preparePeriodContext} from './period-context.js';
 // 微信业务对话保留原文、实际展示和结构化结果；历史数据不授予任何执行权限。
@@ -144,12 +145,17 @@ function registerPending(pending:ConversationPending[],clarification:PendingClar
   const id=previous?.id||context.id,draft=draftOf(clarification.createDraft);
   const suppliedText=context.sourceText||context.text;
   const evidence=context.timeEvidence&&hasStartTimeEvidence({...draft,startTimeEvidence:context.timeEvidence},suppliedText)?context.timeEvidence:previous?.timeEvidence;
-  const sourceText=evidence===previous?.timeEvidence?previous?.sourceText||suppliedText:suppliedText;
+  // 补钟点时 timeEvidence 可能仍为空。按这条草案自己的证据选原文，避免沿用最初没有钟点的消息。
+  const clock = draft.unqualifiedStartTime;
+  const newClock = clock && hasStartTimeEvidence(
+    { startTime: clock, startTimeEvidence: draft.startTimeEvidence }, suppliedText, { allowAmbiguousPeriod: true }
+  );
+  const sourceText = previous && !newClock && evidence === previous.timeEvidence ? previous.sourceText : suppliedText;
   const item:ConversationPending={id,question:clarification.question,...(clarification.responseMode?{responseMode:clarification.responseMode}:{}),missing:[...clarification.missing],draft,sourceText,...(evidence?{timeEvidence:evidence}:{})};
   return [...pending.filter(previous=>previous.id!==id),item];
 }
 // 续接只允许引用当前未解决编号；继承旧字段时不会借用其他事项的原文。
-export function prepareConversationToolCall(value:unknown,request:{text:string;state:ShortTermState;now?:string}):{value:any;sourceText:string;continuationId?:string;timeEvidence?:string;bareClockEvidence?:BareClockEvidence}{
+export function prepareConversationToolCall(value:unknown,request:{text:string;state:ShortTermState} & CopyClock):{value:any;sourceText:string;continuationId?:string;timeEvidence?:string;bareClockEvidence?:BareClockEvidence}{
   if(!record(value)||!record(value.arguments))return {value,sourceText:request.text};
   if(typeof value.toolName === 'string')
     value=bindConfirmationCall({...value,toolName:value.toolName,arguments:value.arguments},request.state,request.now);
@@ -174,7 +180,16 @@ export function prepareConversationToolCall(value:unknown,request:{text:string;s
     });
     return {value:{...value,arguments:{...value.arguments,steps}},sourceText:request.text};
   }
-  const args={...value.arguments},id=args.continuationId;
+  const args = { ...value.arguments };
+  // 创建草案和追问都能携带续接编号。统一在此绑定，避免同一草案被登记两次。
+  if (value.toolName === 'assistant.clarify' && record(args.createDraft) && args.createDraft.continuationId !== undefined) {
+    const { continuationId, ...draft } = args.createDraft;
+    if (args.continuationId !== undefined && args.continuationId !== continuationId)
+      throw Error('追问和草案指向了不同的事项。');
+    args.continuationId = continuationId;
+    args.createDraft = draft;
+  }
+  const id = args.continuationId;
   // 编号和分组必须指向同一真实事项，参数矛盾交回模型循环更正。
   if(['assistant.manage_todos','calendar.propose_schedule'].includes(String(value.toolName)) && record(args.target)){
     const {seedId,group:groupId} = args.target;
@@ -225,7 +240,13 @@ export function prepareConversationToolCall(value:unknown,request:{text:string;s
   const isClarify=value.toolName==='assistant.clarify';
   if(isClarify && args.responseMode === undefined && (pending.responseMode === 'hold' || pending.responseMode === 'review'))args.responseMode = pending.responseMode;
   const supplied=isClarify?(record(args.createDraft)?args.createDraft:{}):args;
-  const merged=resolveClarifyDraft(pending.draft,supplied);
+  const periodReply = pending.missing.includes('timePeriod') && pending.draft.unqualifiedStartTime
+    ? periodReplyDate(request, pending.draft) : undefined;
+  const continuationFields = periodReply ? { ...supplied, date: periodReply.date } : supplied;
+  // 选次日上午时，模型可能只回传日期。沿用同一份已核对的钟点，后续仍校验原文。
+  if (!isClarify && periodReply?.dateOnly && periodReply.nextMorning && supplied.startTime === undefined)
+    continuationFields.startTime = pending.draft.unqualifiedStartTime;
+  const merged = resolveClarifyDraft(pending.draft, continuationFields);
   const bareClock = qualifyBareClock(request,pending,context,supplied,isClarify ? args.responseMode : undefined,isClarify);
   if(bareClock){
     const raw = request.text.trim();
@@ -235,7 +256,7 @@ export function prepareConversationToolCall(value:unknown,request:{text:string;s
   }
   // 时段补充只合并当前被选中的待补原文，不借用其他事项的历史时刻。
   let sourceText=request.text;
-  if(!pending.missing.includes('timePeriod')&&!pending.draft.unqualifiedStartTime&&validClarifyWindow(pending.draft.preferredWindow)&&supplied.startTime!==undefined&&!(typeof supplied.startTimeEvidence==='string'&&/凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚/.test(supplied.startTimeEvidence)&&hasStartTimeEvidence({...merged,startTimeEvidence:supplied.startTimeEvidence},request.text))){
+  if(!pending.missing.includes('timePeriod')&&!pending.draft.unqualifiedStartTime&&validClarifyWindow(pending.draft.preferredWindow)&&supplied.startTime!==undefined&&!(typeof supplied.startTimeEvidence==='string'&&/凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚|晚/.test(supplied.startTimeEvidence)&&hasStartTimeEvidence({...merged,startTimeEvidence:supplied.startTimeEvidence},request.text))){
    const evidence=draftPeriodEvidence(pending.draft.preferredWindow,{...merged,startTimeEvidence:supplied.startTimeEvidence},request.text);merged.startTimeEvidence=evidence;sourceText=evidence+'；\n'+request.text;
   }
   if(pending.missing.includes('timePeriod')&&merged.startTime!==undefined){
@@ -249,9 +270,16 @@ export function prepareConversationToolCall(value:unknown,request:{text:string;s
       // 本轮有新钟点就不能借旧钟点拼出另一种安排。
       if(/(?:[0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(?::[0-9]{2}|点)/.test(request.text))
         throw Error('请用本轮明确的完整时刻核对，不沿用旧钟点代替新要求。');
-      const currentEvidence=request.text;
+      // 单独回答日期只可选中已经展示的次日上午。其他短答必须给出时段。
+      const currentEvidence = request.text;
+      if (periodReply?.dateOnly) {
+        if (!periodReply.nextMorning || merged.startTime !== hint)
+          throw Error('日期已明确，上午、下午还是晚上？');
+      } else if (!/凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|明早|下午|中午|傍晚|晚上|夜晚|今晚|明晚|am|pm/iu.test(currentEvidence)) {
+        throw Error('上午、下午还是晚上？');
+      }
       const joinedEvidence=pending.draft.startTimeEvidence+'\n'+currentEvidence;
-      if(joinedEvidence.length>2000||!hasStartTimeEvidence({...merged,startTimeEvidence:joinedEvidence},joinedEvidence))throw Error('请明确这个钟点属于上午、下午还是夜里。');
+      if(joinedEvidence.length>2000||!hasStartTimeEvidence({...merged,startTimeEvidence:joinedEvidence},joinedEvidence))throw Error('上午、下午还是晚上？');
       merged.startTimeEvidence=joinedEvidence;sourceText=joinedEvidence;
     }
   }
@@ -262,6 +290,23 @@ export function prepareConversationToolCall(value:unknown,request:{text:string;s
   const prepared={...value,arguments:isClarify?{...args,createDraft:merged}:creationFields(merged)};
   return {value:prepared,sourceText,continuationId:id,timeEvidence:readEvidence(prepared,sourceText)||pending.timeEvidence};
 }
+// 模型已选择续接后，只解析独立日期与时段。日期运算使用本轮业务时区，避免跨日保留旧日期。
+function periodReplyDate(request: CopyClock & { text: string }, draft: ClarifyEventDraft) {
+  const local = copyLocalClock(request);
+  if (!local || !draft.unqualifiedStartTime) return;
+  const raw = request.text.normalize('NFKC').replace(/\s+/gu, '').replace(/[。!]+$/u, '');
+  const period = /(?:凌晨|午夜|深夜|夜里|清晨|早晨|上午|早上|下午|中午|傍晚|晚上|夜晚)$/u.exec(raw);
+  const day = period ? raw.slice(0, period.index) : raw;
+  const date = raw === '今晚' ? local.date : raw === '明早' || raw === '明晚'
+    ? copyDayOffset(local.date, 1) : readCopyDate(day, request);
+  if (!date) return;
+  const hour = Number(draft.unqualifiedStartTime.slice(0, 2));
+  const now = local.time.slice(0, 5);
+  const nextMorning = (!draft.date || draft.date === local.date) && date === copyDayOffset(local.date, 1)
+    && hour < 12 && draft.unqualifiedStartTime <= now && now < String(hour + 12) + draft.unqualifiedStartTime.slice(2);
+  return { date, dateOnly: day === raw && raw !== '今晚' && raw !== '明早' && raw !== '明晚', nextMorning };
+}
+
 // 只保存已通过本条用户原文检查的时间片段，不把完整历史当作通用证据。
 function readEvidence(value:any,text:string):string|undefined{const draft=value.toolName==='assistant.clarify'?value.arguments?.createDraft:value.arguments;if(record(draft)&&str(draft.startTimeEvidence,300)&&hasStartTimeEvidence(draft,text))return draft.startTimeEvidence;return undefined;}
 // 基础形状检查不承担自然语言理解。
@@ -305,9 +350,21 @@ function activeIds(input:{state:ShortTermStateStore;result:CalendarAgentResponse
 }
 
 // 只有唯一、只缺钟点的稳定待补事项才能解释纯数字；动作仍由模型选择。
-function qualifyBareClock(request:{text:string;state:ShortTermState}, pending:ConversationPending, context:ConversationState,
+function qualifyBareClock(request:{text:string;state:ShortTermState} & CopyClock, pending:ConversationPending, context:ConversationState,
     supplied:Record<string,unknown>, responseMode:unknown, isClarify:boolean):BareClockEvidence|undefined {
+    const candidate = bareClockCandidate(request, context, responseMode, isClarify);
+    if (!candidate || candidate.continuationId !== pending.id || supplied.startTime !== candidate.startTime ||
+        supplied.startTimeEvidence !== undefined && supplied.startTimeEvidence !== candidate.startTimeEvidence)
+        return;
+    return issueBareClockEvidence(candidate.startTimeEvidence, candidate.startTime, pending.id);
+}
+
+// 微信决策提示与执行端使用相同的候选值。只有执行端能签发时间证据。
+export function bareClockCandidate(request: { text: string; state: ShortTermState } & CopyClock,
+    context: ConversationState, responseMode?: unknown, isClarify = false) {
     const raw = request.text.trim(), digits = raw.normalize('NFKC');
+    const [pending] = context.pending;
+    if (!pending) return;
     const heldDraft = isClarify && (pending.responseMode === 'hold' || pending.responseMode === 'review') && responseMode === pending.responseMode;
     if (!/^[0-9]{1,2}$/.test(digits) || Number(digits) > 23 || context.partial || context.pending.length !== 1 || pending.status || pending.confirmationExpired || !pending.missing.includes('startTime') || pending.missing.some(field => field !== 'startTime' && !(heldDraft && field === 'confirmed')) || pending.draft.startTime !== undefined || !pending.draft.title || !pending.draft.date)
         return;
@@ -315,10 +372,12 @@ function qualifyBareClock(request:{text:string;state:ShortTermState}, pending:Co
     if ((pending.responseMode === 'hold' || pending.responseMode === 'review') && !heldDraft)
         return;
     const state = request.state;
-    if (state.pending_schedule?.options?.length || state.pending_plan || state.pending_delete || state.pending_conflict || state.pending_resolution)
-        return;
-    if (supplied.startTimeEvidence !== undefined && supplied.startTimeEvidence !== raw)
-        return;
+    if (state.pending_plan || state.pending_delete || state.pending_conflict || state.pending_resolution ||
+        state.pending_image_draft || state.pending_memory) return;
+    const schedule = state.pending_schedule;
+    // 同一草案附带的单个建议不遮住用户自己的钟点。与方案编号重合时仍不做推断。
+    if (schedule && (schedule.suggestedForClarification !== pending.id || !pending.draft.preferredWindow ||
+        schedule.options.length !== 1 || schedule.options[0].optionNumber === Number(digits))) return;
     let hour = Number(digits);
     if (!/^0[0-9]$/.test(digits)) {
         const window = pending.draft.preferredWindow;
@@ -327,15 +386,15 @@ function qualifyBareClock(request:{text:string;state:ShortTermState}, pending:Co
                 return;
         }
         else if (window === 'afternoon') {
-            if (hour >= 1 && hour <= 6)
+            if (hour >= 1 && hour <= 11)
                 hour += 12;
-            if (hour < 12 || hour > 18)
+            if (hour < 12 || hour > 23)
                 return;
         }
         else if (window === 'evening') {
-            if (hour >= 6 && hour <= 11)
+            if (hour >= 5 && hour <= 11)
                 hour += 12;
-            if (hour < 18 || hour > 23)
+            if (hour < 17 || hour > 23)
                 return;
         }
         else if (CLOCK_INTERPRETATION_POLICY.colloquialAfternoonHours.includes(hour))
@@ -344,7 +403,7 @@ function qualifyBareClock(request:{text:string;state:ShortTermState}, pending:Co
             return;
     }
     const startTime = String(hour).padStart(2, '0') + ':00';
-    if (supplied.startTime !== startTime)
-        return;
-    return issueBareClockEvidence(raw, startTime, pending.id);
+    const local = copyLocalClock(request);
+    if (local && pending.draft.date === local.date && startTime < local.time.slice(0, 5)) return;
+    return { startTime, startTimeEvidence: raw, continuationId: pending.id };
 }

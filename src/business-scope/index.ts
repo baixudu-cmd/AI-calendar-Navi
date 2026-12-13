@@ -1,5 +1,8 @@
 // 业务回复边界：旧微信工具合同、内部动作和回执共用固定拒绝与业务追问。
 
+import { calendarDayInterval } from "../calendar/time-interval.js";
+import { localTime } from "../calendar/zoned-time.js";
+import { validUnqualifiedStartTime } from "../contract/clarify-draft.js";
 import { naturalDateLabel, type CalendarEventFormatOptions } from "../reply/event-format.js";
 
 export type BusinessQuestionContext = CalendarEventFormatOptions & { title?: string; date?: string; startTime?: string; endTime?: string; unqualifiedStartTime?: string; presentation?: "wechat" | "standalone" };
@@ -38,7 +41,7 @@ export function businessQuestionForMissing(fields: string[], context?: BusinessQ
     target: "你想处理哪一个日程或待办？",
     patch: "你想怎样修改这个日程或待办？",
     timeAdjustment: "你想把整场推迟，还是延长结束时间？",
-    timePeriod: "你说的是上午、下午，还是夜里？",
+    timePeriod: "上午、下午还是晚上？",
     intent: "你想记下这件事，还是查询或修改已有安排？",
     briefingType: "你想看早报还是晚报？",
     confirmed: "请确认是否执行当前待确认的安排。",
@@ -65,9 +68,12 @@ export function isBusinessSettingsTopic(value: unknown): value is typeof BUSINES
 // 新回复只引用已知标题日期，追问真正缺少的字段；旧调用仍保留原问句。
 function contextualBusinessQuestion(fields: string[], context: BusinessQuestionContext): string | undefined {
   const title = context.title && context.title.length <= 500 ? "“" + context.title.replace(/\s+/g, " ").trim() + "”" : undefined;
+  const needed = fields.filter(field => !["title", "date", "startTime", "endTime"].includes(field) || !context[field as "title" | "date" | "startTime" | "endTime"]);
+  if (needed.includes("timePeriod") && needed.every(field => field === "timePeriod" || field === "date")) {
+    return timePeriodQuestion(context, title);
+  }
   if (!title) return undefined;
   const subject = context.date ? naturalDateLabel(context.date, context) + "的" + title : title;
-  const needed = fields.filter(field => !["title", "date", "startTime", "endTime"].includes(field) || !context[field as "title" | "date" | "startTime" | "endTime"]);
   if (needed.includes("confirmed")) return `你确认要把${subject}写入日历吗？`;
   if (needed.includes("date") && needed.includes("startTime")) return `${title}安排在哪天几点？`;
   if (needed.length !== 1) return undefined;
@@ -75,7 +81,49 @@ function contextualBusinessQuestion(fields: string[], context: BusinessQuestionC
   if (needed[0] === "startTime") return `${subject}几点开始？`;
   if (needed[0] === "endTime") return `${subject}几点结束？`;
   if (needed[0] === "intent") return `你想记下${title}，还是查询或修改已有安排？`;
-  if (needed[0] === "timePeriod") return `${subject}是上午、下午，还是夜里？`;
   if (needed[0] === "durationMinutes") return `${subject}需要多长时间？`;
   return undefined;
+}
+
+// 只根据草案里尚未定时段的钟点给出选项，不把候选时刻写回草案。
+function timePeriodQuestion(context: BusinessQuestionContext, title?: string): string {
+  const { date, unqualifiedStartTime: clock, now, timezone = "Asia/Shanghai" } = context;
+  const subject = title ? title + "是" : "你说的是";
+  const fallback = (date && title ? naturalDateLabel(date, context) + "的" : "") + subject + "上午、下午还是晚上？";
+  if (!validUnqualifiedStartTime(clock) || context.startTime) return fallback;
+
+  let local: string | undefined;
+  try {
+    if (now) local = localTime(now, timezone);
+  } catch {
+    return fallback;
+  }
+  const today = local?.slice(0, 10);
+  if (date && (!calendarDayInterval(date) || (today && date < today))) {
+    return (title || "这件事") + "想安排在哪天几点？";
+  }
+
+  const hour = Number(clock.slice(0, 2));
+  const minute = Number(clock.slice(3));
+  const point = " " + hour + " 点" + (minute === 30 ? "半" : minute ? " " + minute + " 分" : "");
+  const early = (hour <= 6 || hour === 12 ? "凌晨" : "上午") + point;
+  const late = (hour === 12 ? "中午" : hour < 6 ? "下午" : hour === 6 ? "傍晚" : "晚上") + point;
+
+  // 已指定未来日期时，两个选项都要落在同一天。
+  if (date && date !== today) {
+    const gap = today ? (Date.parse(date) - Date.parse(today)) / 86400000 : undefined;
+    const day = gap === 1 ? "明天" : gap === 2 ? "后天" : naturalDateLabel(date, context);
+    return subject + day + early + "，还是" + late + "？";
+  }
+  if (!local || local.length < 16) return subject + early + "，还是" + late + "？";
+
+  // 今天过了一个候选就顺延到次日。使用会话时区，不用宿主机本地时间。
+  const elapsed = Number(local.slice(11, 13)) * 60 + Number(local.slice(14, 16));
+  const first = (hour % 12) * 60 + minute;
+  if (elapsed < first) return subject + "今天" + early + "，还是" + late + "？";
+  if (elapsed < first + 720) {
+    const remaining = hour >= 7 && hour <= 11 ? "今晚" + point : "今天" + late;
+    return subject + remaining + "，还是明天" + early + "？";
+  }
+  return subject + "明天" + early + "，还是" + late + "？";
 }

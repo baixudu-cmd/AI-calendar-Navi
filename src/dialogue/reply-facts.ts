@@ -1,7 +1,7 @@
 // 回复事实投影保留本轮读取范围和各类业务状态，不转发账户、令牌或任意状态扩展。
 import {normalizePendingMemory,normalizeBusinessMemory,formatBusinessMemoryLabel} from '../confirmed-memory/index.js';
 import {conversationChangesOf} from '../state/conversation.js';
-import {validClarifyDuration} from '../contract/clarify-draft.js';
+import {validClarifyDuration, validUnqualifiedStartTime} from '../contract/clarify-draft.js';
 import { calendarDayInterval, calendarEventInterval } from '../calendar/time-interval.js';
 import { CONVERSATION_LIMITS, queriesOf, discussionRecord } from '../state/conversation-records.js';
 import { normalizeSeedPlanningFields } from '../seed-lite/index.js';
@@ -75,6 +75,8 @@ function pendingFact(value: unknown, ref: string): ReplyPending {
   for (const key of ['title', 'date', 'startTime', 'endTime', 'endDate', 'location'] as const) if (typeof draft[key] === 'string' && draft[key].trim()) result[key] = text(draft[key], key === 'title' ? 1000 : key === 'location' ? 2000 : 100);
   if(draft.durationMinutes!==undefined){if(!validClarifyDuration(draft.durationMinutes))throw Error('invalid pending duration');result.durationMinutes=draft.durationMinutes;}
   if (Array.isArray(value.missing)) result.missing = value.missing.filter((field: unknown) => typeof field === 'string' && (BUSINESS_MISSING_FIELDS as readonly string[]).includes(field));
+  if (!result.startTime && result.missing?.includes('timePeriod') && validUnqualifiedStartTime(draft.unqualifiedStartTime))
+    result.unqualifiedStartTime = draft.unqualifiedStartTime;
   return result;
 }
 // 本轮查询与历史背景分开：历史原文可以解释指代，不能证明当前日历状态。

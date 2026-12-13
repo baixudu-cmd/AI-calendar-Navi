@@ -10,7 +10,8 @@ import { createTrustedMediaResolver, resolveExistingVoiceTranscript, unavailable
 import { WECHAT_CHECK_CALENDAR_REPLY } from '../legacy/reply/index.js';
 
 const TEXT_REPLY = '请把要安排的内容发成文字，每条控制在2000字以内。';
-const PROGRESS_AFTER_MS = 5000;
+const TURN_PROGRESS_AFTER_MS = 12_000;
+const IMAGE_PROGRESS_AFTER_MS = 6_000;
 const PROGRESS_DELIVERY_MS = 1000;
 const IMAGE_PROGRESS = '正在看这张图，稍等一下…';
 const TURN_PROGRESS = '我正在处理这条，稍等一下…';
@@ -69,9 +70,8 @@ async function privateJson(filename) {
 }
 
 // 仅首次领取请求持有进度发送器。先发进度，再交付最终回执；进度失败也不重试。
-function progressForTurn(input, { signal, delayMs, deliveryMs, log }) {
+function progressForTurn(input, { signal, image, delayMs, deliveryMs, log }) {
   const started = performance.now();
-  const image = typeof input.mediaType === 'string' && input.mediaType.startsWith('image/');
   let attempted;
   function emit() {
     if (attempted || signal?.aborted) return;
@@ -123,9 +123,11 @@ export async function createNextDirectWeixinBridge(options) {
   const resolveMedia = options.resolveMedia || (media ? await createTrustedMediaResolver({ legacyDirectory: options.legacyDirectory, ...media }) : undefined);
   const pollIntervalMs = options.pollIntervalMs ?? 1000;
   if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 1 || pollIntervalMs > 10000 || options.wait !== undefined && typeof options.wait !== 'function') invalid();
-  const progressAfterMs = options.progressAfterMs ?? PROGRESS_AFTER_MS;
+  // 两个微信入口共用默认等待时间。显式覆盖仍对所有消息生效，0 表示关闭。
+  const turnDelayMs = options.progressAfterMs ?? TURN_PROGRESS_AFTER_MS;
+  const imageDelayMs = options.progressAfterMs ?? IMAGE_PROGRESS_AFTER_MS;
   const progressDeliveryMs = options.progressDeliveryMs ?? PROGRESS_DELIVERY_MS;
-  if (!Number.isInteger(progressAfterMs) || progressAfterMs < 0 || progressAfterMs > 60000 ||
+  if (!Number.isInteger(turnDelayMs) || turnDelayMs < 0 || turnDelayMs > 60000 ||
       !Number.isInteger(progressDeliveryMs) || progressDeliveryMs < 1 || progressDeliveryMs > 5000) invalid();
   const pollLimit = Math.min(240, Math.max(1, Math.ceil((options.timeoutMs || 120000) / pollIntervalMs))), wait = options.wait || waitForPoll;
   const context = new AsyncLocalStorage();
@@ -150,9 +152,11 @@ export async function createNextDirectWeixinBridge(options) {
     };
     let body, progress;
     try {
+      const image = typeof input.mediaType === 'string' && input.mediaType.startsWith('image/');
+      const progressAfterMs = image ? imageDelayMs : turnDelayMs;
       const canReport = initialAction === 'wechat_message' && input.sendProgress && progressAfterMs;
       let canStartProgress = Boolean(canReport);
-      if (canReport && typeof input.mediaType === 'string' && input.mediaType.startsWith('image/')) {
+      if (canReport && image) {
         // 图片在入队前处理。先只读核对仍在服务端的旧回执，避免本地记录过期后又提示一次。
         canStartProgress = false;
         try {
@@ -161,7 +165,7 @@ export async function createNextDirectWeixinBridge(options) {
           else if (prior?.status) body = prior;
         } catch { /* 只读探测失败时继续原处理，跳过进度。 */ }
       }
-      if (canStartProgress) progress = progressForTurn(input, { signal: request.signal, delayMs: progressAfterMs,
+      if (canStartProgress) progress = progressForTurn(input, { signal: request.signal, image, delayMs: progressAfterMs,
         deliveryMs: progressDeliveryMs, log: options.log });
       if (!body && initialAction === 'wechat_message' && input.hasMedia) {
         let resolved;

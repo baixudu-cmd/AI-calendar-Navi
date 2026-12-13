@@ -36,7 +36,7 @@ export type ReplyFact = { ref: string; title: string; start?: string; end?: stri
 export type HistoricalReplyFact=ReplyFact&{historical:true;currentOccupancy:'unverified';authorityForWrites:false};
 export type ReplyChange={kind:'create'|'update'|'delete';historical:true;before?:HistoricalReplyFact;after?:HistoricalReplyFact};
 export type ReplyQuery = { ref: string; query: EventQuery; ok: boolean; complete: boolean; readAt: string; eventRefs: string[]; eventCount: number; eventRefsComplete: boolean; beforeWrite?: boolean; purpose: 'answer' | 'validation' | 'support'; window?: ReplyQueryWindow };
-export type ReplyPending = { ref: string; status: 'unconfirmed' | 'uncertain' | 'expired'; occupied: false | 'unknown'; title?: string; date?: string; startTime?: string; endTime?: string; endDate?: string; location?: string; durationMinutes?: number; missing?: string[] };
+export type ReplyPending = { ref: string; status: 'unconfirmed' | 'uncertain' | 'expired'; occupied: false | 'unknown'; unqualifiedStartTime?: string; title?: string; date?: string; startTime?: string; endTime?: string; endDate?: string; location?: string; durationMinutes?: number; missing?: string[] };
 export type ReplyProjection = {
   request: string;
   now?: string;
